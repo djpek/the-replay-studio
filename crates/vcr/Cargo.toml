@@ -1,0 +1,9 @@
+[package]
+name = "vcr"
+version = "0.1.0"
+edition = "2021"
+description = "Reader for Le Mans Ultimate .Vcr replay files"
+license = "MIT"
+
+[dependencies]
+thiserror = "1"
