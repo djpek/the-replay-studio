@@ -7,6 +7,7 @@
 //!   Right mouse    look (free) / orbit   WASD QE   fly (Shift = fast, scroll = speed)
 //!   F12            screenshot            drop a .Vcr on the window to open it
 
+mod anim;
 mod track;
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -28,6 +29,9 @@ struct Args {
     cam: Option<CamMode>,
     car: Option<u8>,
     clean: bool,
+    yaw: Option<f32>,
+    pitch: Option<f32>,
+    dist: Option<f32>,
 }
 
 fn parse_args() -> Args {
@@ -37,6 +41,19 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--screenshot" => a.shot = it.next().map(PathBuf::from),
             "--clean" => a.clean = true,
+            "--yaw" => {
+                a.yaw = it
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .map(f32::to_radians)
+            }
+            "--pitch" => {
+                a.pitch = it
+                    .next()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .map(f32::to_radians)
+            }
+            "--dist" => a.dist = it.next().and_then(|v| v.parse().ok()),
             "--at" => a.at = it.next().and_then(|v| v.parse().ok()),
             "--car" => a.car = it.next().and_then(|v| v.parse().ok()),
             "--cam" => {
@@ -96,6 +113,10 @@ fn main() {
         .insert_resource(CamState {
             mode: args.cam.unwrap_or(CamMode::Tv),
             car: args.car,
+            yaw: args.yaw.unwrap_or(0.0),
+            pitch: args.pitch.unwrap_or(0.0),
+            orbit_dist: args.dist.unwrap_or(0.0),
+            fly_speed: if args.dist.is_some() { 40.0 } else { 0.0 },
             ..default()
         })
         .insert_resource(UiFlags {
@@ -111,6 +132,8 @@ fn main() {
                 keyboard,
                 advance_time,
                 place_cars,
+                anim::rig_models,
+                animate_parts,
                 camera_control,
                 capture,
             )
@@ -141,6 +164,7 @@ struct Loaded {
     track: Option<track::TrackModel>,
     /// Trackside camera spots for the TV camera.
     tv_spots: Vec<Vec3>,
+    odo: anim::Odometers,
 }
 
 #[derive(Resource, Default)]
@@ -433,11 +457,13 @@ fn load_pending(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let odo = anim::Odometers::build(&replay);
     commands.insert_resource(Loaded {
         name,
         replay,
         track,
         tv_spots,
+        odo,
     });
 }
 
@@ -505,6 +531,7 @@ fn spawn_cars(
                     Visibility::Hidden,
                     CarVis(*id),
                     SceneEntity,
+                    anim::HasModel,
                 ))
                 .with_children(|p| {
                     p.spawn(SceneRoot(scene));
@@ -665,6 +692,17 @@ fn place_cars(
             None => *vis = Visibility::Hidden,
         }
     }
+}
+
+fn animate_parts(
+    playback: Res<Playback>,
+    loaded: Option<Res<Loaded>>,
+    rigs: Query<(&CarVis, &anim::Rig)>,
+    mut tfs: Query<&mut Transform, Without<CarVis>>,
+    mut vis: Query<&mut Visibility, Without<CarVis>>,
+) {
+    let Some(l) = loaded else { return };
+    anim::animate(&rigs, &mut tfs, &mut vis, &l.replay, &l.odo, playback.t);
 }
 
 fn car_pose(l: &Loaded, id: Option<u8>, t: f32) -> Option<(Vec3, Quat)> {
