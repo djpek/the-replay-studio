@@ -1,0 +1,7 @@
+# Car models: <text in LMU vehicle name> = <path to .glb, relative to this folder>
+# First match wins (case-insensitive). Cars with no match are drawn as simple blocks.
+#
+# Genesis GMR-001 by Matt3Dcrap, CC BY-NC-SA 4.0
+# https://sketchfab.com/3d-models/genesis-gmr-001-55367ab3b1224d51922a0daf5ae695df
+GMR001 = genesis-gmr-001/source/genesis_gmr-001.glb
+_GENE  = genesis-gmr-001/source/genesis_gmr-001.glb

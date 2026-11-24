@@ -63,15 +63,22 @@ fn main() {
             brightness: 600.0,
             ..default()
         })
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "LMU Replay Studio".into(),
-                resolution: (1600.0_f32, 900.0_f32).into(),
-                present_mode: PresentMode::AutoVsync,
-                ..default()
-            }),
-            ..default()
-        }))
+        .add_plugins(
+            DefaultPlugins
+                .set(AssetPlugin {
+                    file_path: models_dir().to_string_lossy().into_owned(),
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "LMU Replay Studio".into(),
+                        resolution: (1600.0_f32, 900.0_f32).into(),
+                        present_mode: PresentMode::AutoVsync,
+                        ..default()
+                    }),
+                    ..default()
+                }),
+        )
         .add_plugins(EguiPlugin {
             enable_multipass_for_primary_context: true,
         })
@@ -95,7 +102,7 @@ fn main() {
             names: true,
             ..default()
         })
-        .add_systems(Startup, setup)
+        .add_systems(Startup, (setup, load_car_models))
         .add_systems(
             Update,
             (
@@ -180,6 +187,65 @@ struct CarVis(u8);
 #[derive(Component)]
 struct MainCam;
 
+// ---------------------------------------------------------------- car models
+
+/// Where car models live: $LMU_STUDIO_MODELS, ./models, or <repo>/models next to the binary.
+fn models_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("LMU_STUDIO_MODELS") {
+        return PathBuf::from(p);
+    }
+    let cwd = PathBuf::from("models");
+    if cwd.join("cars.txt").exists() {
+        return std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            if anc.join("models/cars.txt").exists() {
+                return anc.join("models");
+            }
+        }
+    }
+    cwd
+}
+
+/// `models/cars.txt`: `<text in vehicle name> = <file.glb>` per line.
+#[derive(Resource, Default)]
+struct CarModels(Vec<(String, Handle<Scene>)>);
+
+impl CarModels {
+    fn find(&self, vehicle: &str) -> Option<Handle<Scene>> {
+        let v = vehicle.to_uppercase();
+        self.0
+            .iter()
+            .find(|(pat, _)| v.contains(pat.as_str()))
+            .map(|(_, h)| h.clone())
+    }
+}
+
+fn load_car_models(mut commands: Commands, assets: Res<AssetServer>) {
+    let mut list = CarModels::default();
+    let path = models_dir().join("cars.txt");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            if let Some((pat, file)) = line.split_once('=') {
+                let file = file.trim().to_string();
+                let handle = assets.load(GltfAssetLabel::Scene(0).from_asset(file));
+                list.0.push((pat.trim().to_uppercase(), handle));
+            }
+        }
+        info!(
+            "{} car model mapping(s) from {}",
+            list.0.len(),
+            path.display()
+        );
+    }
+    commands.insert_resource(list);
+}
+
 // ---------------------------------------------------------------- setup
 
 fn setup(mut commands: Commands) {
@@ -248,6 +314,7 @@ fn load_pending(
     mut cam: ResMut<CamState>,
     mut flags: ResMut<UiFlags>,
     capture: Res<Capture>,
+    models: Res<CarModels>,
 ) {
     let Some(path) = pending.0.take() else { return };
     let started = std::time::Instant::now();
@@ -349,7 +416,7 @@ fn load_pending(
         }
     }
 
-    spawn_cars(&mut commands, &mut meshes, &mut mats, &replay);
+    spawn_cars(&mut commands, &mut meshes, &mut mats, &models, &replay);
 
     playback.t = capture.at.unwrap_or_else(|| interesting_start(&replay));
     playback.playing = capture.path.is_none();
@@ -407,6 +474,7 @@ fn spawn_cars(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     mats: &mut Assets<StandardMaterial>,
+    models: &CarModels,
     replay: &vcr::Replay,
 ) {
     let body = meshes.add(Cuboid::new(1.95, 0.75, 4.7));
@@ -428,6 +496,21 @@ fn spawn_cars(
 
     for id in replay.cars.keys() {
         let team = replay.driver(*id).map(|d| d.team.as_str()).unwrap_or("?");
+        let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
+        if let Some(scene) = models.find(vehicle) {
+            // Real model: nose +Z, wheels on y = 0, metres, same as the block car.
+            commands
+                .spawn((
+                    Transform::default(),
+                    Visibility::Hidden,
+                    CarVis(*id),
+                    SceneEntity,
+                ))
+                .with_children(|p| {
+                    p.spawn(SceneRoot(scene));
+                });
+            continue;
+        }
         let paint = mats.add(StandardMaterial {
             base_color: team_color(team),
             perceptual_roughness: 0.25,
@@ -875,12 +958,12 @@ fn capture(
         return;
     }
     cap.frames += 1;
-    if cap.frames == 90 {
+    if cap.frames == 300 {
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(path));
     }
-    if cap.frames == 130 {
+    if cap.frames == 340 {
         exit.write(AppExit::Success);
     }
 }

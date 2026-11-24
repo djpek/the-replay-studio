@@ -2,3 +2,5 @@
 /samples
 *.Vcr
 /renders
+/models/*
+!/models/cars.txt

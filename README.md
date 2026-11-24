@@ -41,6 +41,13 @@ Screenshot mode: `--screenshot out.png [--at <session seconds>] [--cam free|chas
 | WASD, Q/E | fly (Shift = fast, scroll = speed) |
 | F12 | screenshot to `renders/` |
 
+## Car models
+
+Put `.glb` models in `models/` and map them in `models/cars.txt`
+(`<text in LMU vehicle name> = <file.glb>`). Models must be in metres, wheels on y = 0,
+nose towards +Z. Cars without a model are drawn as blocks. Model files are git-ignored and
+not distributed with this repo; check each model's license before sharing renders.
+
 ## Replay format notes
 
 See the doc comment at the top of `crates/vcr/src/lib.rs`. Short version: a text header,
