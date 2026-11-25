@@ -97,7 +97,13 @@ fn main() {
                     primary_window: Some(Window {
                         title: "LMU Replay Studio".into(),
                         resolution: (1600.0_f32, 900.0_f32).into(),
-                        present_mode: PresentMode::AutoVsync,
+                        // Screenshot / export runs mustn't wait on vsync: with the
+                        // monitor off the compositor never presents and frames stall.
+                        present_mode: if args.shot.is_some() || args.export {
+                            PresentMode::AutoNoVsync
+                        } else {
+                            PresentMode::AutoVsync
+                        },
                         ..default()
                     }),
                     ..default()
@@ -182,6 +188,8 @@ struct Loaded {
     track: Option<track::TrackModel>,
     /// Trackside camera spots for the TV camera.
     tv_spots: Vec<Vec3>,
+    /// Point on the track each TV spot looks across to.
+    tv_targets: Vec<Vec3>,
     odo: anim::Odometers,
 }
 
@@ -405,6 +413,16 @@ fn snap_to_ground(
         "snapped {moved}/{total} car samples onto the track surface in {:?}",
         started.elapsed()
     );
+    // Keep TV camera spots out of trees, buildings and bridges.
+    let started = std::time::Instant::now();
+    let all = ground::all_triangles(&roots, &children, &meshes_q, &meshes);
+    let l = &mut *l;
+    let n = ground::clear_spots(&mut l.tv_spots, &l.tv_targets, &all);
+    info!(
+        "moved {n}/{} TV camera spots clear of scenery in {:?}",
+        l.tv_spots.len(),
+        started.elapsed()
+    );
     state.done = true;
 }
 
@@ -594,7 +612,7 @@ fn setup(mut commands: Commands) {
     commands.spawn((
         DirectionalLight {
             illuminance: 9_000.0,
-            shadows_enabled: true,
+            shadows_enabled: std::env::var("LMU_STUDIO_NO_SHADOWS").is_err(),
             ..default()
         },
         CascadeShadowConfigBuilder {
@@ -661,6 +679,7 @@ fn load_pending(
     }
 
     let mut tv_spots = Vec::new();
+    let mut tv_targets = Vec::new();
     let track_model = track_models.find(&replay.track);
     if let Some((scene, tf)) = &track_model {
         info!("using track model for {}", replay.track.scene);
@@ -744,6 +763,7 @@ fn load_pending(
                 (track::barrier_offset(tm, i, side) + side * 6.0, 7.0)
             };
             tv_spots.push(tm.center[i] + tm.right_dir(i) * off + Vec3::Y * h);
+            tv_targets.push(tm.center[i] + Vec3::Y * 1.5);
         }
     }
 
@@ -771,6 +791,7 @@ fn load_pending(
         replay,
         track,
         tv_spots,
+        tv_targets,
         odo,
     });
 }

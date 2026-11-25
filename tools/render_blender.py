@@ -157,6 +157,39 @@ def fix_car_materials(objs):
                 cutout(mat, bsdf)
 
 
+def car_paint(objs):
+    """Give opaque body materials a clear-coat paint finish so dark liveries
+    still pick up sky reflections instead of reading as flat black."""
+    seen = set()
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            mat = slot.material
+            if not mat or mat.name in seen:
+                continue
+            seen.add(mat.name)
+            b = principled(mat)
+            if b is None or mat.blend_method != "OPAQUE":
+                continue
+            name = mat.name.lower()
+            if any(k in name for k in ("tire", "tyre", "rubber", "glass", "light", "carbon", "interior", "seat")):
+                continue
+            if b.inputs["Roughness"].is_linked or b.inputs["Metallic"].is_linked:
+                continue
+            b.inputs["Roughness"].default_value = 0.28
+            for key in ("Coat Weight", "Clearcoat"):
+                if key in b.inputs:
+                    b.inputs[key].default_value = 1.0
+            for key in ("Coat Roughness", "Clearcoat Roughness"):
+                if key in b.inputs:
+                    b.inputs[key].default_value = 0.04
+
+
+def brighten_world(scene):
+    bg = next((n for n in scene.world.node_tree.nodes if n.type == "BACKGROUND"), None)
+    if bg:
+        bg.inputs["Strength"].default_value = 0.9
+
+
 def fix_track_materials(objs):
     seen = set()
     stats = {"grass": 0, "cut": 0, "blend": 0}
@@ -293,6 +326,7 @@ def build(shot):
                 c.objects.unlink(o)
             templates_coll.objects.link(o)
         fix_car_materials(objs)
+        car_paint(objs)
         templates[path] = [o for o in objs if o.parent is None]
     bpy.context.view_layer.layer_collection.children["templates"].exclude = True
 
@@ -455,6 +489,7 @@ def build(shot):
     sky.altitude = 200.0
     wn.links.new(sky.outputs["Color"], bg.inputs["Color"])
     bg.inputs["Strength"].default_value = 0.35
+    brighten_world(scene)
 
     # Render settings.
     r = scene.render

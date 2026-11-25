@@ -145,3 +145,101 @@ pub fn snap(replay: &mut vcr::Replay, hf: &HeightField) -> (usize, usize) {
     }
     (moved, total)
 }
+
+/// Every triangle of the track model (world space), for line-of-sight checks.
+pub fn all_triangles(
+    roots: &Query<Entity, With<crate::TrackRoot>>,
+    children: &Query<&Children>,
+    meshes_q: &Query<(
+        &Mesh3d,
+        &GlobalTransform,
+        Option<&bevy::gltf::GltfMaterialName>,
+    )>,
+    meshes: &Assets<Mesh>,
+) -> Vec<[Vec3; 3]> {
+    let mut out = Vec::new();
+    for root in roots.iter() {
+        for e in children.iter_descendants(root) {
+            let Ok((m, gt, _)) = meshes_q.get(e) else {
+                continue;
+            };
+            let Some(mesh) = meshes.get(&m.0) else {
+                continue;
+            };
+            let Some(VertexAttributeValues::Float32x3(pos)) =
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                continue;
+            };
+            let mat = gt.compute_matrix();
+            let w: Vec<Vec3> = pos
+                .iter()
+                .map(|p| mat.transform_point3(Vec3::from(*p)))
+                .collect();
+            match mesh.indices() {
+                Some(Indices::U32(i)) => out.extend(
+                    i.chunks_exact(3)
+                        .map(|t| [w[t[0] as usize], w[t[1] as usize], w[t[2] as usize]]),
+                ),
+                Some(Indices::U16(i)) => out.extend(
+                    i.chunks_exact(3)
+                        .map(|t| [w[t[0] as usize], w[t[1] as usize], w[t[2] as usize]]),
+                ),
+                None => out.extend(w.chunks_exact(3).map(|t| [t[0], t[1], t[2]])),
+            }
+        }
+    }
+    out
+}
+
+/// Möller–Trumbore: distance along `dir` (unit) to the triangle, if hit.
+fn ray_tri(o: Vec3, dir: Vec3, t: &[Vec3; 3]) -> Option<f32> {
+    let e1 = t[1] - t[0];
+    let e2 = t[2] - t[0];
+    let p = dir.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-7 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = o - t[0];
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = dir.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let d = e2.dot(q) * inv;
+    (d > 0.0).then_some(d)
+}
+
+/// Pull each camera spot back towards its target until nothing in the track
+/// model is between them. Returns how many spots moved.
+pub fn clear_spots(spots: &mut [Vec3], targets: &[Vec3], tris: &[[Vec3; 3]]) -> usize {
+    let mut moved = 0;
+    for (spot, &target) in spots.iter_mut().zip(targets) {
+        let lo = spot.min(target) - Vec3::splat(1.0);
+        let hi = spot.max(target) + Vec3::splat(1.0);
+        let len = spot.distance(target);
+        let dir = (*spot - target) / len.max(1e-3);
+        let mut nearest = len;
+        for t in tris {
+            let tlo = t[0].min(t[1]).min(t[2]);
+            let thi = t[0].max(t[1]).max(t[2]);
+            if thi.cmplt(lo).any() || tlo.cmpgt(hi).any() {
+                continue;
+            }
+            if let Some(d) = ray_tri(target, dir, t) {
+                nearest = nearest.min(d);
+            }
+        }
+        if nearest < len - 0.5 {
+            *spot = target + dir * (nearest - 1.5).max(3.0);
+            moved += 1;
+        }
+    }
+    moved
+}
