@@ -129,17 +129,41 @@ pub fn road_triangles(
 }
 
 /// Move every car sample onto the road surface. Returns (moved, total).
+///
+/// The raw per-sample correction jumps a few cm wherever the model has seams,
+/// kerbs or decal layers, which makes the car (and any camera following it)
+/// shake. So the correction is smoothed over ~0.6 s before it is applied.
 pub fn snap(replay: &mut vcr::Replay, hf: &HeightField) -> (usize, usize) {
+    const HALF: usize = 15; // samples each side (50 Hz)
     let (mut moved, mut total) = (0, 0);
     for car in replay.cars.values_mut() {
-        for s in car.samples.iter_mut() {
+        let n = car.samples.len();
+        let mut delta = vec![0.0f32; n];
+        let mut valid = vec![false; n];
+        for (i, s) in car.samples.iter().enumerate() {
             total += 1;
             let p = to_bevy(s.pos);
             if let Some(y) = hf.height(p.x, p.z, p.y) {
                 if (y - p.y).abs() < MAX_SHIFT {
-                    s.pos[1] = y; // LMU y is the same axis as Bevy y
+                    delta[i] = y - p.y;
+                    valid[i] = true;
                     moved += 1;
                 }
+            }
+        }
+        // moving average of the valid corrections (prefix sums)
+        let mut sum = vec![0.0f64; n + 1];
+        let mut cnt = vec![0u32; n + 1];
+        for i in 0..n {
+            sum[i + 1] = sum[i] + if valid[i] { delta[i] as f64 } else { 0.0 };
+            cnt[i + 1] = cnt[i] + valid[i] as u32;
+        }
+        for i in 0..n {
+            let lo = i.saturating_sub(HALF);
+            let hi = (i + HALF + 1).min(n);
+            let c = cnt[hi] - cnt[lo];
+            if c > 0 {
+                car.samples[i].pos[1] += ((sum[hi] - sum[lo]) / c as f64) as f32;
             }
         }
     }

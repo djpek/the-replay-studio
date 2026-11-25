@@ -215,7 +215,7 @@ pub fn export_and_render(
             .map(|&t| {
                 let s = car.state_at(t)?;
                 let p = to_bevy(s.pos);
-                let q = rot_to_bevy(s.rot);
+                let q = rot_to_bevy(s.rot) * crate::anim::body_tilt(car, input.odo, t);
                 let mut v = vec![p.x, p.y, p.z, q.x, q.y, q.z, q.w];
                 if let Some(rig) = rig {
                     let (poses, fast) = crate::anim::pose(rig, car, input.odo, t);

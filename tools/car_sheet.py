@@ -41,7 +41,7 @@ for i, item in enumerate(items):
     fm = bpy.data.materials.new("floor")
     fm.diffuse_color = (0.25, 0.25, 0.28, 1)
     floor.data.materials.append(fm)
-    bpy.ops.mesh.primitive_cone_add(radius1=0.25, depth=0.6, location=(0, -3.2, 0.3), rotation=(math.radians(-90), 0, 0))
+    bpy.ops.mesh.primitive_cone_add(radius1=0.25, depth=0.6, location=(0, -3.2, 0.3), rotation=(math.radians(90), 0, 0))
     cone = bpy.context.active_object
     cm = bpy.data.materials.new("cone")
     cm.diffuse_color = (1, 0, 0, 1)
@@ -50,9 +50,11 @@ for i, item in enumerate(items):
     cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
     sc_.collection.objects.link(cam)
     sc_.camera = cam
-    cam.location = (9.0, -0.6, 1.4)
-    cam.rotation_euler = (math.radians(84), 0, math.radians(90))
-    cam.data.lens = 32
+    # top-down, orthographic; glTF +Z (nose) points to the top of the image
+    cam.data.type = "ORTHO"
+    cam.data.ortho_scale = 7.5
+    cam.location = (0, -0.4, 12)
+    cam.rotation_euler = (0, 0, 0)
     sun = bpy.data.objects.new("sun", bpy.data.lights.new("sun", "SUN"))
     sun.data.energy = 3.5
     sun.rotation_euler = (math.radians(45), 0, math.radians(60))
@@ -63,7 +65,7 @@ for i, item in enumerate(items):
     sc_.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.8
     sc_.render.engine = "BLENDER_EEVEE"
     sc_.eevee.taa_render_samples = 8
-    sc_.render.resolution_x, sc_.render.resolution_y = 640, 300
+    sc_.render.resolution_x, sc_.render.resolution_y = 300, 300
     name = os.path.basename(os.path.dirname(os.path.dirname(path))) or os.path.basename(path)
     sc_.render.filepath = os.path.join(out_dir, f"{i:02d}_{name}.png")
     bpy.ops.render.render(write_still=True)

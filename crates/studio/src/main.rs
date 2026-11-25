@@ -17,7 +17,7 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::pbr::{CascadeShadowConfigBuilder, DistanceFog, FogFalloff};
 use bevy::prelude::*;
-use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::window::PresentMode;
 use bevy_egui::{egui, EguiContextPass, EguiContexts, EguiPlugin};
 use std::path::PathBuf;
@@ -444,7 +444,10 @@ fn fix_track_materials(
     images: Res<Assets<Image>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     mut done: Local<std::collections::HashSet<AssetId<StandardMaterial>>>,
+    assets: Res<AssetServer>,
+    mut grass: Local<Option<Option<Handle<Image>>>>,
 ) {
+    let grass_tex = grass.get_or_insert_with(|| grass_texture(&assets)).clone();
     let overlay = [
         "marble", "groove", "decal", "skid", "rubber", "dirt", "shadow", "starts", "logo", "spons",
         "paint",
@@ -461,6 +464,37 @@ fn fix_track_materials(
             }
             let Some(mat) = mats.get(id) else { continue };
             let lower = name.map(|n| n.0.to_lowercase()).unwrap_or_default();
+            // Swap the track's own grass for the installed tiling grass
+            // texture. Scale = how many metres one UV unit spans in the
+            // model (Imola: grass ~42 m, green ~230 m) / ~4 m per tile.
+            if let Some(gt) = &grass_tex {
+                let span = if lower.starts_with("grass") {
+                    Some(42.0)
+                } else if lower.starts_with("green.") || lower == "green" {
+                    Some(230.0)
+                } else {
+                    None
+                };
+                if let Some(span) = span {
+                    done.insert(id);
+                    if let Some(m) = mats.get_mut(id) {
+                        m.base_color_texture = Some(gt.clone());
+                        m.base_color = Color::srgb(0.9, 0.95, 0.85);
+                        m.alpha_mode = AlphaMode::Opaque;
+                        m.perceptual_roughness = 0.95;
+                        m.uv_transform = bevy::math::Affine2::from_scale(Vec2::splat(span / 4.0));
+                        // The model's own grass maps are empty (all zero): drop them
+                        // or they black the new texture out.
+                        m.occlusion_texture = None;
+                        m.metallic_roughness_texture = None;
+                        m.normal_map_texture = None;
+                        m.emissive_texture = None;
+                        m.metallic = 0.0;
+                        empty += 1;
+                    }
+                    continue;
+                }
+            }
             let Some(tex) = mat.base_color_texture.clone() else {
                 done.insert(id);
                 continue;
@@ -1067,7 +1101,7 @@ fn keyboard(
             .unwrap_or(0);
         commands
             .spawn(Screenshot::primary_window())
-            .observe(save_to_disk(dir.join(format!("shot-{stamp}.png"))));
+            .observe(save_rgb(dir.join(format!("shot-{stamp}.png"))));
     }
 }
 
@@ -1097,7 +1131,8 @@ fn place_cars(
         {
             Some(s) => {
                 tf.translation = to_bevy(s.pos);
-                tf.rotation = rot_to_bevy(s.rot);
+                tf.rotation =
+                    rot_to_bevy(s.rot) * anim::body_tilt(&l.replay.cars[&cv.0], &l.odo, playback.t);
                 *vis = Visibility::Visible;
             }
             None => *vis = Visibility::Hidden,
@@ -1780,6 +1815,23 @@ fn auto_export(
     }
 }
 
+/// Save a screenshot as plain RGB. The swapchain image carries alpha from the
+/// scene (see-through materials leave alpha < 1), which viewers and ffmpeg
+/// show as black holes, though it looks fine on screen.
+fn save_rgb(path: impl Into<PathBuf>) -> impl FnMut(Trigger<ScreenshotCaptured>) {
+    let path = path.into();
+    move |trigger: Trigger<ScreenshotCaptured>| match trigger.event().0.clone().try_into_dynamic() {
+        Ok(img) => {
+            if let Err(e) = img.to_rgb8().save(&path) {
+                error!("couldn't save {}: {e}", path.display());
+            } else {
+                info!("Screenshot saved to {}", path.display());
+            }
+        }
+        Err(e) => error!("screenshot conversion failed: {e:?}"),
+    }
+}
+
 /// `--screenshot out.png`: wait for the scene to settle, save, quit.
 fn capture(
     mut commands: Commands,
@@ -1795,7 +1847,7 @@ fn capture(
     if cap.frames == 600 {
         commands
             .spawn(Screenshot::primary_window())
-            .observe(save_to_disk(path));
+            .observe(save_rgb(path));
     }
     if cap.frames == 640 {
         exit.write(AppExit::Success);

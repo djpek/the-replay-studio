@@ -116,46 +116,81 @@ pub fn rig_models(
 ) {
     for (car, car_tf) in &cars {
         let mut rig = Rig::default();
+        // Pass 1: classify nodes by name. Sim-style exports use WHEEL_LF etc;
+        // other exports use "Tyre LF", "3DWheel Front L", "Rim Part72" ...
+        let mut cands: Vec<(Entity, String, Option<Part>, Option<bool>)> = Vec::new();
         for e in children.iter_descendants(car) {
             let Ok(name) = names.get(e) else { continue };
-            let n = name.as_str().to_uppercase();
-            let front = n.contains("_LF") || n.contains("_RF");
-            let part = if n.starts_with("WHEEL_") || n.starts_with("DISC_") {
-                Some(Part::Wheel { front })
+            let raw = name.as_str().to_string();
+            let n = raw.to_uppercase();
+            if n.starts_with("RIM_BLUR_") {
+                rig.blur_rims.push(e);
+                rig.blur_names.push(raw.clone());
+                continue;
+            }
+            if n.starts_with("RIM_") {
+                rig.sharp_rims.push(e);
+                rig.sharp_names.push(raw.clone());
+            }
+            let corner = corner_of(&n);
+            let part = if n.starts_with("STEER_HR")
+                || n.contains("STEERING WHEEL")
+                || n.contains("STEERING_WHEEL")
+            {
+                if n.contains("DISPLAY") || n.contains("SCREEN") {
+                    None
+                } else {
+                    Some(Part::SteeringWheel)
+                }
             } else if n.starts_with("SUSP_") {
-                front.then_some(Part::Upright)
-            } else if n.starts_with("STEER_HR") {
-                Some(Part::SteeringWheel)
+                Some(Part::Upright)
+            } else if is_wheel_name(&n) {
+                Some(Part::Wheel { front: false })
             } else {
                 None
             };
-            if n.starts_with("RIM_BLUR_") {
-                rig.blur_rims.push(e);
-                rig.blur_names.push(name.as_str().to_string());
-            } else if n.starts_with("RIM_") {
-                rig.sharp_rims.push(e);
-                rig.sharp_names.push(name.as_str().to_string());
+            if part.is_some() {
+                cands.push((e, raw, part, corner));
             }
-            let Some(part) = part else { continue };
+        }
+        // Skip nodes inside another matched wheel node (would spin twice).
+        let matched: std::collections::HashSet<Entity> = cands.iter().map(|c| c.0).collect();
+        for (e, raw, part, corner) in cands {
+            let mut anc = parents.get(e).ok().map(|c| c.parent());
+            let mut nested = false;
+            while let Some(p) = anc {
+                if p == car {
+                    break;
+                }
+                if matched.contains(&p) {
+                    nested = true;
+                    break;
+                }
+                anc = parents.get(p).ok().map(|c| c.parent());
+            }
+            if nested {
+                continue;
+            }
             let Ok(base) = transforms.get(e) else {
                 continue;
             };
-            // Rotation of this node relative to the car root.
-            let mut rel = Quat::IDENTITY;
+            // Matrix from this node's parent space up to the car root.
+            let mut up = Mat4::IDENTITY;
             let mut cur = parents.get(e).ok().map(|c| c.parent());
             while let Some(p) = cur {
                 if p == car {
                     break;
                 }
                 if let Ok(tf) = transforms.get(p) {
-                    rel = tf.rotation * rel;
+                    up = tf.compute_matrix() * up;
                 }
                 cur = parents.get(p).ok().map(|c| c.parent());
             }
-            rel *= base.rotation;
-            let _ = car_tf;
+            let rel = Quat::from_mat4(&Mat4::from_quat(up.to_scale_rotation_translation().1))
+                * base.rotation;
             // Pivot: average centre of the meshes under this node, in node space.
             let (mut sum, mut n) = (Vec3::ZERO, 0.0);
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
             for d in std::iter::once(e).chain(children.iter_descendants(e)) {
                 let Some(aabb) = mesh3d
                     .get(d)
@@ -166,37 +201,123 @@ pub fn rig_models(
                     continue;
                 };
                 let mut m = Mat4::IDENTITY;
-                let mut cur = d;
-                while cur != e {
-                    if let Ok(tf) = transforms.get(cur) {
+                let mut c = d;
+                while c != e {
+                    if let Ok(tf) = transforms.get(c) {
                         m = tf.compute_matrix() * m;
                     }
-                    match parents.get(cur) {
-                        Ok(c) => cur = c.parent(),
+                    match parents.get(c) {
+                        Ok(pp) => c = pp.parent(),
                         Err(_) => break,
                     }
                 }
-                sum += m.transform_point3(Vec3::from(aabb.center));
+                let ctr = m.transform_point3(Vec3::from(aabb.center));
+                sum += ctr;
                 n += 1.0;
+                let car_pt = (up * base.compute_matrix()).transform_point3(ctr);
+                lo = lo.min(car_pt);
+                hi = hi.max(car_pt);
             }
             if n == 0.0 {
                 continue;
             }
+            let pivot = sum / n;
+            let car_pos = (up * base.compute_matrix()).transform_point3(pivot);
+            let mut part = part.unwrap();
+            if let Part::Wheel { .. } = part {
+                // A node holding several wheels sits on the centre line / spans
+                // the car: leave it alone.
+                if car_pos.x.abs() < 0.3 || (hi.x - lo.x) > 1.2 || (hi.z - lo.z) > 1.5 {
+                    continue;
+                }
+                let front = corner.unwrap_or(car_pos.z > 0.0);
+                part = Part::Wheel { front };
+            }
+            if let Part::Upright = part {
+                if !corner.unwrap_or(car_pos.z > 0.0) {
+                    continue;
+                }
+            }
             rig.nodes.push(RigNode {
                 entity: e,
-                name: name.as_str().to_string(),
+                name: raw,
                 part,
                 base: *base,
-                pivot: sum / n,
+                pivot,
                 rel,
             });
         }
+        let _ = car_tf;
         // Scene not spawned yet: try again next frame.
         if rig.nodes.is_empty() {
             continue;
         }
+        let wheels = rig.nodes.iter().filter(|n| matches!(n.part, Part::Wheel { .. })).count();
+        let fronts = rig.nodes.iter().filter(|n| matches!(n.part, Part::Wheel { front: true })).count();
+        info!("rigged car entity {car:?}: {wheels} wheel parts ({fronts} front), {} other", rig.nodes.len() - wheels);
         commands.entity(car).insert(rig);
     }
+}
+
+/// Body pitch/roll from braking, acceleration and cornering, like a car on
+/// its suspension (the replay only records the chassis pose on the road).
+/// Returned as a car-space rotation to apply after the replay rotation.
+pub fn body_tilt(car: &vcr::CarTrack, odo: &Odometers, t: f32) -> Quat {
+    let h = 0.15;
+    let (v0, _) = motion(car, odo, t - h);
+    let (v1, _) = motion(car, odo, t + h);
+    let (v, yaw_rate) = motion(car, odo, t);
+    let a_long = (v1 - v0) / (2.0 * h);
+    let a_lat = v * yaw_rate; // + = turning left
+    let max = 2.0f32.to_radians();
+    // braking (a_long < 0) dips the nose (+X rotation); turning left rolls
+    // the body to the right (+Z rotation)
+    let pitch = (-a_long * 0.12f32.to_radians()).clamp(-max, max);
+    let roll = (a_lat * 0.09f32.to_radians()).clamp(-max, max);
+    if !pitch.is_finite() || !roll.is_finite() {
+        return Quat::IDENTITY;
+    }
+    Quat::from_rotation_x(pitch) * Quat::from_rotation_z(roll)
+}
+
+fn is_wheel_name(n: &str) -> bool {
+    let n = n.replace(['_', '-', '.'], " ");
+    if [
+        "COVER", "ARCH", "FENDER", "WELL", "NUT", "BOLT", "VALVE", "GUN", "SPARE", "LOGO",
+        "DISPLAY",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+    {
+        return false;
+    }
+    n.starts_with("WHEEL ")
+        || n.starts_with("DISC ")
+        || n.starts_with("WHEEL_")
+        || ["WHEEL", "TYRE", "TIRE", "RIM", "BRAKE DISC", "DISC "]
+            .iter()
+            .any(|k| n.contains(k))
+            && !n.contains("STEERING")
+}
+
+/// Front (true) / rear (false) from tokens like LF, RR, FL, "FRONT LEFT".
+fn corner_of(n: &str) -> Option<bool> {
+    let t = n.replace(['_', '-', '.'], " ");
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if t.contains("FRONT") {
+        return Some(true);
+    }
+    if t.contains("REAR") || t.contains("BACK") {
+        return Some(false);
+    }
+    for w in words {
+        match w {
+            "LF" | "RF" | "FL" | "FR" => return Some(true),
+            "LR" | "RR" | "RL" => return Some(false),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Speed (m/s) and turn rate (rad/s, + = left) of a car around time `t`.

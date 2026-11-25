@@ -271,6 +271,27 @@ def generated_track_materials(objs):
 
 # ------------------------------------------------------------------ scene
 
+def denoise_available():
+    """Render a tiny throwaway scene with OIDN to see if this build has it."""
+    test = bpy.data.scenes.new("oidn_probe")
+    try:
+        test.render.engine = "CYCLES"
+        test.cycles.samples = 1
+        test.cycles.use_denoising = True
+        test.cycles.denoiser = "OPENIMAGEDENOISE"
+        test.render.resolution_x = test.render.resolution_y = 8
+        cam = bpy.data.objects.new("probe_cam", bpy.data.cameras.new("probe_cam"))
+        test.collection.objects.link(cam)
+        test.camera = cam
+        bpy.ops.render.render(scene=test.name)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"denoiser unavailable: {e}", flush=True)
+        return False
+    finally:
+        bpy.data.scenes.remove(test)
+
+
 def build(shot):
     scene = bpy.context.scene
     for o in list(bpy.data.objects):
@@ -502,11 +523,14 @@ def build(shot):
         r.engine = "CYCLES"
         cyc = scene.cycles
         cyc.samples = shot["samples"]
-        cyc.use_denoising = True
-        try:
+        cyc.use_denoising = denoise_available()
+        if cyc.use_denoising:
             cyc.denoiser = "OPENIMAGEDENOISE"
-        except TypeError:
-            pass
+        else:
+            # distro Blender builds often lack OpenImageDenoise: render without
+            # it, with more samples to keep the noise down
+            cyc.samples = max(cyc.samples, 128)
+            say("STAGE", "no denoiser in this Blender build, using more samples")
         cyc.use_adaptive_sampling = True
         cyc.max_bounces = 6
         prefs = bpy.context.preferences.addons["cycles"].preferences
