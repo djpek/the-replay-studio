@@ -72,9 +72,10 @@ pub struct JobState {
 #[derive(Resource, Default, Clone)]
 pub struct RenderJob(pub Arc<Mutex<JobState>>);
 
-/// Set by the UI; picked up by the export system.
+/// Set by the UI; picked up by the export system. `.1`: render a single
+/// photo of the current view with this engine instead of the camera path.
 #[derive(Resource, Default)]
-pub struct ExportRequest(pub bool);
+pub struct ExportRequest(pub bool, pub Option<Engine>);
 
 // ------------------------------------------------------------- shot format
 
@@ -143,6 +144,8 @@ struct Shot<'a> {
     /// Per frame: [px,py,pz, qx,qy,qz,qw, vertical fov degrees] (Bevy space).
     camera: Vec<[f32; 8]>,
     cars: &'a [ShotCar],
+    /// Photo mode: render only this frame (1-based) to photo.png.
+    still_frame: Option<usize>,
 }
 
 /// Everything the export needs from the app, gathered by the caller.
@@ -158,6 +161,8 @@ pub struct ExportInput<'a> {
     pub rigs: std::collections::HashMap<u8, &'a crate::anim::Rig>,
     pub sun_dir: Vec3,
     pub repo: PathBuf,
+    /// Photo mode: (replay time, camera transform, vertical fov degrees).
+    pub still: Option<(f32, Transform, f32)>,
 }
 
 pub fn export_and_render(
@@ -165,36 +170,48 @@ pub fn export_and_render(
     settings: &ExportSettings,
     job: &RenderJob,
 ) -> Result<PathBuf, String> {
-    let (t0, t1) = input
-        .path
-        .span()
-        .ok_or("add at least two keyframes first")?;
-    if input.path.keys.len() < 2 || t1 - t0 < 0.05 {
-        return Err("add at least two keyframes at different times".into());
-    }
+    let photo = input.still.is_some();
     let stem = Path::new(input.replay_name)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let stamp = chrono_like_stamp();
-    let out_dir = input
-        .repo
-        .join("renders")
-        .join(format!("{}_{stamp}", sanitize(&stem)));
+    let out_dir = input.repo.join("renders").join(format!(
+        "{}{}_{stamp}",
+        if photo { "photo_" } else { "" },
+        sanitize(&stem)
+    ));
+
+    let (times, camera): (Vec<f32>, Vec<[f32; 8]>) = if let Some((t, tf, fov)) = input.still {
+        // three frames around the moment so motion blur has something to work with
+        let dt = 1.0 / settings.fps as f32;
+        let (p, r) = (tf.translation, tf.rotation);
+        let c = [p.x, p.y, p.z, r.x, r.y, r.z, r.w, fov];
+        (vec![t - dt, t, t + dt], vec![c; 3])
+    } else {
+        let (t0, t1) = input
+            .path
+            .span()
+            .ok_or("add at least two keyframes first")?;
+        if input.path.keys.len() < 2 || t1 - t0 < 0.05 {
+            return Err("add at least two keyframes at different times".into());
+        }
+        let n = ((t1 - t0) * settings.fps as f32).ceil() as usize + 1;
+        let times: Vec<f32> = (0..n)
+            .map(|i| t0 + i as f32 / settings.fps as f32)
+            .collect();
+        let camera = times
+            .iter()
+            .map(|&t| {
+                let (p, r, f) = input.path.sample(t).unwrap();
+                [p.x, p.y, p.z, r.x, r.y, r.z, r.w, f]
+            })
+            .collect();
+        (times, camera)
+    };
+    let n = times.len();
+    let t0 = times[0];
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-
-    let n = ((t1 - t0) * settings.fps as f32).ceil() as usize + 1;
-    let times: Vec<f32> = (0..n)
-        .map(|i| t0 + i as f32 / settings.fps as f32)
-        .collect();
-
-    let camera: Vec<[f32; 8]> = times
-        .iter()
-        .map(|&t| {
-            let (p, r, f) = input.path.sample(t).unwrap();
-            [p.x, p.y, p.z, r.x, r.y, r.z, r.w, f]
-        })
-        .collect();
 
     let mut cars = Vec::new();
     for (id, car) in &input.replay.cars {
@@ -292,6 +309,7 @@ pub fn export_and_render(
         track,
         camera,
         cars: &cars,
+        still_frame: photo.then_some(2),
     };
     let shot_path = out_dir.join("shot.json");
     let text = serde_json::to_string(&shot).map_err(|e| e.to_string())?;
@@ -307,7 +325,7 @@ pub fn export_and_render(
         shot_path.display()
     );
 
-    launch_blender(&input.repo, &shot_path, &out_dir, n as u32, job)?;
+    launch_blender(&input.repo, &shot_path, &out_dir, if photo { 1 } else { n as u32 }, job)?;
     Ok(out_dir)
 }
 
@@ -322,7 +340,7 @@ fn launch_blender(
     if !script.exists() {
         return Err(format!("missing {}", script.display()));
     }
-    let blender = std::env::var("BLENDER").unwrap_or_else(|_| "blender".into());
+    let blender = std::env::var("BLENDER").unwrap_or_else(|_| find_blender());
     let mut child = std::process::Command::new(&blender)
         .arg("-b")
         .arg("--factory-startup")
@@ -393,6 +411,29 @@ fn launch_blender(
         }
     });
     Ok(())
+}
+
+/// Newest portable Blender in ~/opt/blender-*/ (official builds have EEVEE
+/// Next, OpenImageDenoise and GPU Cycles), else the one on PATH.
+fn find_blender() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut found: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir(Path::new(&home).join("opt"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ver = name.strip_prefix("blender-")?.split('-').next()?.to_string();
+            let v: Vec<u32> = ver.split('.').filter_map(|x| x.parse().ok()).collect();
+            let bin = e.path().join("blender");
+            bin.exists().then_some((v, bin))
+        })
+        .collect();
+    found.sort();
+    found
+        .pop()
+        .map(|(_, p)| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "blender".into())
 }
 
 fn sanitize(s: &str) -> String {

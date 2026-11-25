@@ -24,17 +24,32 @@ for img in bpy.data.images:
             if os.path.exists(p):
                 img.filepath = p
                 break
-# Sketchfab re-exports often name textures after the material instead
-# ("EXT_SKIN_(1).png"); hook those up to materials whose base colour is missing.
+# Sketchfab re-exports often name textures differently from materials
+# ("EXT_CARPAINT" -> "ext_skin.png", "EXT_TIRES" -> "tyre_d.png"): match on
+# the meaningful words, with a few synonyms, for materials missing a colour map.
 import re
+
+GENERIC = {"ext", "int", "color", "colour", "d", "diffuse", "albedo", "basecolor", "map", "tex", "texture", "mat", "material"}
+SYN = {"carpaint": "skin", "paint": "skin", "body": "skin", "livery": "skin", "tires": "tyre", "tire": "tyre",
+       "tyres": "tyre", "stter": "steer", "mechanicals": "mecanicals", "mecanicalsparts": "mecanicals"}
+
+
+def words(name):
+    name = re.sub(r"_\(\d+\)|\.\d{3}$", "", os.path.splitext(name.lower())[0])
+    out = set()
+    for w in re.split(r"[^a-z0-9]+", name):
+        w = re.sub(r"\d+$", "", w)
+        if w and w not in GENERIC:
+            out.add(SYN.get(w, w))
+    return out
+
 
 files = {}
 for d in tex_dirs:
     if os.path.isdir(d):
         for f in os.listdir(d):
             if f.lower().endswith((".png", ".jpg", ".jpeg")):
-                key = re.sub(r"[^a-z0-9]", "", re.sub(r"_\(\d+\)", "", os.path.splitext(f)[0].lower()))
-                files.setdefault(key, os.path.join(d, f))
+                files.setdefault(f, os.path.join(d, f))
 fixed = 0
 for mat in bpy.data.materials:
     if not mat.use_nodes:
@@ -42,17 +57,37 @@ for mat in bpy.data.materials:
     bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
     if bsdf is None:
         continue
+    lname = mat.name.lower()
+    # converted models default everything to fully metallic -> grey mirrors
+    if not bsdf.inputs["Metallic"].is_linked and not any(k in lname for k in ("chrome", "metal", "rim", "disc", "exhaust", "echap", "alu")):
+        bsdf.inputs["Metallic"].default_value = 0.0
     link = next((l for l in mat.node_tree.links if l.to_socket == bsdf.inputs["Base Color"]), None)
     ok = link and link.from_node.type == "TEX_IMAGE" and link.from_node.image and os.path.exists(bpy.path.abspath(link.from_node.image.filepath))
     if ok:
         continue
-    key = re.sub(r"[^a-z0-9]", "", re.sub(r"\.\d{3}$", "", mat.name.lower()))
-    path = files.get(key)
-    if not path:
+    if "glass" in lname:
+        continue
+    mw = words(mat.name)
+    full = re.sub(r"[^a-z0-9]", "", re.sub(r"\.\d{3}$", "", lname))
+    best, score = None, 0
+    for f, path in files.items():
+        fw = words(f)
+        common = mw & fw
+        if not common:
+            continue
+        sc = len(common) / len(mw | fw)
+        if "skin" in common or "tyre" in common or "carbon" in common:
+            sc += 0.5
+        if re.sub(r"[^a-z0-9]", "", re.sub(r"_\(\d+\)", "", os.path.splitext(f.lower())[0])) == full:
+            sc += 0.3
+        if sc > score:
+            best, score = path, sc
+    if not best or score < 0.3:
         continue
     tex = mat.node_tree.nodes.new("ShaderNodeTexImage")
-    tex.image = bpy.data.images.load(path, check_existing=True)
+    tex.image = bpy.data.images.load(best, check_existing=True)
     mat.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    print(f"  {mat.name} <- {os.path.basename(best)}  ({score:.2f})")
     fixed += 1
 print(f"textures matched by material name: {fixed}")
 # Drop references to files that don't exist so the exporter doesn't choke.

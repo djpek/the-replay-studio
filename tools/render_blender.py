@@ -75,12 +75,23 @@ def animate(id_data, data_path, channels, frames, interp="LINEAR"):
     if ad.action is None:
         ad.action = bpy.data.actions.new(f"{id_data.name}_act")
     act = ad.action
+    if hasattr(act, "fcurves"):
+        curves = act.fcurves  # Blender < 4.4
+    else:
+        # Blender 4.4+/5.x layered actions: curves live in a slot's channelbag
+        if ad.action_slot is None:
+            slot = act.slots.new(id_type=id_data.id_type, name=id_data.name)
+            ad.action_slot = slot
+        if not act.layers:
+            act.layers.new("Layer").strips.new(type="KEYFRAME")
+        strip = act.layers[0].strips[0]
+        curves = (strip.channelbag(ad.action_slot) or strip.channelbags.new(ad.action_slot)).fcurves
     n = len(frames)
     for idx, vals in enumerate(channels):
-        old = act.fcurves.find(data_path, index=idx)
+        old = curves.find(data_path, index=idx)
         if old is not None:
-            act.fcurves.remove(old)
-        fc = act.fcurves.new(data_path, index=idx)
+            curves.remove(old)
+        fc = curves.new(data_path, index=idx)
         fc.keyframe_points.add(n)
         co = np.empty(2 * n, dtype=np.float32)
         co[0::2] = frames
@@ -121,6 +132,55 @@ ROAD = ["asph", "apsh", "road", "pit", "conc", "curb", "kerb", "track", "tarmac"
 OVERLAY = ["marble", "groove", "decal", "skid", "rubber", "dirt", "shadow", "starts", "logo", "spons", "paint"]
 
 
+# ------------------------------------------------------------------ compat
+# Works on Blender 4.0 (legacy EEVEE) and 4.2+/5.x (EEVEE Next): material
+# blend modes and the colour-mix node changed between them.
+
+def set_blend(mat, mode):
+    """mode: OPAQUE | CLIP | BLEND"""
+    try:
+        mat.blend_method = mode
+    except (AttributeError, TypeError):
+        pass
+    if hasattr(mat, "surface_render_method"):
+        mat.surface_render_method = "BLENDED" if mode == "BLEND" else "DITHERED"
+    try:
+        mat.shadow_method = {"BLEND": "NONE", "CLIP": "CLIP"}.get(mode, "OPAQUE")
+    except (AttributeError, TypeError):
+        pass
+    if hasattr(mat, "use_transparent_shadow"):
+        mat.use_transparent_shadow = mode != "OPAQUE"
+
+
+def blend_mode(mat):
+    bm = getattr(mat, "blend_method", None)
+    if bm in ("BLEND", "HASHED"):
+        return "BLEND"
+    if bm == "CLIP":
+        return "CLIP"
+    if getattr(mat, "surface_render_method", "") == "BLENDED":
+        return "BLEND"
+    return "OPAQUE"
+
+
+def mix_rgb(nt, blend, fac):
+    """Colour mix node; returns (node, input A, input B, output)."""
+    try:
+        m = nt.nodes.new("ShaderNodeMix")
+        m.data_type = "RGBA"
+        m.blend_type = blend
+        m.inputs[0].default_value = fac
+        a = next(i for i in m.inputs if i.name == "A" and i.type == "RGBA")
+        b = next(i for i in m.inputs if i.name == "B" and i.type == "RGBA")
+        out = next(o for o in m.outputs if o.name == "Result" and o.type == "RGBA")
+        return m, a, b, out
+    except Exception:  # noqa: BLE001
+        m = nt.nodes.new("ShaderNodeMixRGB")
+        m.blend_type = blend
+        m.inputs["Fac"].default_value = fac
+        return m, m.inputs[1], m.inputs[2], m.outputs["Color"]
+
+
 def principled(mat):
     if not mat or not mat.use_nodes:
         return None
@@ -138,8 +198,7 @@ def cutout(mat, bsdf, threshold=0.5):
     m.inputs[1].default_value = threshold
     nt.links.new(link.from_socket, m.inputs[0])
     nt.links.new(m.outputs[0], bsdf.inputs["Alpha"])
-    mat.blend_method = "CLIP"
-    mat.shadow_method = "CLIP"
+    set_blend(mat, "CLIP")
 
 
 def fix_car_materials(objs):
@@ -153,8 +212,14 @@ def fix_car_materials(objs):
             bsdf = principled(mat)
             if bsdf is None:
                 continue
-            if mat.blend_method == "BLEND" and not any(k in mat.name.lower() for k in SEE_THROUGH):
+            if blend_mode(mat) == "BLEND" and not any(k in mat.name.lower() for k in SEE_THROUGH):
                 cutout(mat, bsdf)
+            # converted models often default to fully metallic: grey mirrors
+            lname = mat.name.lower()
+            mt = bsdf.inputs["Metallic"]
+            if (not mt.is_linked and mt.default_value > 0.5
+                    and not any(k in lname for k in ("chrome", "metal", "rim", "disc", "exhaust", "echap", "alu"))):
+                mt.default_value = 0.0
 
 
 def car_paint(objs):
@@ -168,7 +233,7 @@ def car_paint(objs):
                 continue
             seen.add(mat.name)
             b = principled(mat)
-            if b is None or mat.blend_method != "OPAQUE":
+            if b is None or blend_mode(mat) != "OPAQUE":
                 continue
             name = mat.name.lower()
             if any(k in name for k in ("tire", "tyre", "rubber", "glass", "light", "carbon", "interior", "seat")):
@@ -202,7 +267,18 @@ def fix_track_materials(objs):
             bsdf = principled(mat)
             if bsdf is None:
                 continue
+            # coloured specular tints in some exports (Spa: red x2.4 = pink road)
+            st = bsdf.inputs.get("Specular Tint")
+            if st is not None and not st.is_linked:
+                if st.type == "RGBA":
+                    st.default_value = (1.0, 1.0, 1.0, 1.0)
+                else:
+                    st.default_value = 0.0
             nt = mat.node_tree
+            lname = base_name(mat.name).lower()
+            if (lname.startswith("grass") or lname.startswith("green")) and grass_material(mat, bsdf):
+                stats["grass"] += 1
+                continue
             link = next((l for l in nt.links if l.to_socket == bsdf.inputs["Base Color"]), None)
             if link is None or link.from_node.type != "TEX_IMAGE" or link.from_node.image is None:
                 continue
@@ -215,10 +291,22 @@ def fix_track_materials(objs):
             img.pixels.foreach_get(px)
             name = mat.name.lower()
             if px.max() == 0.0:
+                if grass_material(mat, bsdf):
+                    stats["grass"] += 1
+                    continue
                 nt.links.remove(link)
                 bsdf.inputs["Base Color"].default_value = (0.028, 0.07, 0.016, 1.0)
                 bsdf.inputs["Roughness"].default_value = 0.95
                 stats["grass"] += 1
+                continue
+            if any(k in name for k in ROAD_SURFACE) and not any(k in name for k in NOT_SURFACE + OVERLAY):
+                al = next((l for l in nt.links if l.to_socket == bsdf.inputs["Alpha"]), None)
+                if al:
+                    nt.links.remove(al)
+                bsdf.inputs["Alpha"].default_value = 1.0
+                set_blend(mat, "OPAQUE")
+                if road_detail(mat, bsdf):
+                    stats["road"] = stats.get("road", 0) + 1
                 continue
             clear = float((px[3::4] < 0.5).mean())
             if clear > 0.05 and not any(k in name for k in ROAD):
@@ -226,8 +314,7 @@ def fix_track_materials(objs):
                     nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
                 mat.use_backface_culling = False
                 if any(k in name for k in OVERLAY):
-                    mat.blend_method = "BLEND"
-                    mat.shadow_method = "NONE"
+                    set_blend(mat, "BLEND")
                     stats["blend"] += 1
                 else:
                     cutout(mat, bsdf, 0.4)
@@ -267,6 +354,200 @@ def generated_track_materials(objs):
             elif name == "barrier":
                 bsdf.inputs["Metallic"].default_value = 0.6
                 bsdf.inputs["Roughness"].default_value = 0.35
+
+
+# ------------------------------------------------------------------ assets
+
+ASSETS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models"))
+ROAD_SURFACE = ["asph", "apsh", "road", "tarmac", "track", "pit"]
+NOT_SURFACE = ["grass", "grs", "sand", "gravel", "kerb", "curb", "conc", "line", "paint", "logo", "decal",
+               "skid", "marble", "dirt", "shadow", "white", "yellow", "red", "blue", "spons"]
+_asphalt = {}
+
+
+def asphalt_images():
+    """Poly Haven 'Asphalt Track' (CC0) detail maps, loaded once."""
+    if _asphalt:
+        return _asphalt
+    d = os.path.join(ASSETS, "textures", "asphalt")
+    for key, pat in (("diff", "_diff_"), ("rough", "_rough_"), ("nor", "_nor_gl_")):
+        f = next((os.path.join(d, x) for x in sorted(os.listdir(d)) if pat in x), None) if os.path.isdir(d) else None
+        if not f:
+            return {}
+        img = bpy.data.images.load(f, check_existing=True)
+        if key != "diff":
+            img.colorspace_settings.name = "Non-Color"
+        _asphalt[key] = img
+    img = _asphalt["diff"]
+    px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    _asphalt["mean"] = float(px.reshape(-1, 4)[::97, :3].mean())
+    return _asphalt
+
+
+def road_detail(mat, bsdf):
+    """World-space asphalt grain on a road material: kills colour casts in the
+    original texture (Spa's pink tarmac) and adds real roughness/bump."""
+    a = asphalt_images()
+    if not a:
+        return False
+    nt = mat.node_tree
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (0.22, 0.22, 0.22)
+    nt.links.new(geo.outputs["Position"], mp.inputs["Vector"])
+
+    def tex(img):
+        t = nt.nodes.new("ShaderNodeTexImage")
+        t.image = img
+        t.projection = "FLAT"
+        nt.links.new(mp.outputs["Vector"], t.inputs["Vector"])
+        return t
+
+    diff = tex(a["diff"])
+    _, na, nb, nout = mix_rgb(nt, "MULTIPLY", 1.0)
+    nt.links.new(diff.outputs["Color"], na)
+    k = min(4.0, 0.5 / max(a["mean"], 1e-3))
+    nb.default_value = (k, k, k, 1)
+
+    link = next((l for l in nt.links if l.to_socket == bsdf.inputs["Base Color"]), None)
+    hs = nt.nodes.new("ShaderNodeHueSaturation")
+    hs.inputs["Saturation"].default_value = 0.3
+    if link:
+        nt.links.new(link.from_socket, hs.inputs["Color"])
+    else:
+        hs.inputs["Color"].default_value = bsdf.inputs["Base Color"].default_value
+    _, ma, mb, mout = mix_rgb(nt, "MULTIPLY", 0.75)
+    nt.links.new(hs.outputs["Color"], ma)
+    nt.links.new(nout, mb)
+    nt.links.new(mout, bsdf.inputs["Base Color"])
+
+    if not bsdf.inputs["Roughness"].is_linked:
+        r = tex(a["rough"])
+        mr = nt.nodes.new("ShaderNodeMapRange")
+        mr.inputs["To Min"].default_value = 0.55
+        mr.inputs["To Max"].default_value = 0.95
+        nt.links.new(r.outputs["Color"], mr.inputs["Value"])
+        nt.links.new(mr.outputs["Result"], bsdf.inputs["Roughness"])
+    if not bsdf.inputs["Normal"].is_linked:
+        n = tex(a["nor"])
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nm.inputs["Strength"].default_value = 0.6
+        nt.links.new(n.outputs["Color"], nm.inputs["Color"])
+        nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    return True
+
+
+_grass = {}
+
+
+def grass_image():
+    """The installed tiling grass texture (models/textures/grass, any *BaseColor*)."""
+    if "img" in _grass:
+        return _grass["img"]
+    _grass["img"] = None
+    root = os.path.join(ASSETS, "textures", "grass")
+    for dp, _, fs in os.walk(root):
+        for f in sorted(fs):
+            fl = f.lower()
+            if any(k in fl for k in ("basecolor", "albedo", "diffuse", "color")) and fl.endswith((".jpg", ".jpeg", ".png")):
+                _grass["img"] = bpy.data.images.load(os.path.join(dp, f), check_existing=True)
+                return _grass["img"]
+    return None
+
+
+def grass_material(mat, bsdf):
+    """Replace a track's grass with the tiling grass, mapped in world space
+    (~4 m per tile) so it never stretches."""
+    img = grass_image()
+    if img is None:
+        return False
+    nt = mat.node_tree
+    for l in list(nt.links):
+        if l.to_node == bsdf and l.to_socket.name in ("Base Color", "Alpha", "Normal", "Roughness", "Metallic"):
+            nt.links.remove(l)
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (0.25, 0.25, 0.25)
+    nt.links.new(geo.outputs["Position"], mp.inputs["Vector"])
+    t = nt.nodes.new("ShaderNodeTexImage")
+    t.image = img
+    t.projection = "FLAT"
+    nt.links.new(mp.outputs["Vector"], t.inputs["Vector"])
+    # large-scale colour variation so it doesn't read as one repeated tile
+    noise = nt.nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = 0.02
+    nt.links.new(geo.outputs["Position"], noise.inputs["Vector"])
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (0.75, 0.8, 0.65, 1)
+    ramp.color_ramp.elements[1].color = (1.1, 1.05, 0.9, 1)
+    nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+    _, ga, gb, gout = mix_rgb(nt, "MULTIPLY", 1.0)
+    nt.links.new(t.outputs["Color"], ga)
+    nt.links.new(ramp.outputs["Color"], gb)
+    nt.links.new(gout, bsdf.inputs["Base Color"])
+    bsdf.inputs["Alpha"].default_value = 1.0
+    bsdf.inputs["Roughness"].default_value = 0.95
+    bsdf.inputs["Metallic"].default_value = 0.0
+    for key in ("Specular IOR Level", "Specular"):
+        if key in bsdf.inputs:
+            bsdf.inputs[key].default_value = 0.15
+    set_blend(mat, "OPAQUE")
+    return True
+
+
+def setup_world(scene, d):
+    """Sky: Poly Haven HDRI (CC0) turned so its sun sits where the replay's
+    sun is; falls back to the procedural Nishita sky."""
+    world = scene.world or bpy.data.worlds.new("world")
+    scene.world = world
+    world.use_nodes = True
+    wn = world.node_tree
+    bg = next(n for n in wn.nodes if n.type == "BACKGROUND")
+    hd = os.path.join(ASSETS, "hdri")
+    files = sorted(f for f in os.listdir(hd) if f.endswith((".hdr", ".exr"))) if os.path.isdir(hd) else []
+    files.sort(key=lambda f: "puresky" not in f)
+    if files:
+        img = bpy.data.images.load(os.path.join(hd, files[0]), check_existing=True)
+        small = img.copy()
+        small.scale(256, 128)
+        px = np.empty(256 * 128 * 4, dtype=np.float32)
+        small.pixels.foreach_get(px)
+        lum = px.reshape(128, 256, 4)[:, :, :3].sum(axis=2)
+        row, col = np.unravel_index(np.argmax(lum), lum.shape)
+        bpy.data.images.remove(small)
+        u = (col + 0.5) / 256.0
+        a = (u - 0.5) * 2.0 * math.pi            # = atan2(y, -x) of the image sun
+        phi_img = math.pi - a                     # = atan2(y, x)
+        s = -d
+        phi_target = math.atan2(s.y, s.x)
+        env = wn.nodes.new("ShaderNodeTexEnvironment")
+        env.image = img
+        tc = wn.nodes.new("ShaderNodeTexCoord")
+        mp = wn.nodes.new("ShaderNodeMapping")
+        mp.inputs["Rotation"].default_value = (0, 0, phi_img - phi_target)
+        wn.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
+        wn.links.new(mp.outputs["Vector"], env.inputs["Vector"])
+        # full brightness where the camera sees the sky, dimmer as light
+        # (the sun lamp already does the direct light)
+        lp = wn.nodes.new("ShaderNodeLightPath")
+        mix = wn.nodes.new("ShaderNodeMath")
+        mix.operation = "MULTIPLY_ADD"
+        mix.inputs[1].default_value = 0.6     # camera: 0.4 + 0.6 = 1.0
+        mix.inputs[2].default_value = 0.4
+        wn.links.new(lp.outputs["Is Camera Ray"], mix.inputs[0])
+        wn.links.new(env.outputs["Color"], bg.inputs["Color"])
+        wn.links.new(mix.outputs["Value"], bg.inputs["Strength"])
+        print(f"sky: {files[0]} (sun at row {row}, rotated {math.degrees(phi_img - phi_target):.0f} deg)", flush=True)
+        return
+    sky = wn.nodes.new("ShaderNodeTexSky")
+    sky.sky_type = "NISHITA"
+    sky.sun_disc = False
+    sky.sun_elevation = max(math.asin(max(-1.0, min(1.0, -d.z))), math.radians(5))
+    sky.sun_rotation = math.atan2(-d.x, -d.y)
+    sky.altitude = 200.0
+    wn.links.new(sky.outputs["Color"], bg.inputs["Color"])
+    bg.inputs["Strength"].default_value = 0.9
 
 
 # ------------------------------------------------------------------ scene
@@ -492,31 +773,23 @@ def build(shot):
     scene.collection.objects.link(sun)
     sun.rotation_mode = "QUATERNION"
     sun.rotation_quaternion = (-d).to_track_quat("Z", "Y")
-    if hasattr(sun_data, "shadow_cascade_max_distance"):
-        sun_data.shadow_cascade_max_distance = 400.0
-        sun_data.shadow_cascade_count = 4
-        sun_data.use_contact_shadow = True
+    for k, v in (("shadow_cascade_max_distance", 400.0), ("shadow_cascade_count", 4),
+                 ("use_contact_shadow", True), ("use_shadow_jitter", True), ("shadow_jitter_overblur", 10.0)):
+        if hasattr(sun_data, k):
+            setattr(sun_data, k, v)
 
-    world = scene.world or bpy.data.worlds.new("world")
-    scene.world = world
-    world.use_nodes = True
-    wn = world.node_tree
-    bg = next(n for n in wn.nodes if n.type == "BACKGROUND")
-    sky = wn.nodes.new("ShaderNodeTexSky")
-    sky.sky_type = "NISHITA"
-    sky.sun_disc = False
-    sky.sun_elevation = max(math.asin(max(-1.0, min(1.0, -d.z))), math.radians(5))
-    sky.sun_rotation = math.atan2(-d.x, -d.y)
-    sky.altitude = 200.0
-    wn.links.new(sky.outputs["Color"], bg.inputs["Color"])
-    bg.inputs["Strength"].default_value = 0.35
-    brighten_world(scene)
+    setup_world(scene, d)
 
     # Render settings.
     r = scene.render
     try:
         scene.view_settings.view_transform = "AgX"
-        scene.view_settings.look = "AgX - Medium High Contrast"
+        for look in ("AgX - Medium High Contrast", "Medium High Contrast"):
+            try:
+                scene.view_settings.look = look
+                break
+            except TypeError:
+                continue
     except TypeError:
         scene.view_settings.view_transform = "Filmic"
     if shot["engine"] == "CYCLES":
@@ -553,20 +826,35 @@ def build(shot):
         r.use_motion_blur = shot["motion_blur"]
         r.motion_blur_shutter = 0.5
     else:
-        r.engine = "BLENDER_EEVEE"
+        engines = {e.identifier for e in r.bl_rna.properties["engine"].enum_items}
+        r.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in engines else "BLENDER_EEVEE"
         ee = scene.eevee
         ee.taa_render_samples = shot["samples"]
-        ee.use_gtao = True
-        ee.gtao_distance = 1.5
-        ee.use_bloom = True
-        ee.bloom_intensity = 0.03
-        ee.use_ssr = True
-        ee.use_ssr_refraction = True
-        ee.use_soft_shadows = True
-        ee.shadow_cascade_size = "4096"
-        ee.use_motion_blur = shot["motion_blur"]
-        ee.motion_blur_shutter = 0.5
-        ee.motion_blur_steps = 2
+
+        def opt(obj, **kw):
+            for k, v in kw.items():
+                if hasattr(obj, k):
+                    try:
+                        setattr(obj, k, v)
+                    except (TypeError, AttributeError):
+                        pass
+
+        if hasattr(ee, "use_raytracing"):
+            # EEVEE Next (Blender 4.2+): ray-traced reflections + GI
+            opt(ee, use_raytracing=True, ray_tracing_method="SCREEN", use_shadows=True,
+                shadow_ray_count=2, shadow_step_count=8, use_fast_gi=True,
+                fast_gi_method="GLOBAL_ILLUMINATION", fast_gi_distance=20.0,
+                use_volumetric_shadows=False, shadow_resolution_scale=1.0,
+                shadow_pool_size="1024")
+            if hasattr(ee, "ray_tracing_options"):
+                opt(ee.ray_tracing_options, resolution_scale="1", use_denoise=True,
+                    screen_trace_quality=0.5, trace_max_roughness=0.6)
+            say("STAGE", "EEVEE (ray traced)")
+        else:
+            opt(ee, use_gtao=True, gtao_distance=1.5, use_bloom=True, bloom_intensity=0.03,
+                use_ssr=True, use_ssr_refraction=True, use_soft_shadows=True, shadow_cascade_size="4096")
+        opt(ee, use_motion_blur=shot["motion_blur"], motion_blur_shutter=0.5, motion_blur_steps=2)
+        opt(r, use_motion_blur=shot["motion_blur"], motion_blur_shutter=0.5)
     r.image_settings.file_format = "PNG"
     r.image_settings.color_mode = "RGB"
     r.film_transparent = False
@@ -603,6 +891,14 @@ def main():
         say("FRAME", f"{sc.frame_current} {n} {time.time() - t0:.1f}")
 
     bpy.app.handlers.render_write.append(on_write)
+    if shot.get("still_frame"):
+        scene.frame_set(shot["still_frame"])
+        photo = os.path.join(out, "photo.png")
+        scene.render.filepath = photo
+        bpy.ops.render.render(write_still=True)
+        say("FRAME", f"1 1 {time.time() - t0:.1f}")
+        say("VIDEO", photo)
+        return
     # One animation render: Blender keeps the scene loaded between frames
     # instead of re-syncing everything for each still.
     scene.render.filepath = os.path.join(out, "frames", "f_#####")

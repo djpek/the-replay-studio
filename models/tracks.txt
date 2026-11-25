@@ -6,6 +6,6 @@
 #                         python3 tools/align_track.py <file.glb> path.csv
 IMOLA = imola/source/rj_imola_2024.glb | yaw=0.0682 mirror_x=0 offset=-205.834,15.077,379.299 scale=1.00038
 MONZA = monza/source/untitled.glb | yaw=-0.0599 mirror_x=0 offset=-105.728,-198.447,48.493 scale=1.00087
-ROADATLANTA = road-atlanta/road_atlanta.glb | yaw=-1.6734 mirror_x=1 offset=3.151,5.515,-6.315 scale=1.00209
+ROADATLANTA = road-atlanta/road_atlanta.glb | yaw=-1.6801 mirror_x=1 offset=3.406,5.519,-6.029 scale=1.00170
 COTA = cota/cota.glb | yaw=-0.6971 mirror_x=1 offset=70.157,133.846,-398.540 scale=1.00124
 SPA = spa/source/spa.glb | yaw=-0.0070 mirror_x=0 offset=81.053,0.986,-10.012

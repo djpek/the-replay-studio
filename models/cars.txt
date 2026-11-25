@@ -43,8 +43,8 @@ SC63    = lamborghini-sc63/source/converted.glb | scale=100
 83_26_AFCO = ferrari-499p/source/499p.glb | scale=100
 TOYOT   = toyota-gr010/source/gr010_single.glb
 GR010   = toyota-gr010/source/gr010_single.glb
-PEUG    = peugeot-9x8/source/Peugeot 9x8.glb | offset=0,0.049,0
-9X8     = peugeot-9x8/source/Peugeot 9x8.glb | offset=0,0.049,0
+PEUG    = peugeot-9x8-evo/source/converted.glb | scale=100
+9X8     = peugeot-9x8-evo/source/converted.glb | scale=100
 ALPI    = alpine-a424/source/alpine_a424.glb
 ISOTTA  = isotta-tipo6/source/Isotta Fraschini Tipo 6 LMH-C.glb | yaw=180
 GLICK   = glickenhaus-007/source/converted.glb | scale=100

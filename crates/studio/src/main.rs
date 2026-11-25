@@ -37,6 +37,10 @@ struct Args {
     dist: Option<f32>,
     /// Export the saved camera path and render it, then quit.
     export: bool,
+    /// With --screenshot: capture this many frames at 30 fps (out_0000.png ..).
+    seq: u32,
+    /// Render a Blender photo of the start view, then quit.
+    photo: Option<export::Engine>,
 }
 
 fn parse_args() -> Args {
@@ -47,6 +51,16 @@ fn parse_args() -> Args {
             "--screenshot" => a.shot = it.next().map(PathBuf::from),
             "--clean" => a.clean = true,
             "--export" => a.export = true,
+            "--photo" => {
+                a.photo = it.next().map(|v| {
+                    if v.eq_ignore_ascii_case("cycles") {
+                        export::Engine::Cycles
+                    } else {
+                        export::Engine::Eevee
+                    }
+                })
+            }
+            "--seq" => a.seq = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--yaw" => {
                 a.yaw = it
                     .next()
@@ -113,12 +127,13 @@ fn main() {
             enable_multipass_for_primary_context: true,
         })
         .insert_resource(Pending(args.replay.clone()))
-        .insert_resource(AutoExport(args.export, 0))
+        .insert_resource(AutoExport(args.export, 0, args.photo))
         .insert_resource(Capture {
             path: args.shot.clone(),
             clean: args.clean,
             at: args.at,
             frames: 0,
+            seq: args.seq,
         })
         .insert_resource(Playback {
             speed: 1.0,
@@ -178,6 +193,7 @@ struct Capture {
     clean: bool,
     at: Option<f32>,
     frames: u32,
+    seq: u32,
 }
 
 #[derive(Resource)]
@@ -462,7 +478,13 @@ fn fix_track_materials(
             if done.contains(&id) {
                 continue;
             }
-            let Some(mat) = mats.get(id) else { continue };
+            let Some(m) = mats.get_mut(id) else { continue };
+            // Some exports carry a coloured specular tint (Spa's asphalt:
+            // red x2.4), which shows as pink tarmac.
+            // Keep its strength (glTF specularFactor 0 arrives as black), drop the hue.
+            let st = m.specular_tint.to_linear();
+            let g = ((st.red + st.green + st.blue) / 3.0).min(1.0);
+            m.specular_tint = Color::linear_rgb(g, g, g);
             let lower = name.map(|n| n.0.to_lowercase()).unwrap_or_default();
             // Swap the track's own grass for the installed tiling grass
             // texture. Scale = how many metres one UV unit spans in the
@@ -482,6 +504,7 @@ fn fix_track_materials(
                         m.base_color = Color::srgb(0.9, 0.95, 0.85);
                         m.alpha_mode = AlphaMode::Opaque;
                         m.perceptual_roughness = 0.95;
+                        m.reflectance = 0.2;
                         m.uv_transform = bevy::math::Affine2::from_scale(Vec2::splat(span / 4.0));
                         // The model's own grass maps are empty (all zero): drop them
                         // or they black the new texture out.
@@ -495,7 +518,7 @@ fn fix_track_materials(
                     continue;
                 }
             }
-            let Some(tex) = mat.base_color_texture.clone() else {
+            let Some(tex) = mats.get(id).and_then(|m| m.base_color_texture.clone()) else {
                 done.insert(id);
                 continue;
             };
@@ -514,6 +537,45 @@ fn fix_track_materials(
             let clear = data.chunks_exact(4).filter(|p| p[3] < 128).count() as f32
                 / (data.len() / 4) as f32;
             let Some(m) = mats.get_mut(id) else { continue };
+            let is_surface = ["asph", "apsh", "road", "tarmac", "pit"]
+                .iter()
+                .any(|k| lower.contains(k))
+                && ![
+                    "groove", "line", "paint", "kerb", "curb", "grass", "sand", "gravel", "logo",
+                    "decal", "skid", "white", "yellow", "red", "blue",
+                ]
+                .iter()
+                .any(|k| lower.contains(k));
+            if is_surface && !all_zero {
+                // Neutralise colour casts (Spa's tarmac reads pink) and pull
+                // over-bright asphalt down to a realistic grey.
+                let mut sum = [0f64; 3];
+                for p in data.chunks_exact(4) {
+                    for c in 0..3 {
+                        sum[c] += p[c] as f64;
+                    }
+                }
+                let n = (data.len() / 4) as f64;
+                let lin = |v: f64| {
+                    let v = v / 255.0;
+                    if v <= 0.04045 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                let mean: Vec<f64> = sum.iter().map(|s| s / n).collect();
+                let l = (mean[0] + mean[1] + mean[2]) / 3.0;
+                let target = lin(l.min(92.0));
+                let f: Vec<f32> = mean
+                    .iter()
+                    .map(|&c| (target / lin(c).max(1e-4)).clamp(0.15, 1.6) as f32)
+                    .collect();
+                m.base_color = Color::linear_rgb(f[0], f[1], f[2]);
+                m.alpha_mode = AlphaMode::Opaque;
+                m.perceptual_roughness = m.perceptual_roughness.max(0.75);
+                continue;
+            }
             if all_zero {
                 m.base_color_texture = None;
                 m.base_color = Color::srgb(0.26, 0.40, 0.16);
@@ -581,6 +643,15 @@ fn fix_car_materials(
                     && !see_through.iter().any(|k| lower.contains(k))
                 {
                     m.alpha_mode = AlphaMode::Mask(0.5);
+                }
+                // converted models often default to fully metallic: grey mirrors
+                if m.metallic > 0.5
+                    && m.metallic_roughness_texture.is_none()
+                    && !["chrome", "metal", "rim", "disc", "exhaust", "echap", "alu"]
+                        .iter()
+                        .any(|k| lower.contains(k))
+                {
+                    m.metallic = 0.0;
                 }
             }
         }
@@ -1235,12 +1306,30 @@ fn camera_control(
             tf.rotation = rot;
         }
         CamMode::Chase => {
-            if let Some((p, r)) = target {
-                let fwd = (r * Vec3::Z).with_y(0.0).normalize_or(Vec3::Z);
-                let want = p - fwd * 9.5 + Vec3::Y * 3.0;
-                let k = 1.0 - (-dt * 6.0).exp();
-                tf.translation = tf.translation.lerp(want, k);
-                tf.look_at(p + Vec3::Y * 1.0 + fwd * 4.0, Vec3::Y);
+            // Worked out from replay time alone (no per-frame lerp), so it is
+            // equally smooth at any frame rate, when scrubbing and in exports:
+            // heading and height are averaged over the last ~0.5 s of the car.
+            if let (Some((p, r)), Some(l)) = (target, loaded.as_ref()) {
+                let mut fwd = Vec3::ZERO;
+                let mut y = 0.0;
+                let mut n = 0.0;
+                for i in 0..12 {
+                    let ti = playback.t - i as f32 * 0.04;
+                    if let Some((pi, ri)) = car_pose(l, cam.car, ti) {
+                        let w = 1.0 - i as f32 / 12.0;
+                        fwd += (ri * Vec3::Z).with_y(0.0).normalize_or_zero() * w;
+                        y += pi.y * w;
+                        n += w;
+                    }
+                }
+                let fwd = if fwd.length_squared() > 1e-6 {
+                    fwd.normalize()
+                } else {
+                    (r * Vec3::Z).with_y(0.0).normalize_or(Vec3::Z)
+                };
+                let base = p.with_y(if n > 0.0 { y / n } else { p.y });
+                tf.translation = base - fwd * 9.5 + Vec3::Y * 3.0;
+                tf.look_at(base + Vec3::Y * 1.0 + fwd * 4.0, Vec3::Y);
             }
         }
         CamMode::Orbit => {
@@ -1693,6 +1782,17 @@ fn path_panel(
                 export_req.0 = true;
             }
         });
+        ui.add_enabled_ui(!state.running, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("📷 Photo of this view:");
+                if ui.button("EEVEE").on_hover_text("fast, a few seconds").clicked() {
+                    export_req.1 = Some(export::Engine::Eevee);
+                }
+                if ui.button("Cycles").on_hover_text("path traced, best quality, slower").clicked() {
+                    export_req.1 = Some(export::Engine::Cycles);
+                }
+            });
+        });
         if state.running || state.out_dir.is_some() {
             ui.separator();
             let frac = if state.total > 0 { state.done as f32 / state.total as f32 } else { 0.0 };
@@ -1716,7 +1816,8 @@ fn path_panel(
                     }
                 }
                 if let Some(v) = &state.video {
-                    if ui.button("▶ Play video").clicked() {
+                    let label = if v.extension().is_some_and(|e| e == "png") { "🖼 Open photo" } else { "▶ Play video" };
+                    if ui.button(label).clicked() {
                         let _ = std::process::Command::new("xdg-open").arg(v).spawn();
                     }
                 }
@@ -1747,11 +1848,26 @@ fn run_export(
     settings: Res<export::ExportSettings>,
     job: Res<export::RenderJob>,
     sun: Query<&GlobalTransform, With<DirectionalLight>>,
+    playback: Res<Playback>,
+    cam_q: Query<(&Transform, &Projection), With<MainCam>>,
 ) {
-    if !req.0 {
+    let photo = req.1.take();
+    if !req.0 && photo.is_none() {
         return;
     }
     req.0 = false;
+    let mut settings = settings.clone();
+    let still = photo.and_then(|engine| {
+        settings.engine = engine;
+        // the camera is held still for a photo, so blur would smear the car
+        settings.motion_blur = false;
+        let (g, proj) = cam_q.single().ok()?;
+        let fov = match proj {
+            Projection::Perspective(p) => p.fov.to_degrees(),
+            _ => 50.0,
+        };
+        Some((playback.t, *g, fov))
+    });
     let Some(l) = loaded else { return };
     let mut models = std::collections::HashMap::new();
     for id in l.replay.cars.keys() {
@@ -1779,6 +1895,7 @@ fn run_export(
             .map(|g| g.forward().as_vec3())
             .unwrap_or(Vec3::new(-0.5, -0.7, -0.5)),
         repo: repo_dir(),
+        still,
     };
     if let Err(e) = export::export_and_render(input, &settings, &job) {
         let mut s = job.0.lock().unwrap();
@@ -1789,7 +1906,7 @@ fn run_export(
 }
 
 #[derive(Resource)]
-struct AutoExport(bool, u32);
+struct AutoExport(bool, u32, Option<export::Engine>);
 
 /// `--export`: once the scene is loaded and rigged, export + render the saved path, then quit.
 fn auto_export(
@@ -1799,12 +1916,16 @@ fn auto_export(
     job: Res<export::RenderJob>,
     mut exit: EventWriter<AppExit>,
 ) {
-    if !auto.0 || loaded.is_none() {
+    if (!auto.0 && auto.2.is_none()) || loaded.is_none() {
         return;
     }
     auto.1 += 1;
     if auto.1 == 300 {
-        req.0 = true;
+        if auto.2.is_some() {
+            req.1 = auto.2;
+        } else {
+            req.0 = true;
+        }
     }
     if auto.1 > 320 {
         let s = job.0.lock().unwrap();
@@ -1833,10 +1954,12 @@ fn save_rgb(path: impl Into<PathBuf>) -> impl FnMut(Trigger<ScreenshotCaptured>)
 }
 
 /// `--screenshot out.png`: wait for the scene to settle, save, quit.
+/// With `--seq N`: N frames 1/30 s apart, saved as out_0000.png ...
 fn capture(
     mut commands: Commands,
     mut cap: ResMut<Capture>,
     loaded: Option<Res<Loaded>>,
+    mut playback: ResMut<Playback>,
     mut exit: EventWriter<AppExit>,
 ) {
     let Some(path) = cap.path.clone() else { return };
@@ -1844,12 +1967,25 @@ fn capture(
         return;
     }
     cap.frames += 1;
-    if cap.frames == 600 {
-        commands
-            .spawn(Screenshot::primary_window())
-            .observe(save_rgb(path));
-    }
-    if cap.frames == 640 {
-        exit.write(AppExit::Success);
+    let n = cap.seq.max(1);
+    if cap.frames >= 600 {
+        let k = (cap.frames - 600) / 4;
+        let phase = (cap.frames - 600) % 4;
+        if k < n {
+            if phase == 0 && cap.seq > 0 {
+                playback.t = cap.at.unwrap_or(playback.t) + k as f32 / 30.0;
+            }
+            if phase == 2 {
+                let out = if cap.seq > 0 {
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                    path.with_file_name(format!("{stem}_{k:04}.png"))
+                } else {
+                    path.clone()
+                };
+                commands.spawn(Screenshot::primary_window()).observe(save_rgb(out));
+            }
+        } else if cap.frames >= 600 + 4 * n + 40 {
+            exit.write(AppExit::Success);
+        }
     }
 }
