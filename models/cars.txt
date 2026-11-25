@@ -50,6 +50,34 @@ ISOTTA  = isotta-tipo6/source/Isotta Fraschini Tipo 6 LMH-C.glb | yaw=180
 GLICK   = glickenhaus-007/source/converted.glb | scale=100
 VANWALL = vanwall/source/vanwall.glb | scale=100
 # --- GT3s ---
+# LMP2 Iron Lynx - Proton (ELMS) has no model yet: keep it off the Iron Lynx GT3 lines below
+IRONL      = -
+# LMU names official GT3 entries by team code (hypercar codes above win first)
+60_24_IRON = huracan-gt3-evo2/source/lamborghini_huracan_gt3evo2.glb | offset=0,-0.008,0
+85_24_IRON = huracan-gt3-evo2/source/lamborghini_huracan_gt3evo2.glb | offset=0,-0.008,0
+63_24_IRON = huracan-gt3-evo2/source/lamborghini_huracan_gt3evo2.glb | offset=0,-0.008,0
+85_25_IRON = porsche-992-gt3-r/source/porsche_992_gt3_r.glb | scale=100
+85_26_IRON = porsche-992-gt3-r/source/porsche_992_gt3_r.glb | scale=100
+IRON       = mercedes-amg-gt3/source/amg_evo_3.glb | scale=100
+WRT        = bmw-m4-gt3-evo/source/M4_GT3_EVO_46.glb | offset=0,0.006,0
+MANT       = porsche-992-gt3-r/source/porsche_992_gt3_r.glb | scale=100
+AKKO       = lexus-rc-f-gt3/source/lexus_rcf_gt3_acc_sprint.glb | scale=100
+GAR        = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
+TFSP       = corvette-z06-gt3r/source/corvette_z06_gt3r.glb | scale=100
+THOR       = vantage-gt3-evo/source/VantageGT3Evo-HeartOfRacing.glb | offset=0,0.143,0
+59_24_UNIT = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
+59_25_UNIT = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
+59_26_UNIT = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
+95_24_UNIT = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
+95_25_UNIT = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
+95_26_UNIT = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
+70_24_IN   = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
+AFCO       = ferrari-296-gt3/source/ferrari_296_gt3_verstappen__www_vecarz_com.glb | scale=10
+KESS       = ferrari-296-gt3/source/ferrari_296_gt3_verstappen__www_vecarz_com.glb | scale=10
+GRR_       = ferrari-296-gt3/source/ferrari_296_gt3_verstappen__www_vecarz_com.glb | scale=10
+150_2      = ferrari-296-gt3/source/ferrari_296_gt3_verstappen__www_vecarz_com.glb | scale=10
+AWA_       = corvette-z06-gt3r/source/corvette_z06_gt3r.glb | scale=100
+_SOR       = ferrari-296-gt3/source/ferrari_296_gt3_verstappen__www_vecarz_com.glb | scale=10
 PROT    = porsche-992-gt3-r/source/porsche_992_gt3_r.glb | scale=100
 GMR001  = genesis-gmr-001/source/genesis_gmr-001.glb
 _GENE   = genesis-gmr-001/source/genesis_gmr-001.glb
