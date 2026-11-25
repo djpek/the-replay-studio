@@ -486,6 +486,23 @@ def grass_material(mat, bsdf):
     nt.links.new(t.outputs["Color"], ga)
     nt.links.new(ramp.outputs["Color"], gb)
     nt.links.new(gout, bsdf.inputs["Base Color"])
+    nimg = _grass.get("nor")
+    if nimg is None and img is not None:
+        d = os.path.dirname(bpy.path.abspath(img.filepath))
+        f = next((x for x in sorted(os.listdir(d)) if "normal" in x.lower() and x.lower().endswith((".png", ".jpg"))), None)
+        if f:
+            nimg = bpy.data.images.load(os.path.join(d, f), check_existing=True)
+            nimg.colorspace_settings.name = "Non-Color"
+        _grass["nor"] = nimg
+    if nimg is not None:
+        nt_ = nt.nodes.new("ShaderNodeTexImage")
+        nt_.image = nimg
+        nt_.projection = "FLAT"
+        nt.links.new(mp.outputs["Vector"], nt_.inputs["Vector"])
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nm.inputs["Strength"].default_value = 0.8
+        nt.links.new(nt_.outputs["Color"], nm.inputs["Color"])
+        nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
     bsdf.inputs["Alpha"].default_value = 1.0
     bsdf.inputs["Roughness"].default_value = 0.95
     bsdf.inputs["Metallic"].default_value = 0.0
@@ -646,6 +663,7 @@ def build(shot):
         return new
 
     away = Vector((0.0, 0.0, -10000.0))
+    car_paths = []
     for car in shot["cars"]:
         label = f"car_{car['id']}_{car['number']}"
         root = bpy.data.objects.new(label, None)
@@ -720,6 +738,7 @@ def build(shot):
                 node_loc[i].append(cv(f[o:o + 3]))
                 node_rot[i].append(cq(f[o + 3:o + 7]))
                 node_scl[i].append(cs(f[o + 7:o + 10]))
+        car_paths.append(locs)
         rots = continuous_quats(rots)
         animate(root, "location", [[v[k] for v in locs] for k in range(3)], frames)
         animate(root, "rotation_quaternion", [[q[k] for q in rots] for k in range(4)], frames)
@@ -764,6 +783,28 @@ def build(shot):
     animate(cam, "rotation_quaternion", [[q[k] for q in cr] for k in range(4)], frames)
     animate(cam_data, "lens", [lens], frames)
 
+    # Depth of field: focus on the car nearest the middle of the frame.
+    focus, cur = [], None
+    for i in range(len(cl)):
+        fwd = cr[i] @ Vector((0, 0, -1))
+        best = None
+        for path in car_paths:
+            if i >= len(path):
+                continue
+            v = path[i] - cl[i]
+            dist = v.length
+            if dist < 1.0 or dist > 250.0:
+                continue
+            ang = fwd.angle(v, math.pi)
+            if ang < math.radians(20) and (best is None or ang < best[0]):
+                best = (ang, dist)
+        target = best[1] if best else (cur or 30.0)
+        cur = target if cur is None else cur + (target - cur) * 0.25
+        focus.append(cur)
+    cam_data.dof.use_dof = True
+    cam_data.dof.aperture_fstop = 4.0
+    animate(cam_data, "dof.focus_distance", [focus], frames)
+
     # Sun + sky.
     d = cv(shot["sun_dir"]).normalized()
     sun_data = bpy.data.lights.new("sun", "SUN")
@@ -805,10 +846,21 @@ def build(shot):
             cyc.samples = max(cyc.samples, 128)
             say("STAGE", "no denoiser in this Blender build, using more samples")
         cyc.use_adaptive_sampling = True
-        cyc.max_bounces = 6
+        cyc.adaptive_threshold = 0.02
+        # Keep each GPU job small and the scene inside 8 GB: one long pass over
+        # the whole track hung the RX 6600 (driver reset took the desktop down).
+        cyc.max_bounces = 4
+        for k, v in (("diffuse_bounces", 2), ("glossy_bounces", 3), ("transmission_bounces", 4),
+                     ("transparent_max_bounces", 8), ("use_auto_tile", True), ("tile_size", 256),
+                     ("texture_limit_render", "2048"), ("sample_clamp_indirect", 10.0)):
+            if hasattr(cyc, k):
+                setattr(cyc, k, v)
+        r.threads_mode = "FIXED"
+        r.threads = max(2, (os.cpu_count() or 8) - 2)  # leave the desktop some CPU
         prefs = bpy.context.preferences.addons["cycles"].preferences
         device = "CPU"
-        for kind in ("HIP", "OPTIX", "CUDA", "ONEAPI", "METAL"):
+        kinds = () if shot.get("cycles_cpu") or os.environ.get("LMU_CYCLES_CPU") else ("HIP", "OPTIX", "CUDA", "ONEAPI", "METAL")
+        for kind in kinds:
             try:
                 prefs.compute_device_type = kind
                 prefs.get_devices()
