@@ -649,6 +649,7 @@ fn load_pending(
     capture: Res<Capture>,
     models: Res<CarModels>,
     track_models: Res<TrackModels>,
+    assets: Res<AssetServer>,
     mut cam_path: ResMut<path::CamPath>,
     mut ground_state: ResMut<ground::GroundState>,
 ) {
@@ -705,8 +706,16 @@ fn load_pending(
                 cull_mode: None,
                 ..default()
             });
+            let grass_tex = grass_texture(&assets);
             let grass = mats.add(StandardMaterial {
-                base_color: Color::srgb(0.18, 0.36, 0.12),
+                base_color: if grass_tex.is_some() {
+                    Color::WHITE
+                } else {
+                    Color::srgb(0.18, 0.36, 0.12)
+                },
+                base_color_texture: grass_tex.clone(),
+                // strip UVs: u = 0..1 across the run-off (~20 m), v = 1 per 20 m
+                uv_transform: bevy::math::Affine2::from_scale(Vec2::new(6.0, 6.0)),
                 perceptual_roughness: 1.0,
                 cull_mode: None,
                 ..default()
@@ -742,7 +751,14 @@ fn load_pending(
             commands.spawn((
                 Mesh3d(meshes.add(track::terrain(tm, 900.0, 15.0))),
                 MeshMaterial3d(mats.add(StandardMaterial {
-                    base_color: Color::srgb(0.24, 0.36, 0.17),
+                    base_color_texture: grass_tex.clone(),
+                    // terrain UVs are 1 per 50 m: tile every ~4 m
+                    uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(12.0)),
+                    base_color: if grass_tex.is_some() {
+                        Color::srgb(0.85, 0.9, 0.8)
+                    } else {
+                        Color::srgb(0.24, 0.36, 0.17)
+                    },
                     perceptual_roughness: 1.0,
                     cull_mode: None,
                     ..default()
@@ -794,6 +810,56 @@ fn load_pending(
         tv_targets,
         odo,
     });
+}
+
+/// Tiling grass texture for generated tracks, if one is installed in
+/// models/textures/grass/ (any *BaseColor* / *albedo* / *diffuse* image).
+fn grass_texture(assets: &AssetServer) -> Option<Handle<Image>> {
+    use bevy::image::{
+        ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor,
+    };
+    let dir = models_dir().join("textures/grass");
+    let file = walk_files(&dir).into_iter().find(|p| {
+        let n = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        (n.contains("basecolor")
+            || n.contains("albedo")
+            || n.contains("diffuse")
+            || n.contains("color"))
+            && (n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".png"))
+    })?;
+    let rel = file
+        .strip_prefix(models_dir())
+        .ok()?
+        .to_string_lossy()
+        .into_owned();
+    Some(
+        assets.load_with_settings(rel, |s: &mut ImageLoaderSettings| {
+            s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat,
+                address_mode_v: ImageAddressMode::Repeat,
+                ..ImageSamplerDescriptor::linear()
+            });
+        }),
+    )
+}
+
+fn walk_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk_files(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// First moment where several cars are moving, so the viewer opens on action.

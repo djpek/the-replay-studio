@@ -12,7 +12,7 @@
 #   Alpine A424, Vanwall 680 - MattDoesBlender, CC BY 4.0
 #   Cadillac V-Series.R - Nic Cheung (vecarz), CC BY 4.0
 #   Porsche 963, Peugeot 9X8, BMW M Hybrid V8, Isotta Tipo 6, Valkyrie, SC63, Glickenhaus - (no licence info in files)
-#   Not mapped: Toyota GR010 (file has duplicate bodies), Peugeot 9X8 2024 (textures missing in zip)
+#   Toyota GR010: second copy removed, flipped upright (tools/fix_toyota_gr010.py). Not mapped: Peugeot 9X8 2024 (textures missing in zip)
 #   Lexus RC F GT3, Corvette Z06 GT3.R - MattDoesBlender, CC BY-NC-SA 4.0
 #   Lamborghini Huracan GT3 Evo2, Aston Martin Vantage GT3 Evo - (no author/licence info in file)
 # --- hypercars (team entries first: LMU names them by team code) ---
@@ -41,6 +41,8 @@ SC63    = lamborghini-sc63/source/converted.glb | scale=100
 51_26_AFCO = ferrari-499p/source/499p.glb | scale=100
 83_25_AFCO = ferrari-499p/source/499p.glb | scale=100
 83_26_AFCO = ferrari-499p/source/499p.glb | scale=100
+TOYOT   = toyota-gr010/source/gr010_single.glb
+GR010   = toyota-gr010/source/gr010_single.glb
 PEUG    = peugeot-9x8/source/Peugeot 9x8.glb | offset=0,0.049,0
 9X8     = peugeot-9x8/source/Peugeot 9x8.glb | offset=0,0.049,0
 ALPI    = alpine-a424/source/alpine_a424.glb
