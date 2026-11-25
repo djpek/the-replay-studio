@@ -1,6 +1,6 @@
 #!/bin/bash
 # Launch LMU Replay Studio, closing any copies that are already open first,
-# so only one ever runs (each can use ~10 GB of RAM with a full grid).
+# so only one ever runs (a full grid can use ~8 GB of RAM).
 # Blender renders started from a studio keep going; they run on their own.
 #
 #   ./lmu-studio [replay.Vcr] [options]
@@ -22,4 +22,4 @@ fi
 # systemd-run --user needs the session bus (missing when started from some tools)
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
-exec systemd-run --user --scope --quiet -p MemoryMax=16G -p MemorySwapMax=0 "$bin" "$@"
+exec systemd-run --user --scope --quiet -p MemoryMax=30G -p MemorySwapMax=0 "$bin" "$@"
