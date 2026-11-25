@@ -10,6 +10,20 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // `vcrdump <file> --path <car id>`: CSV of that car's samples (LMU coordinates).
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--path") {
+        let id: u8 = args
+            .get(i + 1)
+            .and_then(|v| v.parse().ok())
+            .expect("--path <car id>");
+        let car = r.cars.get(&id).expect("no such car in replay");
+        println!("t,x,y,z");
+        for s in &car.samples {
+            println!("{:.3},{:.3},{:.3},{:.3}", s.t, s.pos[0], s.pos[1], s.pos[2]);
+        }
+        return;
+    }
     println!("header : {}", r.header);
     println!(
         "track  : {} ({} v{})",

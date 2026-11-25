@@ -123,7 +123,7 @@ fn main() {
             names: true,
             ..default()
         })
-        .add_systems(Startup, (setup, load_car_models))
+        .add_systems(Startup, (setup, load_car_models, load_track_models))
         .add_systems(
             Update,
             (
@@ -133,6 +133,7 @@ fn main() {
                 advance_time,
                 place_cars,
                 anim::rig_models,
+                fix_track_materials,
                 animate_parts,
                 camera_control,
                 capture,
@@ -234,15 +235,162 @@ fn models_dir() -> PathBuf {
 
 /// `models/cars.txt`: `<text in vehicle name> = <file.glb>` per line.
 #[derive(Resource, Default)]
-struct CarModels(Vec<(String, Handle<Scene>)>);
+struct CarModels(Vec<(String, Handle<Scene>, Transform)>);
 
 impl CarModels {
-    fn find(&self, vehicle: &str) -> Option<Handle<Scene>> {
+    fn find(&self, vehicle: &str) -> Option<(Handle<Scene>, Transform)> {
         let v = vehicle.to_uppercase();
         self.0
             .iter()
-            .find(|(pat, _)| v.contains(pat.as_str()))
-            .map(|(_, h)| h.clone())
+            .find(|(pat, _, _)| v.contains(pat.as_str()))
+            .map(|(_, h, t)| (h.clone(), *t))
+    }
+}
+
+/// `models/tracks.txt`: `<scene text> = <file.glb> | yaw=.. mirror_x=.. offset=x,y,z`.
+#[derive(Resource, Default)]
+struct TrackModels(
+    Vec<(String, Handle<Scene>, Transform)>,
+    Vec<Handle<bevy::gltf::Gltf>>,
+);
+
+impl TrackModels {
+    fn find(&self, info: &vcr::TrackInfo) -> Option<(Handle<Scene>, Transform)> {
+        let key = format!("{} {}", info.scene, info.location).to_uppercase();
+        self.0
+            .iter()
+            .find(|(pat, _, _)| key.contains(pat.as_str()))
+            .map(|(_, h, t)| (h.clone(), *t))
+    }
+}
+
+fn parse_model_line(line: &str) -> Option<(String, String, Transform)> {
+    let (pat, rest) = line.split_once('=')?;
+    let (file, params) = rest.split_once('|').unwrap_or((rest, ""));
+    let mut tf = Transform::default();
+    for kv in params.split_whitespace() {
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        match k {
+            "yaw" => tf.rotation = Quat::from_rotation_y(v.parse::<f32>().ok()?.to_radians()),
+            "mirror_x" if v == "1" => tf.scale.x = -tf.scale.x.abs(),
+            "scale" => {
+                let k: f32 = v.parse().ok()?;
+                tf.scale = Vec3::new(k * tf.scale.x.signum(), k, k);
+            }
+            "offset" => {
+                let p: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                if p.len() == 3 {
+                    tf.translation = Vec3::new(p[0], p[1], p[2]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((pat.trim().to_uppercase(), file.trim().to_string(), tf))
+}
+
+fn load_track_models(mut commands: Commands, assets: Res<AssetServer>) {
+    let mut list = TrackModels::default();
+    let path = models_dir().join("tracks.txt");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            if let Some((pat, file, tf)) = parse_model_line(line) {
+                // Loaded lazily the first time a matching replay opens.
+                let handle = assets.load(GltfAssetLabel::Scene(0).from_asset(file.clone()));
+                list.1.push(assets.load(file));
+                list.0.push((pat, handle, tf));
+            }
+        }
+        info!("{} track model(s) from {}", list.0.len(), path.display());
+    }
+    commands.insert_resource(list);
+}
+
+/// Marks the spawned whole-track model.
+#[derive(Component)]
+struct TrackRoot;
+
+/// Track exports often lose material settings. Fix the materials the spawned
+/// track meshes actually use, judging by their textures: empty (all-zero)
+/// textures become plain grass, textures with lots of transparency become
+/// cut-out (foliage, fences) or blended (marbles, decals).
+fn fix_track_materials(
+    roots: Query<Entity, With<TrackRoot>>,
+    children: Query<&Children>,
+    meshes: Query<(
+        &MeshMaterial3d<StandardMaterial>,
+        Option<&bevy::gltf::GltfMaterialName>,
+    )>,
+    images: Res<Assets<Image>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut done: Local<std::collections::HashSet<AssetId<StandardMaterial>>>,
+) {
+    let overlay = [
+        "marble", "groove", "decal", "skid", "rubber", "dirt", "shadow", "starts", "logo", "spons",
+        "paint",
+    ];
+    let (mut empty, mut cut, mut blend) = (0, 0, 0);
+    for root in &roots {
+        for e in children.iter_descendants(root) {
+            let Ok((mm, name)) = meshes.get(e) else {
+                continue;
+            };
+            let id = mm.0.id();
+            if done.contains(&id) {
+                continue;
+            }
+            let Some(mat) = mats.get(id) else { continue };
+            let lower = name.map(|n| n.0.to_lowercase()).unwrap_or_default();
+            let Some(tex) = mat.base_color_texture.clone() else {
+                done.insert(id);
+                continue;
+            };
+            let Some(img) = images.get(&tex) else {
+                continue;
+            }; // not loaded yet
+            let Some(data) = img.data.as_ref() else {
+                done.insert(id);
+                continue;
+            };
+            done.insert(id);
+            if data.len() < 4 {
+                continue;
+            }
+            let all_zero = data.iter().all(|&b| b == 0);
+            let clear = data.chunks_exact(4).filter(|p| p[3] < 128).count() as f32
+                / (data.len() / 4) as f32;
+            let Some(m) = mats.get_mut(id) else { continue };
+            if all_zero {
+                m.base_color_texture = None;
+                m.base_color = Color::srgb(0.26, 0.40, 0.16);
+                m.alpha_mode = AlphaMode::Opaque;
+                empty += 1;
+            } else if clear > 0.05
+                && ![
+                    "asph", "road", "pit", "conc", "curb", "kerb", "track", "tarmac",
+                ]
+                .iter()
+                .any(|k| lower.contains(k))
+            {
+                if overlay.iter().any(|k| lower.contains(k)) {
+                    m.alpha_mode = AlphaMode::Blend;
+                    blend += 1;
+                } else {
+                    m.alpha_mode = AlphaMode::Mask(0.4);
+                    cut += 1;
+                }
+                m.cull_mode = None;
+            }
+        }
+    }
+    if empty + cut + blend > 0 {
+        info!("track materials fixed: {empty} empty->grass, {cut} cut-out, {blend} blended");
     }
 }
 
@@ -255,10 +403,9 @@ fn load_car_models(mut commands: Commands, assets: Res<AssetServer>) {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
         {
-            if let Some((pat, file)) = line.split_once('=') {
-                let file = file.trim().to_string();
+            if let Some((pat, file, tf)) = parse_model_line(line) {
                 let handle = assets.load(GltfAssetLabel::Scene(0).from_asset(file));
-                list.0.push((pat.trim().to_uppercase(), handle));
+                list.0.push((pat, handle, tf));
             }
         }
         info!(
@@ -339,6 +486,7 @@ fn load_pending(
     mut flags: ResMut<UiFlags>,
     capture: Res<Capture>,
     models: Res<CarModels>,
+    track_models: Res<TrackModels>,
 ) {
     let Some(path) = pending.0.take() else { return };
     let started = std::time::Instant::now();
@@ -366,77 +514,89 @@ fn load_pending(
     }
 
     let mut tv_spots = Vec::new();
+    let track_model = track_models.find(&replay.track);
+    if let Some((scene, tf)) = &track_model {
+        info!("using track model for {}", replay.track.scene);
+        commands.spawn((SceneRoot(scene.clone()), *tf, SceneEntity, TrackRoot));
+    }
     if let Some(tm) = &track {
-        let tmesh = track::meshes(tm);
-        let asphalt = mats.add(StandardMaterial {
-            base_color: Color::srgb(0.13, 0.13, 0.14),
-            perceptual_roughness: 0.9,
-            cull_mode: None,
-            ..default()
-        });
-        let paint = mats.add(StandardMaterial {
-            base_color: Color::srgb(0.9, 0.9, 0.9),
-            perceptual_roughness: 0.6,
-            cull_mode: None,
-            ..default()
-        });
-        let kerb = mats.add(StandardMaterial {
-            perceptual_roughness: 0.5,
-            cull_mode: None,
-            ..default()
-        });
-        let grass = mats.add(StandardMaterial {
-            base_color: Color::srgb(0.18, 0.36, 0.12),
-            perceptual_roughness: 1.0,
-            cull_mode: None,
-            ..default()
-        });
-        let wall = mats.add(StandardMaterial {
-            perceptual_roughness: 0.4,
-            metallic: 0.3,
-            cull_mode: None,
-            ..default()
-        });
-        let mut spawn = |m: Mesh, mat: &Handle<StandardMaterial>| {
-            commands.spawn((
-                Mesh3d(meshes.add(m)),
-                MeshMaterial3d(mat.clone()),
-                SceneEntity,
-            ));
-        };
-        spawn(tmesh.asphalt, &asphalt);
-        spawn(tmesh.start_line, &paint);
-        for m in tmesh.lines {
-            spawn(m, &paint);
-        }
-        for m in tmesh.kerbs {
-            spawn(m, &kerb);
-        }
-        for m in tmesh.grass {
-            spawn(m, &grass);
-        }
-        for m in tmesh.barriers {
-            spawn(m, &wall);
-        }
-        // Ground that follows the circuit's hills.
-        commands.spawn((
-            Mesh3d(meshes.add(track::terrain(tm, 900.0, 15.0))),
-            MeshMaterial3d(mats.add(StandardMaterial {
-                base_color: Color::srgb(0.24, 0.36, 0.17),
+        if track_model.is_none() {
+            let tmesh = track::meshes(tm);
+            let asphalt = mats.add(StandardMaterial {
+                base_color: Color::srgb(0.13, 0.13, 0.14),
+                perceptual_roughness: 0.9,
+                cull_mode: None,
+                ..default()
+            });
+            let paint = mats.add(StandardMaterial {
+                base_color: Color::srgb(0.9, 0.9, 0.9),
+                perceptual_roughness: 0.6,
+                cull_mode: None,
+                ..default()
+            });
+            let kerb = mats.add(StandardMaterial {
+                perceptual_roughness: 0.5,
+                cull_mode: None,
+                ..default()
+            });
+            let grass = mats.add(StandardMaterial {
+                base_color: Color::srgb(0.18, 0.36, 0.12),
                 perceptual_roughness: 1.0,
                 cull_mode: None,
                 ..default()
-            })),
-            SceneEntity,
-        ));
-
+            });
+            let wall = mats.add(StandardMaterial {
+                perceptual_roughness: 0.4,
+                metallic: 0.3,
+                cull_mode: None,
+                ..default()
+            });
+            let mut spawn = |m: Mesh, mat: &Handle<StandardMaterial>| {
+                commands.spawn((
+                    Mesh3d(meshes.add(m)),
+                    MeshMaterial3d(mat.clone()),
+                    SceneEntity,
+                ));
+            };
+            spawn(tmesh.asphalt, &asphalt);
+            spawn(tmesh.start_line, &paint);
+            for m in tmesh.lines {
+                spawn(m, &paint);
+            }
+            for m in tmesh.kerbs {
+                spawn(m, &kerb);
+            }
+            for m in tmesh.grass {
+                spawn(m, &grass);
+            }
+            for m in tmesh.barriers {
+                spawn(m, &wall);
+            }
+            // Ground that follows the circuit's hills.
+            commands.spawn((
+                Mesh3d(meshes.add(track::terrain(tm, 900.0, 15.0))),
+                MeshMaterial3d(mats.add(StandardMaterial {
+                    base_color: Color::srgb(0.24, 0.36, 0.17),
+                    perceptual_roughness: 1.0,
+                    cull_mode: None,
+                    ..default()
+                })),
+                SceneEntity,
+            ));
+        }
         // TV camera spots every ~120 m, alternating sides, a little raised.
         let step = 60; // centerline points are 2 m apart
         for (k, i) in (0..tm.center.len()).step_by(step).enumerate() {
             let side = if k % 2 == 0 { 1.0 } else { -1.0 };
-            // Just behind the barrier, up on a little tower.
-            let off = track::barrier_offset(tm, i, side) + side * 6.0;
-            tv_spots.push(tm.center[i] + tm.right_dir(i) * off + Vec3::Y * 7.0);
+            // Generated track: just behind the barrier on a little tower.
+            // Real track model: stay close to the edge and high, clear of trees.
+            let (off, h) = if track_model.is_some() {
+                let edge = if side > 0.0 { tm.right[i] } else { tm.left[i] };
+                (side * (edge + 4.0), 10.0)
+            } else {
+                (track::barrier_offset(tm, i, side) + side * 6.0, 7.0)
+            };
+            tv_spots.push(tm.center[i] + tm.right_dir(i) * off + Vec3::Y * h);
         }
     }
 
@@ -523,7 +683,7 @@ fn spawn_cars(
     for id in replay.cars.keys() {
         let team = replay.driver(*id).map(|d| d.team.as_str()).unwrap_or("?");
         let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
-        if let Some(scene) = models.find(vehicle) {
+        if let Some((scene, model_tf)) = models.find(vehicle) {
             // Real model: nose +Z, wheels on y = 0, metres, same as the block car.
             commands
                 .spawn((
@@ -534,7 +694,7 @@ fn spawn_cars(
                     anim::HasModel,
                 ))
                 .with_children(|p| {
-                    p.spawn(SceneRoot(scene));
+                    p.spawn((SceneRoot(scene), model_tf));
                 });
             continue;
         }
@@ -996,12 +1156,12 @@ fn capture(
         return;
     }
     cap.frames += 1;
-    if cap.frames == 300 {
+    if cap.frames == 600 {
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(path));
     }
-    if cap.frames == 340 {
+    if cap.frames == 640 {
         exit.write(AppExit::Success);
     }
 }

@@ -1,0 +1,4 @@
+# Whole-track models: <text in LMU scene/location name> = <file.glb> | yaw=<deg> mirror_x=<0|1> offset=<x>,<y>,<z>
+# Get the transform with: vcrdump <replay> --path <car id> > path.csv
+#                         python3 tools/align_track.py <file.glb> path.csv
+IMOLA = imola/source/rj_imola_2024.glb | yaw=0.047 mirror_x=0 offset=-205.440,15.068,378.068

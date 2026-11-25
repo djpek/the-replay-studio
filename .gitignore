@@ -4,3 +4,4 @@
 /renders
 /models/*
 !/models/cars.txt
+!/models/tracks.txt

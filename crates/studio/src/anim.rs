@@ -7,6 +7,7 @@
 //! Everything is computed from replay time, so scrubbing backwards stays consistent.
 
 use bevy::prelude::*;
+use bevy::render::mesh::MeshAabb;
 use std::collections::HashMap;
 
 use crate::track::{rot_to_bevy, to_bevy};
@@ -30,6 +31,9 @@ pub struct RigNode {
     pub entity: Entity,
     pub part: Part,
     pub base: Transform,
+    /// Rotation centre in the node's own space (centre of its meshes), since
+    /// some exports put every wheel's origin at the middle of the car.
+    pub pivot: Vec3,
     /// Node rotation relative to the car root, to turn car-space rotations into local ones.
     pub rel: Quat,
 }
@@ -103,6 +107,8 @@ pub fn rig_models(
     names: Query<&Name>,
     transforms: Query<&Transform>,
     parents: Query<&ChildOf>,
+    mesh3d: Query<&Mesh3d>,
+    meshes: Res<Assets<Mesh>>,
 ) {
     for (car, car_tf) in &cars {
         let mut rig = Rig::default();
@@ -142,10 +148,39 @@ pub fn rig_models(
             }
             rel *= base.rotation;
             let _ = car_tf;
+            // Pivot: average centre of the meshes under this node, in node space.
+            let (mut sum, mut n) = (Vec3::ZERO, 0.0);
+            for d in std::iter::once(e).chain(children.iter_descendants(e)) {
+                let Some(aabb) = mesh3d
+                    .get(d)
+                    .ok()
+                    .and_then(|m| meshes.get(&m.0))
+                    .and_then(|m| m.compute_aabb())
+                else {
+                    continue;
+                };
+                let mut m = Mat4::IDENTITY;
+                let mut cur = d;
+                while cur != e {
+                    if let Ok(tf) = transforms.get(cur) {
+                        m = tf.compute_matrix() * m;
+                    }
+                    match parents.get(cur) {
+                        Ok(c) => cur = c.parent(),
+                        Err(_) => break,
+                    }
+                }
+                sum += m.transform_point3(Vec3::from(aabb.center));
+                n += 1.0;
+            }
+            if n == 0.0 {
+                continue;
+            }
             rig.nodes.push(RigNode {
                 entity: e,
                 part,
                 base: *base,
+                pivot: sum / n,
                 rel,
             });
         }
@@ -211,7 +246,11 @@ pub fn animate(
             };
             if let Ok(mut tf) = tfs.get_mut(n.entity) {
                 let local = n.rel.inverse() * car_rot * n.rel;
-                tf.rotation = n.base.rotation * local;
+                let m = n.base.compute_matrix()
+                    * Mat4::from_translation(n.pivot)
+                    * Mat4::from_quat(local)
+                    * Mat4::from_translation(-n.pivot);
+                *tf = Transform::from_matrix(m);
             }
         }
         let fast = v.abs() > BLUR_SPEED;
