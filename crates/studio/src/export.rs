@@ -1,0 +1,486 @@
+//! Export a camera path as a "shot" for offline rendering in Blender.
+//!
+//! The studio bakes everything per frame (camera, every car's pose, every
+//! rigged part's local transform, rim blur state) into `shot.json`, writes
+//! the generated track as OBJ if there's no track model, then runs
+//! `blender -b --python tools/render_blender.py -- shot.json` in the
+//! background. Blender renders PNG frames and ffmpeg joins them into an MP4.
+
+use bevy::prelude::*;
+use bevy::render::mesh::{Indices, VertexAttributeValues};
+use serde::Serialize;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::track::{rot_to_bevy, to_bevy};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum Engine {
+    #[serde(rename = "EEVEE")]
+    Eevee,
+    #[serde(rename = "CYCLES")]
+    Cycles,
+}
+
+#[derive(Resource, Clone)]
+pub struct ExportSettings {
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub engine: Engine,
+    pub samples: u32,
+    pub motion_blur: bool,
+    /// Only cars that come within this distance of the camera are exported.
+    pub car_radius: f32,
+    /// Hide the generated track / track model (cars only, e.g. for testing).
+    pub preview_frames: bool,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            fps: 60,
+            width: 1920,
+            height: 1080,
+            engine: Engine::Eevee,
+            samples: 64,
+            motion_blur: true,
+            car_radius: 700.0,
+            preview_frames: false,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct JobState {
+    pub running: bool,
+    pub stage: String,
+    pub done: u32,
+    pub total: u32,
+    pub out_dir: Option<PathBuf>,
+    pub video: Option<PathBuf>,
+    pub error: Option<String>,
+    pub started: Option<std::time::Instant>,
+}
+
+/// Shared with the Blender reader thread.
+#[derive(Resource, Default, Clone)]
+pub struct RenderJob(pub Arc<Mutex<JobState>>);
+
+/// Set by the UI; picked up by the export system.
+#[derive(Resource, Default)]
+pub struct ExportRequest(pub bool);
+
+// ------------------------------------------------------------- shot format
+
+#[derive(Serialize)]
+struct Tf {
+    pos: [f32; 3],
+    rot: [f32; 4],
+    scale: [f32; 3],
+}
+
+impl From<Transform> for Tf {
+    fn from(t: Transform) -> Self {
+        Self {
+            pos: t.translation.to_array(),
+            rot: t.rotation.to_array(),
+            scale: t.scale.to_array(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ShotTrack {
+    /// Whole-track glTF model (absolute path) and its placement, if any.
+    model: Option<String>,
+    transform: Option<Tf>,
+    /// Generated track as OBJ (absolute path) when there's no model.
+    obj: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ShotCar {
+    id: u8,
+    name: String,
+    number: String,
+    team: String,
+    vehicle: String,
+    model: Option<String>,
+    model_transform: Option<Tf>,
+    color: [f32; 3],
+    nodes: Vec<String>,
+    sharp_rims: Vec<String>,
+    blur_rims: Vec<String>,
+    /// Per frame: null when the car isn't on track, else
+    /// [px,py,pz, qx,qy,qz,qw, fast, then per node: tx,ty,tz, qx,qy,qz,qw, sx,sy,sz].
+    frames: Vec<Option<Vec<f32>>>,
+}
+
+#[derive(Serialize)]
+struct Shot<'a> {
+    version: u32,
+    replay: String,
+    track_name: String,
+    fps: u32,
+    width: u32,
+    height: u32,
+    engine: Engine,
+    samples: u32,
+    motion_blur: bool,
+    preview: bool,
+    out_dir: String,
+    frame_count: usize,
+    start_time: f32,
+    /// Direction sunlight travels (Bevy space: Y up, -Z forward).
+    sun_dir: [f32; 3],
+    track: ShotTrack,
+    /// Per frame: [px,py,pz, qx,qy,qz,qw, vertical fov degrees] (Bevy space).
+    camera: Vec<[f32; 8]>,
+    cars: &'a [ShotCar],
+}
+
+/// Everything the export needs from the app, gathered by the caller.
+pub struct ExportInput<'a> {
+    pub replay: &'a vcr::Replay,
+    pub replay_name: &'a str,
+    pub odo: &'a crate::anim::Odometers,
+    pub path: &'a crate::path::CamPath,
+    pub track: Option<&'a crate::track::TrackModel>,
+    pub track_model: Option<(String, Transform)>,
+    /// car id -> (model file, model transform)
+    pub car_models: std::collections::HashMap<u8, (String, Transform)>,
+    pub rigs: std::collections::HashMap<u8, &'a crate::anim::Rig>,
+    pub sun_dir: Vec3,
+    pub repo: PathBuf,
+}
+
+pub fn export_and_render(
+    input: ExportInput,
+    settings: &ExportSettings,
+    job: &RenderJob,
+) -> Result<PathBuf, String> {
+    let (t0, t1) = input
+        .path
+        .span()
+        .ok_or("add at least two keyframes first")?;
+    if input.path.keys.len() < 2 || t1 - t0 < 0.05 {
+        return Err("add at least two keyframes at different times".into());
+    }
+    let stem = Path::new(input.replay_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stamp = chrono_like_stamp();
+    let out_dir = input
+        .repo
+        .join("renders")
+        .join(format!("{}_{stamp}", sanitize(&stem)));
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+    let n = ((t1 - t0) * settings.fps as f32).ceil() as usize + 1;
+    let times: Vec<f32> = (0..n)
+        .map(|i| t0 + i as f32 / settings.fps as f32)
+        .collect();
+
+    let camera: Vec<[f32; 8]> = times
+        .iter()
+        .map(|&t| {
+            let (p, r, f) = input.path.sample(t).unwrap();
+            [p.x, p.y, p.z, r.x, r.y, r.z, r.w, f]
+        })
+        .collect();
+
+    let mut cars = Vec::new();
+    for (id, car) in &input.replay.cars {
+        // Keep only cars that get near the camera at some point.
+        let near = times.iter().enumerate().step_by(5).any(|(i, &t)| {
+            car.state_at(t).is_some_and(|s| {
+                to_bevy(s.pos).distance(Vec3::new(camera[i][0], camera[i][1], camera[i][2]))
+                    < settings.car_radius
+            })
+        });
+        if !near {
+            continue;
+        }
+        let drv = input.replay.driver(*id);
+        let rig = input.rigs.get(id).copied();
+        let frames = times
+            .iter()
+            .map(|&t| {
+                let s = car.state_at(t)?;
+                let p = to_bevy(s.pos);
+                let q = rot_to_bevy(s.rot);
+                let mut v = vec![p.x, p.y, p.z, q.x, q.y, q.z, q.w];
+                if let Some(rig) = rig {
+                    let (poses, fast) = crate::anim::pose(rig, car, input.odo, t);
+                    v.push(if fast { 1.0 } else { 0.0 });
+                    for tf in poses {
+                        v.extend(tf.translation.to_array());
+                        v.extend(tf.rotation.to_array());
+                        v.extend(tf.scale.to_array());
+                    }
+                } else {
+                    v.push(0.0);
+                }
+                Some(v)
+            })
+            .collect();
+        let team = drv.map(|d| d.team.clone()).unwrap_or_default();
+        let c = crate::team_color(&team).to_srgba();
+        let model = input.car_models.get(id);
+        cars.push(ShotCar {
+            id: *id,
+            name: drv.map(|d| d.name.clone()).unwrap_or_default(),
+            number: drv.map(|d| d.number.clone()).unwrap_or_default(),
+            team,
+            vehicle: drv.map(|d| d.vehicle.clone()).unwrap_or_default(),
+            model: model.map(|(f, _)| f.clone()),
+            model_transform: model.map(|(_, t)| (*t).into()),
+            color: [c.red, c.green, c.blue],
+            nodes: rig
+                .map(|r| r.nodes.iter().map(|n| n.name.clone()).collect())
+                .unwrap_or_default(),
+            sharp_rims: rig.map(|r| r.sharp_names.clone()).unwrap_or_default(),
+            blur_rims: rig.map(|r| r.blur_names.clone()).unwrap_or_default(),
+            frames,
+        });
+    }
+
+    let track = match (&input.track_model, input.track) {
+        (Some((file, tf)), _) => ShotTrack {
+            model: Some(file.clone()),
+            transform: Some((*tf).into()),
+            obj: None,
+        },
+        (None, Some(tm)) => {
+            let obj = out_dir.join("track.obj");
+            write_track_obj(tm, &obj).map_err(|e| format!("writing track: {e}"))?;
+            ShotTrack {
+                model: None,
+                transform: None,
+                obj: Some(obj.to_string_lossy().into_owned()),
+            }
+        }
+        _ => ShotTrack {
+            model: None,
+            transform: None,
+            obj: None,
+        },
+    };
+
+    let shot = Shot {
+        version: 1,
+        replay: input.replay_name.to_string(),
+        track_name: input.replay.track.location.clone(),
+        fps: settings.fps,
+        width: settings.width,
+        height: settings.height,
+        engine: settings.engine,
+        samples: settings.samples,
+        motion_blur: settings.motion_blur,
+        preview: settings.preview_frames,
+        out_dir: out_dir.to_string_lossy().into_owned(),
+        frame_count: n,
+        start_time: t0,
+        sun_dir: input.sun_dir.to_array(),
+        track,
+        camera,
+        cars: &cars,
+    };
+    let shot_path = out_dir.join("shot.json");
+    let text = serde_json::to_string(&shot).map_err(|e| e.to_string())?;
+    std::fs::write(&shot_path, text).map_err(|e| e.to_string())?;
+    // Keep the camera path next to the render so the shot can be redone.
+    if let Some(p) = &input.path.file {
+        let _ = std::fs::copy(p, out_dir.join("camera_path.json"));
+    }
+    info!(
+        "exported {} frames, {} cars to {}",
+        n,
+        cars.len(),
+        shot_path.display()
+    );
+
+    launch_blender(&input.repo, &shot_path, &out_dir, n as u32, job)?;
+    Ok(out_dir)
+}
+
+fn launch_blender(
+    repo: &Path,
+    shot: &Path,
+    out_dir: &Path,
+    total: u32,
+    job: &RenderJob,
+) -> Result<(), String> {
+    let script = repo.join("tools").join("render_blender.py");
+    if !script.exists() {
+        return Err(format!("missing {}", script.display()));
+    }
+    let blender = std::env::var("BLENDER").unwrap_or_else(|_| "blender".into());
+    let mut child = std::process::Command::new(&blender)
+        .arg("-b")
+        .arg("--factory-startup")
+        .arg("--python")
+        .arg(&script)
+        .arg("--")
+        .arg(shot)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't start {blender}: {e}"))?;
+
+    {
+        let mut s = job.0.lock().unwrap();
+        *s = JobState {
+            running: true,
+            stage: "starting Blender".into(),
+            total,
+            out_dir: Some(out_dir.to_path_buf()),
+            started: Some(std::time::Instant::now()),
+            ..default()
+        };
+    }
+    let log_path = out_dir.join("blender.log");
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let state = job.0.clone();
+    let log = Arc::new(Mutex::new(std::fs::File::create(&log_path).ok()));
+    let log2 = log.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(f) = log2.lock().unwrap().as_mut() {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(f) = log.lock().unwrap().as_mut() {
+                let _ = writeln!(f, "{line}");
+            }
+            let mut s = state.lock().unwrap();
+            if let Some(rest) = line.strip_prefix("STUDIO_STAGE ") {
+                s.stage = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("STUDIO_FRAME ") {
+                s.done = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(s.done);
+                s.stage = "rendering".into();
+            } else if let Some(rest) = line.strip_prefix("STUDIO_VIDEO ") {
+                s.video = Some(PathBuf::from(rest.trim()));
+            } else if let Some(rest) = line.strip_prefix("STUDIO_ERROR ") {
+                s.error = Some(rest.to_string());
+            }
+        }
+        let status = child.wait();
+        let mut s = state.lock().unwrap();
+        s.running = false;
+        match status {
+            Ok(st) if st.success() && s.error.is_none() => s.stage = "done".into(),
+            Ok(st) => {
+                s.stage = "failed".into();
+                if s.error.is_none() {
+                    s.error = Some(format!("Blender exited with {st} (see blender.log)"));
+                }
+            }
+            Err(e) => {
+                s.stage = "failed".into();
+                s.error = Some(e.to_string());
+            }
+        }
+    });
+    Ok(())
+}
+
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn chrono_like_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+/// Writes the generated track (asphalt, lines, kerbs, grass, barriers, terrain)
+/// as OBJ + MTL in Bevy space (Y up); Blender imports it with Y-up conversion.
+fn write_track_obj(tm: &crate::track::TrackModel, path: &Path) -> std::io::Result<()> {
+    let meshes = crate::track::meshes(tm);
+    let mut parts: Vec<(&str, Vec<Mesh>)> = vec![
+        ("asphalt", vec![meshes.asphalt]),
+        ("paint", {
+            let mut v = meshes.lines;
+            v.push(meshes.start_line);
+            v
+        }),
+        ("kerb", meshes.kerbs),
+        ("grass", meshes.grass),
+        ("barrier", meshes.barriers),
+    ];
+    parts.push(("terrain", vec![crate::track::terrain(tm, 900.0, 15.0)]));
+
+    let mtl_path = path.with_extension("mtl");
+    let mut mtl = std::fs::File::create(&mtl_path)?;
+    for (name, kd) in [
+        ("asphalt", [0.10, 0.10, 0.11]),
+        ("paint", [0.85, 0.85, 0.85]),
+        ("kerb", [0.8, 0.8, 0.8]),
+        ("grass", [0.16, 0.33, 0.10]),
+        ("barrier", [0.6, 0.62, 0.65]),
+        ("terrain", [0.20, 0.32, 0.13]),
+    ] {
+        writeln!(mtl, "newmtl {name}\nKd {} {} {}\n", kd[0], kd[1], kd[2])?;
+    }
+
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(
+        f,
+        "mtllib {}",
+        mtl_path.file_name().unwrap().to_string_lossy()
+    )?;
+    let mut base = 1u32;
+    for (name, list) in parts {
+        writeln!(f, "o {name}\nusemtl {name}")?;
+        for m in list {
+            let Some(VertexAttributeValues::Float32x3(pos)) = m.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                continue;
+            };
+            let cols = match m.attribute(Mesh::ATTRIBUTE_COLOR) {
+                Some(VertexAttributeValues::Float32x4(c)) => Some(c),
+                _ => None,
+            };
+            for (i, p) in pos.iter().enumerate() {
+                match cols {
+                    Some(c) => writeln!(
+                        f,
+                        "v {} {} {} {} {} {}",
+                        p[0], p[1], p[2], c[i][0], c[i][1], c[i][2]
+                    )?,
+                    None => writeln!(f, "v {} {} {}", p[0], p[1], p[2])?,
+                }
+            }
+            if let Some(Indices::U32(idx)) = m.indices() {
+                for t in idx.chunks_exact(3) {
+                    writeln!(f, "f {} {} {}", base + t[0], base + t[1], base + t[2])?;
+                }
+            }
+            base += pos.len() as u32;
+        }
+    }
+    Ok(())
+}

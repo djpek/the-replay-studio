@@ -29,6 +29,8 @@ pub enum Part {
 #[derive(Clone)]
 pub struct RigNode {
     pub entity: Entity,
+    /// glTF node name, so exporters can find the same part.
+    pub name: String,
     pub part: Part,
     pub base: Transform,
     /// Rotation centre in the node's own space (centre of its meshes), since
@@ -43,6 +45,8 @@ pub struct Rig {
     pub nodes: Vec<RigNode>,
     pub sharp_rims: Vec<Entity>,
     pub blur_rims: Vec<Entity>,
+    pub sharp_names: Vec<String>,
+    pub blur_names: Vec<String>,
 }
 
 /// Distance driven by each car at each sample (metres), for wheel rotation.
@@ -127,8 +131,10 @@ pub fn rig_models(
             };
             if n.starts_with("RIM_BLUR_") {
                 rig.blur_rims.push(e);
+                rig.blur_names.push(name.as_str().to_string());
             } else if n.starts_with("RIM_") {
                 rig.sharp_rims.push(e);
+                rig.sharp_names.push(name.as_str().to_string());
             }
             let Some(part) = part else { continue };
             let Ok(base) = transforms.get(e) else {
@@ -178,6 +184,7 @@ pub fn rig_models(
             }
             rig.nodes.push(RigNode {
                 entity: e,
+                name: name.as_str().to_string(),
                 part,
                 base: *base,
                 pivot: sum / n,
@@ -213,6 +220,40 @@ pub fn motion(car: &vcr::CarTrack, odo: &Odometers, t: f32) -> (f32, f32) {
     (v, dyaw / (2.0 * h))
 }
 
+/// Local transform of every rig node at time `t`, plus whether the rims
+/// should show their motion-blurred version.
+pub fn pose(rig: &Rig, car: &vcr::CarTrack, odo: &Odometers, t: f32) -> (Vec<Transform>, bool) {
+    let (v, yaw_rate) = motion(car, odo, t);
+    let roll = odo.at(car, t) / WHEEL_RADIUS;
+    let steer = if v.abs() > 2.0 {
+        (WHEELBASE * yaw_rate / v).atan().clamp(-0.45, 0.45)
+    } else {
+        0.0
+    };
+    let tfs = rig
+        .nodes
+        .iter()
+        .map(|n| {
+            // Rotation wanted in car space (nose +Z, left +X, up +Y).
+            let car_rot = match n.part {
+                Part::Wheel { front: true } => {
+                    Quat::from_rotation_y(steer) * Quat::from_rotation_x(roll)
+                }
+                Part::Wheel { front: false } => Quat::from_rotation_x(roll),
+                Part::Upright => Quat::from_rotation_y(steer),
+                Part::SteeringWheel => Quat::from_rotation_z(-steer * STEER_RATIO),
+            };
+            let local = n.rel.inverse() * car_rot * n.rel;
+            let m = n.base.compute_matrix()
+                * Mat4::from_translation(n.pivot)
+                * Mat4::from_quat(local)
+                * Mat4::from_translation(-n.pivot);
+            Transform::from_matrix(m)
+        })
+        .collect();
+    (tfs, v.abs() > BLUR_SPEED)
+}
+
 /// Pose every rigged part for the current replay time.
 pub fn animate(
     rigs: &Query<(&crate::CarVis, &Rig)>,
@@ -226,34 +267,12 @@ pub fn animate(
         let Some(car) = replay.cars.get(&cv.0) else {
             continue;
         };
-        let (v, yaw_rate) = motion(car, odo, t);
-        let roll = odo.at(car, t) / WHEEL_RADIUS;
-        let steer = if v.abs() > 2.0 {
-            (WHEELBASE * yaw_rate / v).atan().clamp(-0.45, 0.45)
-        } else {
-            0.0
-        };
-
-        for n in &rig.nodes {
-            // Rotation wanted in car space (nose +Z, left +X, up +Y).
-            let car_rot = match n.part {
-                Part::Wheel { front: true } => {
-                    Quat::from_rotation_y(steer) * Quat::from_rotation_x(roll)
-                }
-                Part::Wheel { front: false } => Quat::from_rotation_x(roll),
-                Part::Upright => Quat::from_rotation_y(steer),
-                Part::SteeringWheel => Quat::from_rotation_z(-steer * STEER_RATIO),
-            };
+        let (poses, fast) = pose(rig, car, odo, t);
+        for (n, p) in rig.nodes.iter().zip(poses) {
             if let Ok(mut tf) = tfs.get_mut(n.entity) {
-                let local = n.rel.inverse() * car_rot * n.rel;
-                let m = n.base.compute_matrix()
-                    * Mat4::from_translation(n.pivot)
-                    * Mat4::from_quat(local)
-                    * Mat4::from_translation(-n.pivot);
-                *tf = Transform::from_matrix(m);
+                *tf = p;
             }
         }
-        let fast = v.abs() > BLUR_SPEED;
         for (list, show) in [(&rig.sharp_rims, !fast), (&rig.blur_rims, fast)] {
             for e in list {
                 if let Ok(mut vv) = vis.get_mut(*e) {

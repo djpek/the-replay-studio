@@ -8,6 +8,8 @@
 //!   F12            screenshot            drop a .Vcr on the window to open it
 
 mod anim;
+mod export;
+mod path;
 mod track;
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -32,6 +34,8 @@ struct Args {
     yaw: Option<f32>,
     pitch: Option<f32>,
     dist: Option<f32>,
+    /// Export the saved camera path and render it, then quit.
+    export: bool,
 }
 
 fn parse_args() -> Args {
@@ -41,6 +45,7 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--screenshot" => a.shot = it.next().map(PathBuf::from),
             "--clean" => a.clean = true,
+            "--export" => a.export = true,
             "--yaw" => {
                 a.yaw = it
                     .next()
@@ -62,6 +67,7 @@ fn parse_args() -> Args {
                     "chase" => Some(CamMode::Chase),
                     "orbit" => Some(CamMode::Orbit),
                     "tv" => Some(CamMode::Tv),
+                    "path" => Some(CamMode::Path),
                     _ => None,
                 })
             }
@@ -100,6 +106,7 @@ fn main() {
             enable_multipass_for_primary_context: true,
         })
         .insert_resource(Pending(args.replay.clone()))
+        .insert_resource(AutoExport(args.export, 0))
         .insert_resource(Capture {
             path: args.shot.clone(),
             clean: args.clean,
@@ -123,6 +130,10 @@ fn main() {
             names: true,
             ..default()
         })
+        .init_resource::<path::CamPath>()
+        .init_resource::<export::ExportSettings>()
+        .init_resource::<export::RenderJob>()
+        .init_resource::<export::ExportRequest>()
         .add_systems(Startup, (setup, load_car_models, load_track_models))
         .add_systems(
             Update,
@@ -137,6 +148,8 @@ fn main() {
                 fix_car_materials,
                 animate_parts,
                 camera_control,
+                auto_export,
+                run_export,
                 capture,
             )
                 .chain(),
@@ -183,6 +196,8 @@ enum CamMode {
     Orbit,
     #[default]
     Tv,
+    /// Follow the keyframed camera path.
+    Path,
 }
 
 #[derive(Resource, Default)]
@@ -194,6 +209,8 @@ struct CamState {
     fly_speed: f32,
     orbit_dist: f32,
     tv_spot: usize,
+    /// FOV (degrees) for free / chase / orbit cameras; 0 = default 50.
+    fov: f32,
 }
 
 #[derive(Resource, Default)]
@@ -214,6 +231,16 @@ struct CarVis(u8);
 struct MainCam;
 
 // ---------------------------------------------------------------- car models
+
+/// Repo root (parent of `models/`): holds tools/, renders/, paths/.
+fn repo_dir() -> PathBuf {
+    let m = models_dir();
+    std::fs::canonicalize(&m)
+        .unwrap_or(m)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 
 /// Where car models live: $LMU_STUDIO_MODELS, ./models, or <repo>/models next to the binary.
 fn models_dir() -> PathBuf {
@@ -236,7 +263,7 @@ fn models_dir() -> PathBuf {
 
 /// `models/cars.txt`: `<text in vehicle name> = <file.glb>` per line.
 #[derive(Resource, Default)]
-struct CarModels(Vec<(String, Option<Handle<Scene>>, Transform)>);
+struct CarModels(Vec<(String, Option<Handle<Scene>>, Transform)>, Vec<String>);
 
 impl CarModels {
     fn find(&self, vehicle: &str) -> Option<(Handle<Scene>, Transform)> {
@@ -246,6 +273,18 @@ impl CarModels {
             .find(|(pat, _, _)| v.contains(pat.as_str()))
             .and_then(|(_, h, t)| h.clone().map(|h| (h, *t)))
     }
+
+    /// Absolute model file + transform for a vehicle (for exporting).
+    fn find_file(&self, vehicle: &str) -> Option<(String, Transform)> {
+        let v = vehicle.to_uppercase();
+        let i = self
+            .0
+            .iter()
+            .position(|(pat, _, _)| v.contains(pat.as_str()))?;
+        self.0[i].1.as_ref()?;
+        let f = models_dir().join(&self.1[i]);
+        Some((f.to_string_lossy().into_owned(), self.0[i].2))
+    }
 }
 
 /// `models/tracks.txt`: `<scene text> = <file.glb> | yaw=.. mirror_x=.. offset=x,y,z`.
@@ -253,6 +292,7 @@ impl CarModels {
 struct TrackModels(
     Vec<(String, Handle<Scene>, Transform)>,
     Vec<Handle<bevy::gltf::Gltf>>,
+    Vec<String>,
 );
 
 impl TrackModels {
@@ -262,6 +302,18 @@ impl TrackModels {
             .iter()
             .find(|(pat, _, _)| key.contains(pat.as_str()))
             .map(|(_, h, t)| (h.clone(), *t))
+    }
+
+    fn find_file(&self, info: &vcr::TrackInfo) -> Option<(String, Transform)> {
+        let key = format!("{} {}", info.scene, info.location).to_uppercase();
+        let i = self
+            .0
+            .iter()
+            .position(|(pat, _, _)| key.contains(pat.as_str()))?;
+        Some((
+            models_dir().join(&self.2[i]).to_string_lossy().into_owned(),
+            self.0[i].2,
+        ))
     }
 }
 
@@ -304,7 +356,8 @@ fn load_track_models(mut commands: Commands, assets: Res<AssetServer>) {
             if let Some((pat, file, tf)) = parse_model_line(line) {
                 // Loaded lazily the first time a matching replay opens.
                 let handle = assets.load(GltfAssetLabel::Scene(0).from_asset(file.clone()));
-                list.1.push(assets.load(file));
+                list.1.push(assets.load(file.clone()));
+                list.2.push(file);
                 list.0.push((pat, handle, tf));
             }
         }
@@ -374,7 +427,8 @@ fn fix_track_materials(
                 empty += 1;
             } else if clear > 0.05
                 && ![
-                    "asph", "road", "pit", "conc", "curb", "kerb", "track", "tarmac",
+                    "asph", "apsh", "road", "pit", "conc", "curb", "kerb", "track", "tarmac",
+                    "sand", "gravel", "grass", "grs", "ground", "terrain",
                 ]
                 .iter()
                 .any(|k| lower.contains(k))
@@ -450,9 +504,10 @@ fn load_car_models(mut commands: Commands, assets: Res<AssetServer>) {
         {
             if let Some((pat, file, tf)) = parse_model_line(line) {
                 // `PATTERN = -` means "no model" (stops a shorter pattern matching it).
-                let handle =
-                    (file != "-").then(|| assets.load(GltfAssetLabel::Scene(0).from_asset(file)));
+                let handle = (file != "-")
+                    .then(|| assets.load(GltfAssetLabel::Scene(0).from_asset(file.clone())));
                 list.0.push((pat, handle, tf));
+                list.1.push(file);
             }
         }
         info!(
@@ -534,6 +589,7 @@ fn load_pending(
     capture: Res<Capture>,
     models: Res<CarModels>,
     track_models: Res<TrackModels>,
+    mut cam_path: ResMut<path::CamPath>,
 ) {
     let Some(path) = pending.0.take() else { return };
     let started = std::time::Instant::now();
@@ -665,6 +721,7 @@ fn load_pending(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let odo = anim::Odometers::build(&replay);
+    cam_path.load_for(&path, repo_dir().join("paths"));
     commands.insert_resource(Loaded {
         name,
         replay,
@@ -928,6 +985,7 @@ fn camera_control(
     loaded: Option<Res<Loaded>>,
     mut cam: ResMut<CamState>,
     flags: Res<UiFlags>,
+    cam_path: Res<path::CamPath>,
     mut q: Query<(&mut Transform, &mut Projection), With<MainCam>>,
 ) {
     let Ok((mut tf, mut proj)) = q.single_mut() else {
@@ -948,7 +1006,7 @@ fn camera_control(
     let target = loaded
         .as_ref()
         .and_then(|l| car_pose(l, cam.car, playback.t));
-    let mut fov = 50f32.to_radians();
+    let mut fov = if cam.fov > 1.0 { cam.fov } else { 50.0 }.to_radians();
 
     if cam.fly_speed == 0.0 {
         cam.fly_speed = 40.0;
@@ -1015,6 +1073,7 @@ fn camera_control(
                 tf.look_at(p + Vec3::Y * 0.8, Vec3::Y);
             }
         }
+        CamMode::Path => {}
         CamMode::Tv => {
             if let (Some((p, _)), Some(l)) = (target, loaded.as_ref()) {
                 if !l.tv_spots.is_empty() {
@@ -1039,6 +1098,13 @@ fn camera_control(
             }
         }
     }
+    if cam.mode == CamMode::Path {
+        if let Some((p, r, f)) = cam_path.sample(playback.t) {
+            tf.translation = p;
+            tf.rotation = r;
+            fov = f.to_radians();
+        }
+    }
     if let Projection::Perspective(pp) = proj.as_mut() {
         pp.fov = fov;
     }
@@ -1056,6 +1122,7 @@ fn fmt_time(t: f32) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ui(
     mut contexts: EguiContexts,
     mut playback: ResMut<Playback>,
@@ -1064,6 +1131,12 @@ fn ui(
     loaded: Option<Res<Loaded>>,
     capture: Res<Capture>,
     cams: Query<(&Camera, &GlobalTransform), With<MainCam>>,
+    mut cam_tf: Query<&mut Transform, With<MainCam>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut cam_path: ResMut<path::CamPath>,
+    mut export_settings: ResMut<export::ExportSettings>,
+    job: Res<export::RenderJob>,
+    mut export_req: ResMut<export::ExportRequest>,
 ) {
     let ctx = contexts.ctx_mut();
     flags.egui_pointer = ctx.wants_pointer_input() || ctx.is_pointer_over_area();
@@ -1085,6 +1158,38 @@ fn ui(
         return;
     };
 
+    // Keyboard: K = keyframe at current camera, P = preview path, Delete = remove selected.
+    if !flags.egui_keyboard && !clean {
+        if keys.just_pressed(KeyCode::KeyK) {
+            if let Ok(tf) = cam_tf.single() {
+                let fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
+                cam_path.add(path::Key::new(playback.t, tf, fov));
+            }
+        }
+        if keys.just_pressed(KeyCode::KeyP) {
+            toggle_preview(&mut cam, &mut playback, &cam_path);
+        }
+        if keys.just_pressed(KeyCode::Delete) {
+            if let Some(i) = cam_path.selected {
+                cam_path.remove(i);
+            }
+        }
+    }
+
+    if !clean {
+        path_panel(
+            ctx,
+            &l,
+            &mut playback,
+            &mut cam,
+            &mut cam_path,
+            &mut cam_tf,
+            &mut export_settings,
+            &job,
+            &mut export_req,
+        );
+    }
+
     if !clean {
         egui::TopBottomPanel::bottom("timeline").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1097,7 +1202,40 @@ fn ui(
                 ui.label(fmt_time(playback.t - l.replay.start_time));
                 let (a, b) = (l.replay.start_time, l.replay.end_time);
                 ui.spacing_mut().slider_width = ui.available_width() - 330.0;
-                ui.add(egui::Slider::new(&mut playback.t, a..=b).show_value(false));
+                let resp = ui.add(egui::Slider::new(&mut playback.t, a..=b).show_value(false));
+                // Keyframe markers + path span under the slider.
+                let r = resp.rect;
+                let x = |t: f32| r.left() + ((t - a) / (b - a).max(1e-3)) * r.width();
+                let painter = ui.painter();
+                if let Some((t0, t1)) = cam_path.span() {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x(t0), r.bottom() - 3.0),
+                            egui::pos2(x(t1), r.bottom()),
+                        ),
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(255, 200, 0, 90),
+                    );
+                }
+                for (i, k) in cam_path.keys.iter().enumerate() {
+                    let c = egui::pos2(x(k.t), r.bottom() - 1.0);
+                    let col = if cam_path.selected == Some(i) {
+                        egui::Color32::from_rgb(0, 200, 255)
+                    } else {
+                        egui::Color32::from_rgb(255, 200, 0)
+                    };
+                    let d = 5.0;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            c + egui::vec2(0.0, -d),
+                            c + egui::vec2(d, 0.0),
+                            c + egui::vec2(0.0, d),
+                            c + egui::vec2(-d, 0.0),
+                        ],
+                        col,
+                        egui::Stroke::NONE,
+                    ));
+                }
                 ui.label(fmt_time(b - a));
                 egui::ComboBox::from_id_salt("speed")
                     .selected_text(format!("{}x", playback.speed))
@@ -1114,6 +1252,7 @@ fn ui(
                     (CamMode::Chase, "2 Chase"),
                     (CamMode::Orbit, "3 Orbit"),
                     (CamMode::Tv, "4 TV"),
+                    (CamMode::Path, "P Path"),
                 ] {
                     ui.selectable_value(&mut cam.mode, m, label);
                 }
@@ -1187,6 +1326,309 @@ fn ui(
                     egui::Color32::WHITE,
                 );
             }
+        }
+    }
+}
+
+fn toggle_preview(cam: &mut CamState, playback: &mut Playback, path: &path::CamPath) {
+    if cam.mode == CamMode::Path {
+        cam.mode = CamMode::Free;
+        playback.playing = false;
+    } else if let Some((t0, _)) = path.span() {
+        cam.mode = CamMode::Path;
+        playback.t = t0;
+        playback.playing = true;
+    }
+}
+
+fn go_to_key(
+    k: &path::Key,
+    cam: &mut CamState,
+    playback: &mut Playback,
+    cam_tf: &mut Query<&mut Transform, With<MainCam>>,
+) {
+    cam.mode = CamMode::Free;
+    cam.fov = k.fov;
+    playback.t = k.t;
+    playback.playing = false;
+    if let Ok(mut tf) = cam_tf.single_mut() {
+        tf.translation = k.pos();
+        tf.rotation = k.rot();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn path_panel(
+    ctx: &egui::Context,
+    l: &Loaded,
+    playback: &mut Playback,
+    cam: &mut CamState,
+    cam_path: &mut path::CamPath,
+    cam_tf: &mut Query<&mut Transform, With<MainCam>>,
+    settings: &mut export::ExportSettings,
+    job: &export::RenderJob,
+    export_req: &mut export::ExportRequest,
+) {
+    egui::SidePanel::right("path_panel").default_width(300.0).resizable(true).show(ctx, |ui| {
+        ui.heading("🎥 Camera path");
+        ui.label(egui::RichText::new("Fly the free camera (1), pause where you want a shot, press K. Repeat, then P to preview.").small().weak());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("➕ Keyframe  [K]").clicked() {
+                if let Ok(tf) = cam_tf.single() {
+                    let fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
+                    cam_path.add(path::Key::new(playback.t, tf, fov));
+                }
+            }
+            let previewing = cam.mode == CamMode::Path;
+            if ui
+                .add_enabled(cam_path.keys.len() >= 2, egui::Button::new(if previewing { "⏹ Stop  [P]" } else { "▶ Preview  [P]" }).selected(previewing))
+                .clicked()
+            {
+                toggle_preview(cam, playback, cam_path);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("FOV");
+            let mut fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
+            if ui.add(egui::Slider::new(&mut fov, 5.0..=100.0).suffix("°")).changed() {
+                cam.fov = fov;
+            }
+        });
+        ui.separator();
+
+        let start = l.replay.start_time;
+        let mut go: Option<usize> = None;
+        let mut del: Option<usize> = None;
+        let mut set: Option<usize> = None;
+        let mut retime = false;
+        egui::ScrollArea::vertical().max_height(260.0).id_salt("keys").show(ui, |ui| {
+            if cam_path.keys.is_empty() {
+                ui.label(egui::RichText::new("No keyframes yet").weak());
+            }
+            let selected = cam_path.selected;
+            for i in 0..cam_path.keys.len() {
+                ui.horizontal(|ui| {
+                    let label = format!("{:>2}  {}", i + 1, fmt_time(cam_path.keys[i].t - start));
+                    if ui.selectable_label(selected == Some(i), egui::RichText::new(label).monospace()).clicked() {
+                        go = Some(i);
+                    }
+                    let mut rel = cam_path.keys[i].t - start;
+                    if ui.add(egui::DragValue::new(&mut rel).speed(0.02).max_decimals(2).suffix("s")).on_hover_text("drag to retime").changed() {
+                        cam_path.keys[i].t = start + rel.max(0.0);
+                        retime = true;
+                    }
+                    ui.label(format!("{:.0}°", cam_path.keys[i].fov));
+                    if ui.small_button("⟳").on_hover_text("set to current camera").clicked() {
+                        set = Some(i);
+                    }
+                    if ui.small_button("🗑").clicked() {
+                        del = Some(i);
+                    }
+                });
+            }
+        });
+        if let Some(i) = go {
+            cam_path.selected = Some(i);
+            let k = cam_path.keys[i];
+            go_to_key(&k, cam, playback, cam_tf);
+        }
+        if let Some(i) = set {
+            if let Ok(tf) = cam_tf.single() {
+                let fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
+                let t = cam_path.keys[i].t;
+                cam_path.keys[i] = path::Key::new(t, tf, fov);
+                cam_path.save();
+            }
+        }
+        if let Some(i) = del {
+            cam_path.remove(i);
+        }
+        if retime {
+            cam_path.sort();
+            cam_path.save();
+        }
+        if let Some((t0, t1)) = cam_path.span() {
+            ui.label(format!("Shot length: {:.2} s", t1 - t0));
+        }
+        if !cam_path.keys.is_empty() && ui.small_button("Clear all").clicked() {
+            cam_path.keys.clear();
+            cam_path.selected = None;
+            cam_path.save();
+        }
+
+        ui.add_space(8.0);
+        ui.heading("🎬 Render (Blender)");
+        egui::Grid::new("export_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.label("Resolution");
+            egui::ComboBox::from_id_salt("res")
+                .selected_text(format!("{}×{}", settings.width, settings.height))
+                .show_ui(ui, |ui| {
+                    for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+                        if ui.selectable_label(settings.width == w, format!("{w}×{h}")).clicked() {
+                            settings.width = w;
+                            settings.height = h;
+                        }
+                    }
+                });
+            ui.end_row();
+            ui.label("Frame rate");
+            ui.horizontal(|ui| {
+                for f in [24, 30, 60] {
+                    ui.selectable_value(&mut settings.fps, f, format!("{f}"));
+                }
+            });
+            ui.end_row();
+            ui.label("Renderer");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut settings.engine, export::Engine::Eevee, "EEVEE (fast)");
+                ui.selectable_value(&mut settings.engine, export::Engine::Cycles, "Cycles (best)");
+            });
+            ui.end_row();
+            ui.label("Samples");
+            ui.add(egui::Slider::new(&mut settings.samples, 8..=512).logarithmic(true));
+            ui.end_row();
+            ui.label("Motion blur");
+            ui.checkbox(&mut settings.motion_blur, "");
+            ui.end_row();
+            ui.label("Cars within");
+            ui.add(egui::Slider::new(&mut settings.car_radius, 100.0..=3000.0).suffix(" m"));
+            ui.end_row();
+        });
+        if let Some((t0, t1)) = cam_path.span() {
+            let frames = ((t1 - t0) * settings.fps as f32).ceil() as u32 + 1;
+            let per = match settings.engine {
+                export::Engine::Eevee => 2.0,
+                export::Engine::Cycles => 0.4 * settings.samples as f32,
+            } * (settings.width * settings.height) as f32
+                / (1920.0 * 1080.0);
+            ui.label(egui::RichText::new(format!("{frames} frames · roughly {} to render", fmt_dur(frames as f32 * per))).small().weak());
+        }
+
+        let state = job.0.lock().unwrap().clone();
+        ui.add_enabled_ui(!state.running && cam_path.keys.len() >= 2, |ui| {
+            if ui.button("🎬 Export & render").clicked() {
+                export_req.0 = true;
+            }
+        });
+        if state.running || state.out_dir.is_some() {
+            ui.separator();
+            let frac = if state.total > 0 { state.done as f32 / state.total as f32 } else { 0.0 };
+            let eta = state
+                .started
+                .filter(|_| state.running && state.done > 0)
+                .map(|s| {
+                    let el = s.elapsed().as_secs_f32();
+                    format!(" · {} left", fmt_dur(el / state.done as f32 * (state.total - state.done) as f32))
+                })
+                .unwrap_or_default();
+            ui.label(format!("{}{}", state.stage, eta));
+            ui.add(egui::ProgressBar::new(frac).text(format!("{}/{} frames", state.done, state.total)));
+            if let Some(e) = &state.error {
+                ui.colored_label(egui::Color32::LIGHT_RED, e);
+            }
+            ui.horizontal(|ui| {
+                if let Some(d) = &state.out_dir {
+                    if ui.button("📂 Open folder").clicked() {
+                        let _ = std::process::Command::new("xdg-open").arg(d).spawn();
+                    }
+                }
+                if let Some(v) = &state.video {
+                    if ui.button("▶ Play video").clicked() {
+                        let _ = std::process::Command::new("xdg-open").arg(v).spawn();
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn fmt_dur(secs: f32) -> String {
+    let s = secs.max(0.0) as u32;
+    if s >= 3600 {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_export(
+    mut req: ResMut<export::ExportRequest>,
+    loaded: Option<Res<Loaded>>,
+    cam_path: Res<path::CamPath>,
+    rigs: Query<(&CarVis, &anim::Rig)>,
+    car_models: Res<CarModels>,
+    track_models: Res<TrackModels>,
+    settings: Res<export::ExportSettings>,
+    job: Res<export::RenderJob>,
+    sun: Query<&GlobalTransform, With<DirectionalLight>>,
+) {
+    if !req.0 {
+        return;
+    }
+    req.0 = false;
+    let Some(l) = loaded else { return };
+    let mut models = std::collections::HashMap::new();
+    for id in l.replay.cars.keys() {
+        let vehicle = l
+            .replay
+            .driver(*id)
+            .map(|d| d.vehicle.as_str())
+            .unwrap_or("");
+        if let Some(m) = car_models.find_file(vehicle) {
+            models.insert(*id, m);
+        }
+    }
+    let input = export::ExportInput {
+        replay: &l.replay,
+        replay_name: &l.name,
+        odo: &l.odo,
+        path: &cam_path,
+        track: l.track.as_ref(),
+        track_model: track_models.find_file(&l.replay.track),
+        car_models: models,
+        rigs: rigs.iter().map(|(c, r)| (c.0, r)).collect(),
+        sun_dir: sun
+            .iter()
+            .next()
+            .map(|g| g.forward().as_vec3())
+            .unwrap_or(Vec3::new(-0.5, -0.7, -0.5)),
+        repo: repo_dir(),
+    };
+    if let Err(e) = export::export_and_render(input, &settings, &job) {
+        let mut s = job.0.lock().unwrap();
+        s.error = Some(e);
+        s.stage = "export failed".into();
+        s.out_dir = None;
+    }
+}
+
+#[derive(Resource)]
+struct AutoExport(bool, u32);
+
+/// `--export`: once the scene is loaded and rigged, export + render the saved path, then quit.
+fn auto_export(
+    mut auto: ResMut<AutoExport>,
+    loaded: Option<Res<Loaded>>,
+    mut req: ResMut<export::ExportRequest>,
+    job: Res<export::RenderJob>,
+    mut exit: EventWriter<AppExit>,
+) {
+    if !auto.0 || loaded.is_none() {
+        return;
+    }
+    auto.1 += 1;
+    if auto.1 == 300 {
+        req.0 = true;
+    }
+    if auto.1 > 320 {
+        let s = job.0.lock().unwrap();
+        if !s.running {
+            info!("export finished: {} {:?}", s.stage, s.error);
+            exit.write(AppExit::Success);
         }
     }
 }
