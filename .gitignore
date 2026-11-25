@@ -5,3 +5,4 @@
 /models/*
 !/models/cars.txt
 !/models/tracks.txt
+/models/**/*.lite.glb

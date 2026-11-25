@@ -1,0 +1,25 @@
+#!/bin/bash
+# Launch LMU Replay Studio, closing any copies that are already open first,
+# so only one ever runs (each can use ~10 GB of RAM with a full grid).
+# Blender renders started from a studio keep going; they run on their own.
+#
+#   ./lmu-studio [replay.Vcr] [options]
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+bin="$here/target/release/lmu-replay-studio"
+
+others=$(pgrep -x lmu-replay-stud)
+if [ -n "$others" ]; then
+    echo "closing open studio: $others"
+    kill $others 2>/dev/null
+    for _ in $(seq 20); do
+        pgrep -x lmu-replay-stud >/dev/null || break
+        sleep 0.25
+    done
+    pkill -9 -x lmu-replay-stud 2>/dev/null
+fi
+
+# Memory cap so a runaway studio can't take the rest of the desktop with it.
+# systemd-run --user needs the session bus (missing when started from some tools)
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+exec systemd-run --user --scope --quiet -p MemoryMax=16G -p MemorySwapMax=0 "$bin" "$@"

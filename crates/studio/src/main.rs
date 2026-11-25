@@ -564,8 +564,24 @@ fn load_car_models(mut commands: Commands, assets: Res<AssetServer>) {
         {
             if let Some((pat, file, tf)) = parse_model_line(line) {
                 // `PATTERN = -` means "no model" (stops a shorter pattern matching it).
-                let handle = (file != "-")
-                    .then(|| assets.load(GltfAssetLabel::Scene(0).from_asset(file.clone())));
+                // Car textures only need to live on the GPU: dropping the CPU
+                // copy saves gigabytes with a full grid of detailed models.
+                // Live view uses `<model>.lite.glb` (textures shrunk with
+                // tools/shrink_glb.py) when present; Blender export keeps the full file.
+                let lite = file.replace(".glb", ".lite.glb");
+                let live = if models_dir().join(&lite).exists() {
+                    lite
+                } else {
+                    file.clone()
+                };
+                let handle = (file != "-").then(|| {
+                    assets.load_with_settings(
+                        GltfAssetLabel::Scene(0).from_asset(live),
+                        |s: &mut bevy::gltf::GltfLoaderSettings| {
+                            s.load_materials = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+                        },
+                    )
+                });
                 list.0.push((pat, handle, tf));
                 list.1.push(file);
             }

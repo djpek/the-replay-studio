@@ -8,3 +8,4 @@ IMOLA = imola/source/rj_imola_2024.glb | yaw=0.047 mirror_x=0 offset=-205.440,15
 MONZA = monza/source/untitled.glb | yaw=-0.208 mirror_x=0 offset=-104.209,-198.241,42.026
 ROADATLANTA = road-atlanta/road_atlanta.glb | yaw=-1.576 mirror_x=1 offset=1.695,5.384,-6.004
 COTA = cota/cota.glb | yaw=-0.531 mirror_x=1 offset=68.354,133.705,-397.560
+SPA = spa/source/spa.glb | yaw=0.075 mirror_x=0 offset=80.486,0.916,-6.193
