@@ -9,8 +9,46 @@
 #   McLaren 720S LMGT3 Evo - MattDoesBlender, CC BY 4.0
 #   Ferrari 296 GT3 - vecarz, CC BY-NC 4.0
 #   BMW M4 GT3 Evo - (no author/licence info in file)
+#   Alpine A424, Vanwall 680 - MattDoesBlender, CC BY 4.0
+#   Cadillac V-Series.R - Nic Cheung (vecarz), CC BY 4.0
+#   Porsche 963, Peugeot 9X8, BMW M Hybrid V8, Isotta Tipo 6, Valkyrie, SC63, Glickenhaus - (no licence info in files)
+#   Not mapped: Toyota GR010 (file has duplicate bodies), Peugeot 9X8 2024 (textures missing in zip)
 #   Lexus RC F GT3, Corvette Z06 GT3.R - MattDoesBlender, CC BY-NC-SA 4.0
 #   Lamborghini Huracan GT3 Evo2, Aston Martin Vantage GT3 Evo - (no author/licence info in file)
+# --- hypercars (team entries first: LMU names them by team code) ---
+007_26_THO = aston-valkyrie/source/converted.glb | scale=100
+009_26_THO = aston-valkyrie/source/converted.glb | scale=100
+AMVALK  = aston-valkyrie/source/converted.glb | scale=100
+15_25_WRT = bmw-m-hybrid-v8/source/BMW_For_Low_Graphics.glb | offset=0,0.113,0
+15_26_WRT = bmw-m-hybrid-v8/source/BMW_For_Low_Graphics.glb | offset=0,0.113,0
+20_25_WRT = bmw-m-hybrid-v8/source/BMW_For_Low_Graphics.glb | offset=0,0.113,0
+20_26_WRT = bmw-m-hybrid-v8/source/BMW_For_Low_Graphics.glb | offset=0,0.113,0
+PENSK   = porsche-963/source/Porsche 963_Low_Texture(7).glb | offset=0,0.048,0
+99_25_PROT = porsche-963/source/Porsche 963_Low_Texture(7).glb | offset=0,0.048,0
+99_26_PROT = porsche-963/source/Porsche 963_Low_Texture(7).glb | offset=0,0.048,0
+_963    = porsche-963/source/Porsche 963_Low_Texture(7).glb | offset=0,0.048,0
+JOTA    = cadillac-v-series-r/source/cadillac.glb | offset=0,0.043,0
+WTR     = cadillac-v-series-r/source/cadillac.glb | offset=0,0.043,0
+VLMDH   = cadillac-v-series-r/source/cadillac.glb | offset=0,0.043,0
+19_24_IRON = lamborghini-sc63/source/converted.glb | scale=100
+63_24_IRON = lamborghini-sc63/source/converted.glb | scale=100
+63_25_IRON = lamborghini-sc63/source/converted.glb | scale=100
+63_26_IRON = lamborghini-sc63/source/converted.glb | scale=100
+SC63    = lamborghini-sc63/source/converted.glb | scale=100
+50_25_AFCO = ferrari-499p/source/499p.glb | scale=100
+50_26_AFCO = ferrari-499p/source/499p.glb | scale=100
+51_25_AFCO = ferrari-499p/source/499p.glb | scale=100
+51_26_AFCO = ferrari-499p/source/499p.glb | scale=100
+83_25_AFCO = ferrari-499p/source/499p.glb | scale=100
+83_26_AFCO = ferrari-499p/source/499p.glb | scale=100
+PEUG    = peugeot-9x8/source/Peugeot 9x8.glb | offset=0,0.049,0
+9X8     = peugeot-9x8/source/Peugeot 9x8.glb | offset=0,0.049,0
+ALPI    = alpine-a424/source/alpine_a424.glb
+ISOTTA  = isotta-tipo6/source/Isotta Fraschini Tipo 6 LMH-C.glb | yaw=180
+GLICK   = glickenhaus-007/source/converted.glb | scale=100
+VANWALL = vanwall/source/vanwall.glb | scale=100
+# --- GT3s ---
+PROT    = porsche-992-gt3-r/source/porsche_992_gt3_r.glb | scale=100
 GMR001  = genesis-gmr-001/source/genesis_gmr-001.glb
 _GENE   = genesis-gmr-001/source/genesis_gmr-001.glb
 MCLAREN = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
@@ -24,5 +62,4 @@ AMG     = mercedes-amg-gt3/source/amg_evo_3.glb | scale=100
 LEXUS   = lexus-rc-f-gt3/source/lexus_rcf_gt3_acc_sprint.glb | scale=100
 Z06GT3R = corvette-z06-gt3r/source/corvette_z06_gt3r.glb | scale=100
 HURACAN = huracan-gt3-evo2/source/lamborghini_huracan_gt3evo2.glb | offset=0,-0.008,0
-AMVALK  = -
 AMV     = vantage-gt3-evo/source/VantageGT3Evo-HeartOfRacing.glb | offset=0,0.143,0
