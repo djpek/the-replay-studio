@@ -1,6 +1,8 @@
 # Whole-track models: <text in LMU scene/location name> = <file.glb> | yaw=<deg> mirror_x=<0|1> offset=<x>,<y>,<z>
 # Credits: Imola 2024 and Monza 2020 layouts from Sketchfab (see the source pages for licences)
+# Road Atlanta: converted from the free Assetto Corsa mod road_atlanta2018 with tools/kn5_to_glb.py (personal use)
 # Get the transform with: vcrdump <replay> --path <car id> > path.csv
 #                         python3 tools/align_track.py <file.glb> path.csv
 IMOLA = imola/source/rj_imola_2024.glb | yaw=0.047 mirror_x=0 offset=-205.440,15.068,378.068
 MONZA = monza/source/untitled.glb | yaw=-0.208 mirror_x=0 offset=-104.209,-198.241,42.026
+ROADATLANTA = road-atlanta/road_atlanta.glb | yaw=-1.576 mirror_x=1 offset=1.695,5.384,-6.004

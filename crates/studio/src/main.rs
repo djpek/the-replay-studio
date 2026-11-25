@@ -9,6 +9,7 @@
 
 mod anim;
 mod export;
+mod ground;
 mod path;
 mod track;
 
@@ -131,6 +132,7 @@ fn main() {
             ..default()
         })
         .init_resource::<path::CamPath>()
+        .init_resource::<ground::GroundState>()
         .init_resource::<export::ExportSettings>()
         .init_resource::<export::RenderJob>()
         .init_resource::<export::ExportRequest>()
@@ -143,6 +145,7 @@ fn main() {
                 keyboard,
                 advance_time,
                 place_cars,
+                snap_to_ground,
                 anim::rig_models,
                 fix_track_materials,
                 fix_car_materials,
@@ -366,9 +369,48 @@ fn load_track_models(mut commands: Commands, assets: Res<AssetServer>) {
     commands.insert_resource(list);
 }
 
+/// Once the track model's meshes are in, drop every car onto its road surface.
+fn snap_to_ground(
+    mut state: ResMut<ground::GroundState>,
+    loaded: Option<ResMut<Loaded>>,
+    roots: Query<Entity, With<TrackRoot>>,
+    children: Query<&Children>,
+    meshes_q: Query<(
+        &Mesh3d,
+        &GlobalTransform,
+        Option<&bevy::gltf::GltfMaterialName>,
+    )>,
+    meshes: Res<Assets<Mesh>>,
+) {
+    let Some(mut l) = loaded else { return };
+    if state.done || roots.is_empty() {
+        return;
+    }
+    state.frames += 1;
+    if state.frames < 60 || state.frames % 30 != 0 {
+        return;
+    }
+    let tris = ground::road_triangles(&roots, &children, &meshes_q, &meshes);
+    if tris.is_empty() {
+        if state.frames > 900 {
+            warn!("track model has no road-named meshes; cars not snapped");
+            state.done = true;
+        }
+        return;
+    }
+    let started = std::time::Instant::now();
+    let hf = ground::HeightField::new(tris);
+    let (moved, total) = ground::snap(&mut l.replay, &hf);
+    info!(
+        "snapped {moved}/{total} car samples onto the track surface in {:?}",
+        started.elapsed()
+    );
+    state.done = true;
+}
+
 /// Marks the spawned whole-track model.
 #[derive(Component)]
-struct TrackRoot;
+pub struct TrackRoot;
 
 /// Track exports often lose material settings. Fix the materials the spawned
 /// track meshes actually use, judging by their textures: empty (all-zero)
@@ -590,8 +632,10 @@ fn load_pending(
     models: Res<CarModels>,
     track_models: Res<TrackModels>,
     mut cam_path: ResMut<path::CamPath>,
+    mut ground_state: ResMut<ground::GroundState>,
 ) {
     let Some(path) = pending.0.take() else { return };
+    *ground_state = ground::GroundState::default();
     let started = std::time::Instant::now();
     let replay = match vcr::Replay::open(&path) {
         Ok(r) => r,
