@@ -41,7 +41,7 @@ pub struct ExportSettings {
 impl Default for ExportSettings {
     fn default() -> Self {
         Self {
-            fps: 60,
+            fps: std::env::var("LMU_STUDIO_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60),
             width: 1920,
             height: 1080,
             engine: Engine::Eevee,
