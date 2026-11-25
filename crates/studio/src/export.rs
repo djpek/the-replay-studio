@@ -9,7 +9,8 @@
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, VertexAttributeValues};
 use serde::Serialize;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -326,8 +327,9 @@ fn launch_blender(
         .arg(&script)
         .arg("--")
         .arg(shot)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("couldn't start {blender}: {e}"))?;
 
@@ -342,55 +344,49 @@ fn launch_blender(
             ..default()
         };
     }
-    let log_path = out_dir.join("blender.log");
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
+    // Blender writes progress.log itself (so it survives the studio closing);
+    // follow that file.
+    let progress = out_dir.join("progress.log");
     let state = job.0.clone();
-    let log = Arc::new(Mutex::new(std::fs::File::create(&log_path).ok()));
-    let log2 = log.clone();
     std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Some(f) = log2.lock().unwrap().as_mut() {
-                let _ = writeln!(f, "{line}");
-            }
-        }
-    });
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some(f) = log.lock().unwrap().as_mut() {
-                let _ = writeln!(f, "{line}");
-            }
-            let mut s = state.lock().unwrap();
-            if let Some(rest) = line.strip_prefix("STUDIO_STAGE ") {
-                s.stage = rest.to_string();
-            } else if let Some(rest) = line.strip_prefix("STUDIO_FRAME ") {
-                s.done = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(s.done);
-                s.stage = "rendering".into();
-            } else if let Some(rest) = line.strip_prefix("STUDIO_VIDEO ") {
-                s.video = Some(PathBuf::from(rest.trim()));
-            } else if let Some(rest) = line.strip_prefix("STUDIO_ERROR ") {
-                s.error = Some(rest.to_string());
-            }
-        }
-        let status = child.wait();
-        let mut s = state.lock().unwrap();
-        s.running = false;
-        match status {
-            Ok(st) if st.success() && s.error.is_none() => s.stage = "done".into(),
-            Ok(st) => {
-                s.stage = "failed".into();
-                if s.error.is_none() {
-                    s.error = Some(format!("Blender exited with {st} (see blender.log)"));
+        let mut seen = 0usize;
+        loop {
+            let finished = matches!(child.try_wait(), Ok(Some(_)) | Err(_));
+            if let Ok(text) = std::fs::read_to_string(&progress) {
+                let mut s = state.lock().unwrap();
+                for line in text.lines().skip(seen) {
+                    seen += 1;
+                    if let Some(rest) = line.strip_prefix("STUDIO_STAGE ") {
+                        s.stage = rest.to_string();
+                    } else if let Some(rest) = line.strip_prefix("STUDIO_FRAME ") {
+                        s.done = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(s.done);
+                        s.stage = "rendering".into();
+                    } else if let Some(rest) = line.strip_prefix("STUDIO_VIDEO ") {
+                        s.video = Some(PathBuf::from(rest.trim()));
+                    } else if let Some(rest) = line.strip_prefix("STUDIO_ERROR ") {
+                        s.error = Some(rest.to_string());
+                    }
                 }
             }
-            Err(e) => {
-                s.stage = "failed".into();
-                s.error = Some(e.to_string());
+            if finished {
+                let ok = matches!(child.try_wait(), Ok(Some(st)) if st.success());
+                let mut s = state.lock().unwrap();
+                s.running = false;
+                if ok && s.error.is_none() {
+                    s.stage = "done".into();
+                } else {
+                    s.stage = "failed".into();
+                    if s.error.is_none() {
+                        s.error = Some("Blender stopped early (see blender_stdout.log)".into());
+                    }
+                }
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
     Ok(())

@@ -22,8 +22,20 @@ import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 
+_PROGRESS = None
+
+
 def say(kind, msg=""):
-    print(f"STUDIO_{kind} {msg}", flush=True)
+    """Progress line for the studio. Also written to progress.log so the render
+    keeps going (and can be followed) even if the studio is closed."""
+    line = f"STUDIO_{kind} {msg}"
+    if _PROGRESS is not None:
+        _PROGRESS.write(line + "\n")
+        _PROGRESS.flush()
+    try:
+        print(line, flush=True)
+    except (BrokenPipeError, OSError):
+        pass
 
 
 # ------------------------------------------------------------------ helpers
@@ -171,7 +183,7 @@ def fix_track_materials(objs):
             name = mat.name.lower()
             if px.max() == 0.0:
                 nt.links.remove(link)
-                bsdf.inputs["Base Color"].default_value = (0.045, 0.14, 0.025, 1.0)
+                bsdf.inputs["Base Color"].default_value = (0.028, 0.07, 0.016, 1.0)
                 bsdf.inputs["Roughness"].default_value = 0.95
                 stats["grass"] += 1
                 continue
@@ -506,6 +518,15 @@ def main():
     shot = json.load(open(shot_path))
     out = shot["out_dir"]
     os.makedirs(os.path.join(out, "frames"), exist_ok=True)
+    global _PROGRESS
+    _PROGRESS = open(os.path.join(out, "progress.log"), "a")
+    # If the studio goes away, stdout breaks: send Blender's own chatter to a file.
+    try:
+        fd = os.open(os.path.join(out, "blender_stdout.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
+    except OSError:
+        pass
     build(shot)
 
     say("STAGE", "saving scene.blend")
