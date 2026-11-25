@@ -134,6 +134,7 @@ fn main() {
                 place_cars,
                 anim::rig_models,
                 fix_track_materials,
+                fix_car_materials,
                 animate_parts,
                 camera_control,
                 capture,
@@ -235,7 +236,7 @@ fn models_dir() -> PathBuf {
 
 /// `models/cars.txt`: `<text in vehicle name> = <file.glb>` per line.
 #[derive(Resource, Default)]
-struct CarModels(Vec<(String, Handle<Scene>, Transform)>);
+struct CarModels(Vec<(String, Option<Handle<Scene>>, Transform)>);
 
 impl CarModels {
     fn find(&self, vehicle: &str) -> Option<(Handle<Scene>, Transform)> {
@@ -243,7 +244,7 @@ impl CarModels {
         self.0
             .iter()
             .find(|(pat, _, _)| v.contains(pat.as_str()))
-            .map(|(_, h, t)| (h.clone(), *t))
+            .and_then(|(_, h, t)| h.clone().map(|h| (h, *t)))
     }
 }
 
@@ -394,6 +395,50 @@ fn fix_track_materials(
     }
 }
 
+/// Some car exports mark the whole body as transparent ("BLEND"), which renders
+/// as an x-ray. Keep blending only for glass/lights; cut-out for the rest.
+fn fix_car_materials(
+    cars: Query<Entity, With<anim::HasModel>>,
+    children: Query<&Children>,
+    meshes: Query<(
+        &MeshMaterial3d<StandardMaterial>,
+        Option<&bevy::gltf::GltfMaterialName>,
+    )>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut done: Local<std::collections::HashSet<AssetId<StandardMaterial>>>,
+) {
+    let see_through = [
+        "glass",
+        "window",
+        "screen",
+        "light",
+        "lamp",
+        "lens",
+        "visor",
+        "windshield",
+        "transp",
+    ];
+    for car in &cars {
+        for e in children.iter_descendants(car) {
+            let Ok((mm, name)) = meshes.get(e) else {
+                continue;
+            };
+            let id = mm.0.id();
+            if !done.insert(id) {
+                continue;
+            }
+            let lower = name.map(|n| n.0.to_lowercase()).unwrap_or_default();
+            if let Some(m) = mats.get_mut(id) {
+                if matches!(m.alpha_mode, AlphaMode::Blend)
+                    && !see_through.iter().any(|k| lower.contains(k))
+                {
+                    m.alpha_mode = AlphaMode::Mask(0.5);
+                }
+            }
+        }
+    }
+}
+
 fn load_car_models(mut commands: Commands, assets: Res<AssetServer>) {
     let mut list = CarModels::default();
     let path = models_dir().join("cars.txt");
@@ -404,7 +449,9 @@ fn load_car_models(mut commands: Commands, assets: Res<AssetServer>) {
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
         {
             if let Some((pat, file, tf)) = parse_model_line(line) {
-                let handle = assets.load(GltfAssetLabel::Scene(0).from_asset(file));
+                // `PATTERN = -` means "no model" (stops a shorter pattern matching it).
+                let handle =
+                    (file != "-").then(|| assets.load(GltfAssetLabel::Scene(0).from_asset(file)));
                 list.0.push((pat, handle, tf));
             }
         }

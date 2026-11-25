@@ -1,5 +1,5 @@
 # Car models: <text in LMU vehicle name> = <file.glb> [| scale=<k> offset=<x>,<y>,<z> yaw=<deg>]
-# First match wins (case-insensitive). Models: metres, nose +Z, left +X, wheels on y = 0
+# `PATTERN = -` means no model. First match wins (case-insensitive). Models: metres, nose +Z, left +X, wheels on y = 0
 # (use scale/offset to fix ones that aren't). Unmatched cars are drawn as blocks.
 #
 # Credits (Sketchfab):
@@ -9,6 +9,8 @@
 #   McLaren 720S LMGT3 Evo - MattDoesBlender, CC BY 4.0
 #   Ferrari 296 GT3 - vecarz, CC BY-NC 4.0
 #   BMW M4 GT3 Evo - (no author/licence info in file)
+#   Lexus RC F GT3, Corvette Z06 GT3.R - MattDoesBlender, CC BY-NC-SA 4.0
+#   Lamborghini Huracan GT3 Evo2, Aston Martin Vantage GT3 Evo - (no author/licence info in file)
 GMR001  = genesis-gmr-001/source/genesis_gmr-001.glb
 _GENE   = genesis-gmr-001/source/genesis_gmr-001.glb
 MCLAREN = mclaren-720s-lmgt3-evo/source/mclaren_720s_lmgt3_evo.glb | offset=0,-0.161,0
@@ -19,3 +21,8 @@ BMW     = bmw-m4-gt3-evo/source/M4_GT3_EVO_46.glb | offset=0,0.006,0
 _FERR   = ferrari-499p/source/499p.glb | scale=100
 499P    = ferrari-499p/source/499p.glb | scale=100
 AMG     = mercedes-amg-gt3/source/amg_evo_3.glb | scale=100
+LEXUS   = lexus-rc-f-gt3/source/lexus_rcf_gt3_acc_sprint.glb | scale=100
+Z06GT3R = corvette-z06-gt3r/source/corvette_z06_gt3r.glb | scale=100
+HURACAN = huracan-gt3-evo2/source/lamborghini_huracan_gt3evo2.glb | offset=0,-0.008,0
+AMVALK  = -
+AMV     = vantage-gt3-evo/source/VantageGT3Evo-HeartOfRacing.glb | offset=0,0.143,0
