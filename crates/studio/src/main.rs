@@ -181,6 +181,7 @@ fn main() {
                 .chain(),
         )
         .add_systems(EguiContextPass, ui)
+        .add_systems(Update, (fps_log, track_no_shadow))
         .run();
 }
 
@@ -2227,6 +2228,43 @@ fn apply_liveries(
             commands.entity(e).insert(MeshMaterial3d(handle));
         }
         commands.entity(car).remove::<PendingLivery>();
+    }
+}
+
+/// Game tracks have millions of triangles: drawing them into every shadow
+/// cascade each frame took the live view from 60 to 7 fps. The track receives
+/// shadows (cars still cast onto it) but doesn't cast its own in the live view
+/// (Blender renders keep full shadows). LMU_TRACK_SHADOWS=1 turns them back on.
+fn track_no_shadow(
+    mut commands: Commands,
+    roots: Query<Entity, With<NativeTrack>>,
+    children: Query<&Children>,
+    meshes: Query<Entity, (With<Mesh3d>, Without<bevy::pbr::NotShadowCaster>)>,
+) {
+    if std::env::var("LMU_TRACK_SHADOWS").is_ok() {
+        return;
+    }
+    for r in &roots {
+        for e in children.iter_descendants(r) {
+            if meshes.contains(e) {
+                commands.entity(e).insert(bevy::pbr::NotShadowCaster);
+            }
+        }
+    }
+}
+
+/// LMU_STUDIO_FPS_LOG=1: log frame times every 2 s (for finding lag).
+fn fps_log(time: Res<Time>, mut acc: Local<(f32, u32, f32)>) {
+    if std::env::var("LMU_STUDIO_FPS_LOG").is_err() {
+        return;
+    }
+    let dt = time.delta_secs();
+    acc.0 += dt;
+    acc.1 += 1;
+    acc.2 = acc.2.max(dt);
+    if acc.0 >= 2.0 {
+        info!("fps {:.1}  worst frame {:.0} ms", acc.1 as f32 / acc.0, acc.2 * 1000.0);
+        *acc = (0.0, 0, 0.0);
     }
 }
 

@@ -120,6 +120,8 @@ pub fn rig_models(
         // Pass 1: classify nodes by name. Sim-style exports use WHEEL_LF etc;
         // other exports use "Tyre LF", "3DWheel Front L", "Rim Part72" ...
         let mut cands: Vec<(Entity, String, Option<Part>, Option<bool>)> = Vec::new();
+        // game-car wheel parts: origin already on the tyre centre
+        let mut tagged: std::collections::HashSet<Entity> = default();
         for e in children.iter_descendants(car) {
             let Ok(name) = names.get(e) else { continue };
             let raw = name.as_str().to_string();
@@ -132,6 +134,11 @@ pub fn rig_models(
                 .and_then(|x| serde_json::from_str::<serde_json::Value>(&x.value).ok())
             {
                 if let Some(wheel) = x.get("lmu_wheel").and_then(|v| v.as_str()) {
+                    // brake calipers stay put (they steer but don't spin): leave them
+                    if n.contains("_CAL_") || n.contains("CALIPER") {
+                        continue;
+                    }
+                    tagged.insert(e);
                     let variant = x.get("lmu_rim_variant").and_then(|v| v.as_str()).unwrap_or("");
                     match variant {
                         "blur" => {
@@ -263,7 +270,7 @@ pub fn rig_models(
             if n == 0.0 {
                 continue;
             }
-            let pivot = sum / n;
+            let pivot = if tagged.contains(&e) { Vec3::ZERO } else { sum / n };
             let car_pos = (up * base.compute_matrix()).transform_point3(pivot);
             let mut part = part.unwrap();
             if let Part::Wheel { .. } = part {
