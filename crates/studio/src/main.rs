@@ -729,6 +729,8 @@ fn fix_car_materials(
         "visor",
         "windshield",
         "transp",
+        // spinning-rim discs are semi-transparent by design
+        "blur",
     ];
     for car in &cars {
         for e in children.iter_descendants(car) {

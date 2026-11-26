@@ -113,6 +113,7 @@ pub fn rig_models(
     parents: Query<&ChildOf>,
     mesh3d: Query<&Mesh3d>,
     meshes: Res<Assets<Mesh>>,
+    extras: Query<&bevy::gltf::GltfExtras>,
 ) {
     for (car, car_tf) in &cars {
         let mut rig = Rig::default();
@@ -123,6 +124,47 @@ pub fn rig_models(
             let Ok(name) = names.get(e) else { continue };
             let raw = name.as_str().to_string();
             let n = raw.to_uppercase();
+            // Extracted LMU cars tag their wheel parts:
+            // {"lmu_wheel": "LF", "lmu_rim_variant": "sharp"|"blur", "lmu_default_visible": bool}
+            if let Some(x) = extras
+                .get(e)
+                .ok()
+                .and_then(|x| serde_json::from_str::<serde_json::Value>(&x.value).ok())
+            {
+                if let Some(wheel) = x.get("lmu_wheel").and_then(|v| v.as_str()) {
+                    let variant = x.get("lmu_rim_variant").and_then(|v| v.as_str()).unwrap_or("");
+                    match variant {
+                        "blur" => {
+                            // Extracted blur rims currently have no transparency
+                            // (solid black disc): keep them hidden and always show
+                            // the sharp rim. Set LMU_BLUR_RIMS=1 once that's fixed.
+                            if std::env::var("LMU_BLUR_RIMS").is_ok() {
+                                rig.blur_rims.push(e);
+                                rig.blur_names.push(raw.clone());
+                            } else {
+                                commands.entity(e).insert(Visibility::Hidden);
+                                continue;
+                            }
+                        }
+                        "sharp" => {
+                            rig.sharp_rims.push(e);
+                            rig.sharp_names.push(raw.clone());
+                        }
+                        _ => {}
+                    }
+                    if x.get("lmu_default_visible").and_then(|v| v.as_bool()) == Some(false) {
+                        commands.entity(e).insert(Visibility::Hidden);
+                    }
+                    // every tagged part (tyre, rims, disc) spins and steers as one wheel
+                    cands.push((
+                        e,
+                        raw,
+                        Some(Part::Wheel { front: false }),
+                        Some(wheel.ends_with('F')),
+                    ));
+                    continue;
+                }
+            }
             if n.starts_with("RIM_BLUR_") {
                 rig.blur_rims.push(e);
                 rig.blur_names.push(raw.clone());
@@ -394,6 +436,8 @@ pub fn animate(
                 *tf = p;
             }
         }
+        // no blur rims to swap in: keep the sharp ones
+        let fast = fast && !rig.blur_rims.is_empty();
         for (list, show) in [(&rig.sharp_rims, !fast), (&rig.blur_rims, fast)] {
             for e in list {
                 if let Ok(mut vv) = vis.get_mut(*e) {

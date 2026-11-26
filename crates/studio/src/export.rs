@@ -282,7 +282,11 @@ pub fn export_and_render(
             nodes: rig
                 .map(|r| r.nodes.iter().map(|n| n.name.clone()).collect())
                 .unwrap_or_default(),
-            sharp_rims: rig.map(|r| r.sharp_names.clone()).unwrap_or_default(),
+            // without blur rims there's nothing to swap: leave the sharp ones alone
+            sharp_rims: rig
+                .filter(|r| !r.blur_names.is_empty())
+                .map(|r| r.sharp_names.clone())
+                .unwrap_or_default(),
             blur_rims: rig.map(|r| r.blur_names.clone()).unwrap_or_default(),
             brake,
             frames,
