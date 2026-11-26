@@ -256,54 +256,54 @@ CRACK_EQ = [(30, -18), (41, -8), (57, -8), (79, -10), (109, -6), (128, 0), (150,
             (16000, -80)]
 
 
+POP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "sounds")
+_POPS = None
+
+
+def recorded_pops():
+    """Real backfire pops cut from the user's Road Atlanta pit-exit clip:
+    one ~10 ms broadband bang, ~8x louder than the engine, almost no tail."""
+    global _POPS
+    if _POPS is None:
+        _POPS = []
+        for nm in ("pop_rh_1.wav", "pop_rh_2.wav"):
+            path = os.path.join(POP_DIR, nm)
+            if not os.path.exists(path):
+                continue
+            d = wav_file(path)
+            _POPS.append((d / (np.abs(d).max() + 1e-9)).astype(np.float32))
+    return _POPS
+
+
 def shift_crack(strength):
-    """Exhaust bang on a downshift, shaped to the measured spectrum (a deep
-    100-200 Hz boom with a softer midrange crack), fast attack, ~30 ms to a
-    quarter level, plus slapback echoes off walls/fences and far stands."""
-    n = int(SR * 1.0)
-    t = np.arange(n) / SR
-    # a loud "po": deep boom + rounded "o" formant, little noise
-    rnd = np.random.rand()
-    f0 = 120 + 40 * rnd
-    boom = np.sin(2 * np.pi * f0 * t * (1 - 0.6 * t)) * np.exp(-t * 32.0)
-    vowel = np.sin(2 * np.pi * (430 + 60 * rnd) * t) * np.exp(-t * 55.0)
-    # the "p": a hard pressure snap in the first few ms - an instant step
-    # (half a 35 Hz cycle) plus a sharp broadband click
-    snap = np.where(t < 1 / 70, np.sin(np.pi * t * 70), 0.0) * 1.6
-    click = band(noise(n) * np.exp(-t * 450.0), 250, 5000) * 2.2
-    body = (boom * 1.0 + vowel * 0.55 + noise(n) * np.exp(-t * 70.0) * 0.3)
-    burst = snap + click + body * np.clip((t - 0.004) / 0.006, 0, 1)
-    # spectral shaping with the measured curve
-    F = np.fft.rfft(burst)
-    f = np.fft.rfftfreq(n, 1 / SR)
-    hz = np.array([b for b, _ in CRACK_EQ], dtype=np.float64)
-    db = np.array([d for _, d in CRACK_EQ], dtype=np.float64)
-    gain = 10 ** (np.interp(np.log(np.maximum(f, 20)), np.log(hz), db) / 20)
-    pop = np.fft.irfft(F * gain, n).astype(np.float32)
-    pop *= (t < 0.35)
-    # a second, smaller bang ~40 ms later (unburnt fuel)
-    k = int(SR * 0.04)
-    pop[k:] += pop[: n - k] * 0.4
-    out = pop.copy()
-    # echo delays measured in the same recording: walls/fences ~40-110 ms,
-    # a far reflection ~350-530 ms; reflections lose their highs
-    for delay, g, lp in ((0.042, 0.5, 0.25), (0.058, 0.42, 0.2), (0.07, 0.35, 0.18), (0.098, 0.28, 0.14),
-                         (0.36, 0.22, 0.06), (0.52, 0.16, 0.04)):
-        d = int(SR * delay)
-        e = onepole(pop, lp) * g
-        out[d:] += e[: n - d]
+    """A single loud backfire pop. Uses the recorded pops when present,
+    otherwise a short synthetic bang. No second bang, no long echoes."""
+    pops = recorded_pops()
+    if pops:
+        pop = pops[np.random.randint(len(pops))].copy()
+        # small pitch variation so repeated pops don't sound identical
+        r = 0.9 + 0.2 * np.random.rand()
+        pop = np.interp(np.arange(0, len(pop) - 1, r), np.arange(len(pop)), pop).astype(np.float32)
+    else:
+        n = int(SR * 0.04)
+        t = np.arange(n) / SR
+        pop = (band(noise(n), 300, 6000) * np.exp(-t * 300.0)
+               + np.where(t < 0.004, np.sin(np.pi * t / 0.004), 0.0)).astype(np.float32)
+    # one faint wall slap so it sits in the space
+    out = np.zeros(len(pop) + int(SR * 0.06), dtype=np.float32)
+    out[: len(pop)] += pop
+    d = int(SR * 0.045)
+    out[d: d + len(pop)] += onepole(pop, 0.3) * 0.12
     return (out / (np.abs(out).max() + 1e-9) * strength).astype(np.float32)
 
 
 def car_extras(car_dir, rpm, thr, speed, brake, shifts, n):
-    """Gear shifts: the game's shift sample on every shift, plus an exhaust
-    crack with slapback echoes on downshifts (blip / overrun), loudest on
-    LMP3s and GT3s."""
+    """Gear shifts: the game's shift sample on every shift, plus one loud
+    backfire pop per shift, loudest on LMP3s and GT3s."""
     out = np.zeros(n, dtype=np.float32)
     v = speed
     name = os.path.basename(car_dir)
     crack_gain = 1.8 if name.startswith(LMP3) else 0.7 if name.startswith(HYPER) else 1.3
-    crack = shift_crack(crack_gain)
     samples = {}
     for kind, names in (shifts or {}).items():
         for nm in names:
@@ -325,7 +325,7 @@ def car_extras(car_dir, rpm, thr, speed, brake, shifts, n):
     k = step
     while k < n - step:
         if v[k] > 8 and rpm[k] - rpm[k - step] < -700 and thr[k] > 0.5:
-            put(crack * 0.75, k)
+            put(shift_crack(crack_gain * 0.8), k)
             put(samples.get("shiftUp"), k)
             k += int(SR * 0.3)
         else:
@@ -339,7 +339,7 @@ def car_extras(car_dir, rpm, thr, speed, brake, shifts, n):
         if braking and v[k] > 12:
             lost += max(0.0, v[k] - v[k + hop])
             if lost > 7.0 and k - last > int(SR * 0.22):
-                put(crack * (0.8 + 0.4 * np.random.rand()), k)
+                put(shift_crack(crack_gain * (0.85 + 0.3 * np.random.rand())), k)
                 put(samples.get("shiftDown"), k)
                 lost, last = 0.0, k
         else:
