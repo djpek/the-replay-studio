@@ -1319,6 +1319,12 @@ def main():
     scene0 = bpy.context.scene
     if scene0.render.engine == "CYCLES":
         fit_to_vram(scene0, shot)
+    else:
+        # EEVEE keeps every texture on the GPU too: same distance-based shrink
+        say("STAGE", "fitting textures to the GPU")
+        cam_pts = [cv(c[0:3]) for c in shot["camera"]]
+        cull_far_objects(cam_pts)
+        shrink_far_textures(cam_pts, shot["frame_count"])
     if os.environ.get("LMU_DRY_RUN"):
         say("STAGE", "dry run: stopping before render")
         return

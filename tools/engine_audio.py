@@ -24,6 +24,20 @@ SR = 48000
 LMU = os.path.expanduser(os.environ.get("LMU_ASSETS", "~/lmu-analysis"))
 VEH = os.path.join(LMU, "batch_output", "Vehicles")
 SPEED_OF_SOUND = 343.0
+CORE_SOUNDS = os.path.expanduser(os.environ.get(
+    "LMU_CORE_SOUNDS",
+    "~/lmu-analysis/analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/all_core_remaining/Sounds"))
+_core_index = None
+
+
+def core_sound(base):
+    global _core_index
+    if _core_index is None:
+        _core_index = {}
+        for f in glob.glob(os.path.join(CORE_SOUNDS, "**", "*"), recursive=True):
+            if f.lower().endswith(".wav"):
+                _core_index.setdefault(os.path.basename(f).lower(), f)
+    return _core_index.get(base)
 
 
 # ------------------------------------------------------------------ sound setup
@@ -70,10 +84,12 @@ def load_wav(car_dir, name):
     if key in _wavs:
         return _wavs[key]
     hit = None
-    for f in glob.glob(os.path.join(car_dir, "Extracted", "**", "*.wav"), recursive=True):
+    for f in glob.glob(os.path.join(car_dir, "Extracted", "**", "*.wav"), recursive=True) + \
+            glob.glob(os.path.join(car_dir, "Extracted", "**", "*.WAV"), recursive=True):
         if os.path.basename(f).lower() == base:
             hit = f
             break
+    hit = hit or core_sound(base)
     data = None
     if hit:
         try:
@@ -104,7 +120,10 @@ def engine_loops(node, out, gate=None):
             g = list(gate or [])
             if isinstance(n, dict) and "volume" in n:
                 g.append(n["volume"])
-            engine_loops(n.get("events", []), out, g)
+            evs = n.get("events", [])
+            if kind == "crossfade" and n.get("bankKey", "").startswith("terrain"):
+                evs = evs[:1]  # road surface only (no grass / gravel / wet)
+            engine_loops(evs, out, g)
             return
     if "loop" in node:
         lp = node["loop"]
@@ -113,30 +132,51 @@ def engine_loops(node, out, gate=None):
                         lp.get("pitch"), lp.get("loopSample")))
 
 
+LAYERS = ("engine", "brakes", "skid", "scrub", "suspension", "road", "windNoise")
+
+
 def outside_engine(snd):
-    """The engine loops of the outside-camera bank (the bank whose loops sound
-    from outside: '_ext' samples)."""
-    best = []
+    """Loops of the outside-camera bank (the one whose engine uses '_ext'
+    samples): engine, wind, tyres, road, brakes, suspension. Also returns
+    the shift samples."""
+    best, best_ext, shifts = [], -1, {}
     for ev in snd.get("events", []):
         bank = ev.get("bank", {})
+        loops, sh = [], {}
         for e in bank.get("events", []):
-            m = e.get("multi") if isinstance(e, dict) else None
-            if not m or m.get("name") != "engine":
+            if not isinstance(e, dict):
                 continue
-            loops = []
-            engine_loops(e, loops)
-            ext = sum("_ext" in s.lower() or "ext_" in s.lower() for s, *_ in loops)
-            if ext > sum("_ext" in s.lower() or "ext_" in s.lower() for s, *_ in best):
-                best = loops
-    return best
+            node = next(iter(e.values()), None)
+            name = node.get("name") if isinstance(node, dict) else None
+            if name in LAYERS:
+                engine_loops(e, loops)
+            elif name in ("shiftUp", "shiftDown"):
+                found = []
+                engine_bursts(e, found)
+                sh[name] = found
+        ext = sum("_ext" in l[0].lower() or "ext_" in l[0].lower() for l in loops)
+        if ext > best_ext:
+            best, best_ext, shifts = loops, ext, sh
+    return best, shifts
+
+
+def engine_bursts(node, out):
+    if isinstance(node, list):
+        for n in node:
+            engine_bursts(n, out)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            if k == "sample" and isinstance(v, str):
+                out.append(v)
+            else:
+                engine_bursts(v, out)
 
 
 # ------------------------------------------------------------------ synthesis
 
-def synth_car(loops, car_dir, rpm, thr, n_out):
-    """Mono engine signal at SR for per-sample rpm / throttle arrays."""
+def synth_car(loops, car_dir, env, n_out):
+    """Mono signal at SR from the bank's loops, curves keyed on env arrays."""
     out = np.zeros(n_out, dtype=np.float32)
-    env = {"engineRPM": rpm, "filteredThrottle": thr, "throttle": thr}
     for sample, vols, pitch, loop_start in loops:
         w = load_wav(car_dir, sample)
         if w is None:
@@ -164,6 +204,163 @@ def synth_car(loops, car_dir, rpm, thr, n_out):
         i1 = np.where(i0 + 1 < len(data), i0 + 1, ls)
         out += (data[i0] * (1 - fr) + data[i1] * fr) * vol.astype(np.float32)
     return out
+
+
+# ------------------------------------------------------------------ extra layers
+
+_rng = np.random.default_rng(397)
+
+
+def onepole(x, a):
+    """Simple one-pole low-pass (a = 0..1, per-sample smoothing)."""
+    from scipy.signal import lfilter
+    return lfilter([a], [1, -(1 - a)], x).astype(np.float32)
+
+
+def band(x, lo, hi):
+    from scipy.signal import butter, sosfilt
+    sos = butter(2, [lo, hi], btype="band", fs=SR, output="sos")
+    return sosfilt(sos, x).astype(np.float32)
+
+
+def noise(n):
+    return _rng.standard_normal(n).astype(np.float32)
+
+
+def find_car_wav(car_dir, pattern):
+    hits = sorted(glob.glob(os.path.join(car_dir, "Extracted", "**", pattern), recursive=True))
+    return hits[0] if hits else None
+
+
+def wav_file(path):
+    w = wave.open(path)
+    n, ch, sw, sr = w.getnframes(), w.getnchannels(), w.getsampwidth(), w.getframerate()
+    a = np.frombuffer(w.readframes(n), dtype={1: np.uint8, 2: "<i2", 4: "<i4"}[sw]).astype(np.float32)
+    a = (a - 128) / 128 if sw == 1 else a / float(2 ** (8 * sw - 1))
+    a = a.reshape(-1, ch).mean(axis=1)
+    if sr != SR:
+        a = np.interp(np.arange(int(len(a) * SR / sr)) * sr / SR, np.arange(len(a)), a).astype(np.float32)
+    return a
+
+
+LMP3 = ("Ligier", "Duqueine", "Ginetta")
+HYPER = ("Ferrari_499P", "Toyota", "Peugeot", "Porsche_963", "Cadillac", "BMW_M_Hybrid", "Alpine",
+         "Lamborghini_SC63", "Isotta", "Genesis", "Aston_Martin_Valkyrie", "SGC", "Vandervell")
+
+
+# Spectrum of real downshift cracks (Ligier LMP3, Road America, measured from
+# the user's recording): Hz -> dB relative to the peak.
+CRACK_EQ = [(30, -18), (41, -8), (57, -8), (79, -10), (109, -6), (128, 0), (150, -1.5), (176, -8),
+            (207, -6.6), (243, -14), (286, -21), (394, -20), (544, -18), (751, -18), (1036, -20.7),
+            (1430, -21), (1973, -27), (2722, -30), (3757, -38.5), (5184, -46.6), (7153, -62), (9871, -75),
+            (16000, -80)]
+
+
+def shift_crack(strength):
+    """Exhaust bang on a downshift, shaped to the measured spectrum (a deep
+    100-200 Hz boom with a softer midrange crack), fast attack, ~30 ms to a
+    quarter level, plus slapback echoes off walls/fences and far stands."""
+    n = int(SR * 1.0)
+    t = np.arange(n) / SR
+    # a loud "po": deep boom + rounded "o" formant, little noise
+    rnd = np.random.rand()
+    f0 = 120 + 40 * rnd
+    boom = np.sin(2 * np.pi * f0 * t * (1 - 0.6 * t)) * np.exp(-t * 32.0)
+    vowel = np.sin(2 * np.pi * (430 + 60 * rnd) * t) * np.exp(-t * 55.0)
+    # the "p": a hard pressure snap in the first few ms - an instant step
+    # (half a 35 Hz cycle) plus a sharp broadband click
+    snap = np.where(t < 1 / 70, np.sin(np.pi * t * 70), 0.0) * 1.6
+    click = band(noise(n) * np.exp(-t * 450.0), 250, 5000) * 2.2
+    body = (boom * 1.0 + vowel * 0.55 + noise(n) * np.exp(-t * 70.0) * 0.3)
+    burst = snap + click + body * np.clip((t - 0.004) / 0.006, 0, 1)
+    # spectral shaping with the measured curve
+    F = np.fft.rfft(burst)
+    f = np.fft.rfftfreq(n, 1 / SR)
+    hz = np.array([b for b, _ in CRACK_EQ], dtype=np.float64)
+    db = np.array([d for _, d in CRACK_EQ], dtype=np.float64)
+    gain = 10 ** (np.interp(np.log(np.maximum(f, 20)), np.log(hz), db) / 20)
+    pop = np.fft.irfft(F * gain, n).astype(np.float32)
+    pop *= (t < 0.35)
+    # a second, smaller bang ~40 ms later (unburnt fuel)
+    k = int(SR * 0.04)
+    pop[k:] += pop[: n - k] * 0.4
+    out = pop.copy()
+    # echo delays measured in the same recording: walls/fences ~40-110 ms,
+    # a far reflection ~350-530 ms; reflections lose their highs
+    for delay, g, lp in ((0.042, 0.5, 0.25), (0.058, 0.42, 0.2), (0.07, 0.35, 0.18), (0.098, 0.28, 0.14),
+                         (0.36, 0.22, 0.06), (0.52, 0.16, 0.04)):
+        d = int(SR * delay)
+        e = onepole(pop, lp) * g
+        out[d:] += e[: n - d]
+    return (out / (np.abs(out).max() + 1e-9) * strength).astype(np.float32)
+
+
+def car_extras(car_dir, rpm, thr, speed, brake, shifts, n):
+    """Gear shifts: the game's shift sample on every shift, plus an exhaust
+    crack with slapback echoes on downshifts (blip / overrun), loudest on
+    LMP3s and GT3s."""
+    out = np.zeros(n, dtype=np.float32)
+    v = speed
+    name = os.path.basename(car_dir)
+    crack_gain = 1.8 if name.startswith(LMP3) else 0.7 if name.startswith(HYPER) else 1.3
+    crack = shift_crack(crack_gain)
+    samples = {}
+    for kind, names in (shifts or {}).items():
+        for nm in names:
+            w = load_wav(car_dir, nm)
+            if w is not None:
+                d, sr = w
+                if sr != SR:
+                    d = np.interp(np.arange(int(len(d) * SR / sr)) * sr / SR, np.arange(len(d)), d).astype(np.float32)
+                samples[kind] = d * 0.5
+                break
+    def put(d, k):
+        if d is None:
+            return
+        e = min(n, k + len(d))
+        out[k:e] += d[: e - k]
+
+    # upshifts: a clear rpm drop under power
+    step = int(SR * 0.08)
+    k = step
+    while k < n - step:
+        if v[k] > 8 and rpm[k] - rpm[k - step] < -700 and thr[k] > 0.5:
+            put(crack * 0.75, k)
+            put(samples.get("shiftUp"), k)
+            k += int(SR * 0.3)
+        else:
+            k += step // 4
+    # downshifts: while braking, one every ~25 km/h of speed lost (replay rpm
+    # for other cars is too coarse to see them directly)
+    lost, last, k = 0.0, -SR, 0
+    hop = int(SR * 0.02)
+    while k < n - hop:
+        braking = brake[k] > 0.15 or (thr[k] < 0.1 and v[k] - v[min(n - 1, k + hop * 10)] > 0.6)
+        if braking and v[k] > 12:
+            lost += max(0.0, v[k] - v[k + hop])
+            if lost > 7.0 and k - last > int(SR * 0.22):
+                put(crack * (0.8 + 0.4 * np.random.rand()), k)
+                put(samples.get("shiftDown"), k)
+                lost, last = 0.0, k
+        else:
+            lost = 0.0
+        k += hop
+    return out
+
+
+def reverb(stereo, wet=0.18, length=0.9):
+    """Short outdoor-ish reverb: decaying filtered noise impulse, per channel."""
+    from scipy.signal import fftconvolve
+    n_ir = int(SR * length)
+    t = np.arange(n_ir) / SR
+    out = np.zeros_like(stereo)
+    for ch in range(2):
+        ir = noise(n_ir) * np.exp(-t * 5.5)
+        ir = onepole(ir, 0.25)
+        ir[: int(SR * 0.025)] = 0  # pre-delay
+        ir /= np.sqrt((ir ** 2).sum()) + 1e-9
+        out[:, ch] = fftconvolve(stereo[:, ch], ir, mode="full")[: len(stereo)]
+    return (stereo * (1 - wet) + out * wet).astype(np.float32)
 
 
 def estimate_rpm(speed, redline=7500.0):
@@ -203,14 +400,14 @@ def main():
             continue
         if car_dir not in snd_cache:
             js = sorted(glob.glob(os.path.join(car_dir, "Extracted", "**", "*-snd.json"), recursive=True))
-            loops = []
+            loops = None
             if js:
                 try:
                     loops = outside_engine(load_json_loose(js[-1]))
                 except Exception as e:  # noqa: BLE001
                     print(f"  {js[-1]}: {e}")
             snd_cache[car_dir] = loops
-        loops = snd_cache[car_dir]
+        loops, shifts = snd_cache[car_dir] if snd_cache[car_dir] else ([], {})
         if not loops:
             continue
         frames = car["frames"]
@@ -225,6 +422,8 @@ def main():
         rpm_f = np.array([e[0] for e in eng], dtype=np.float64)
         thr_f = np.array([e[1] for e in eng], dtype=np.float64)
         spd_f = np.array([e[2] for e in eng], dtype=np.float64)
+        from scipy.signal import medfilt
+        spd_f = np.convolve(medfilt(spd_f, 9), np.ones(5) / 5, mode="same")
         if (rpm_f > 500).mean() < 0.5:
             rpm_f = estimate_rpm(spd_f)
             acc = np.gradient(spd_f) * fps
@@ -234,7 +433,29 @@ def main():
         t_emit = np.clip(ts - d_s / SPEED_OF_SOUND, 0, tf[-1])
         rpm = np.interp(t_emit, tf, rpm_f)
         thr = np.interp(t_emit, tf, thr_f)
-        mono = synth_car(loops, car_dir, rpm, thr, n)
+        # lateral acceleration from the path (speed x yaw rate)
+        pv = np.where(present[:, None], pos, np.nan)
+        vel = np.gradient(pv, axis=0) * fps
+        hdg = np.unwrap(np.nan_to_num(np.arctan2(vel[:, 0], vel[:, 2])))
+        lat_f = np.nan_to_num(spd_f * np.gradient(hdg) * fps)
+        lat_f = np.convolve(lat_f, np.ones(5) / 5, mode="same")
+        spd = np.interp(t_emit, tf, spd_f)
+        lat = np.interp(t_emit, tf, lat_f)
+        brk_f = np.array(car.get("brake") or [0.0] * nf, dtype=np.float64)
+        brk = np.interp(t_emit, tf, brk_f)
+        slip = np.clip((np.abs(lat) - 9.0) * 2.0, 0, 40) + np.clip(brk * spd * 0.25, 0, 20)
+        env = {
+            "engineRPM": rpm, "filteredThrottle": thr, "throttle": thr,
+            "velocity": spd, "brake": brk,
+            "wheelRPM_Avg": spd / (2 * math.pi * 0.34) * 60.0,
+            "slipSpeedAvg": slip,
+            "availForceAvg": 6000.0 + spd ** 2 * 1.2,
+            "suspensionMax": np.full(n, 0.3),
+            "dirtAvg": np.zeros(n), "waterDepthAvg": np.zeros(n),
+            "tractionControlCut": np.zeros(n), "pitLimiterCut": np.zeros(n),
+        }
+        mono = synth_car(loops, car_dir, env, n)
+        mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n)
         # Doppler pitch: resample the mono signal along emitted time
         src = t_emit * SR
         i0 = np.clip(src.astype(np.int64), 0, n - 2)
@@ -247,7 +468,7 @@ def main():
         L += mono * gain * np.sqrt(0.5 * (1 - pan)).astype(np.float32)
         R += mono * gain * np.sqrt(0.5 * (1 + pan)).astype(np.float32)
         used += 1
-    mix = np.stack([L, R], axis=1)
+    mix = reverb(np.stack([L, R], axis=1))
     peak = np.abs(mix).max()
     if peak > 0:
         mix = mix / peak * 0.89

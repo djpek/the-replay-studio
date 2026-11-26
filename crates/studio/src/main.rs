@@ -153,6 +153,7 @@ fn main() {
             ..default()
         })
         .insert_resource(LmuAssets::load())
+        .init_resource::<LiveryTextures>()
         .init_resource::<path::CamPath>()
         .init_resource::<ground::GroundState>()
         .init_resource::<export::ExportSettings>()
@@ -181,7 +182,7 @@ fn main() {
                 .chain(),
         )
         .add_systems(EguiContextPass, ui)
-        .add_systems(Update, (fps_log, track_no_shadow, idle_while_rendering))
+        .add_systems(Update, (fps_log, track_no_shadow, idle_while_rendering, free_gpu_for_render))
         .run();
 }
 
@@ -202,6 +203,8 @@ struct Capture {
 #[derive(Resource)]
 struct Loaded {
     name: String,
+    /// replay file, to reload after a render freed the GPU
+    path: PathBuf,
     replay: vcr::Replay,
     #[allow(dead_code)]
     track: Option<track::TrackModel>,
@@ -498,6 +501,19 @@ pub struct LiveLivery {
     /// material name -> role (base_color, normal, emissive, ...) -> file in the livery folder
     #[serde(default)]
     pub materials: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+}
+
+/// Livery textures in use (dropped to free the GPU while Blender renders).
+#[derive(Resource, Default)]
+pub struct LiveryTextures(std::collections::HashMap<String, Handle<Image>>);
+
+/// Set while a render runs with the studio's scene unloaded.
+#[derive(Resource)]
+struct Unloaded {
+    path: PathBuf,
+    t: f32,
+    cam: Transform,
+    restored: bool,
 }
 
 /// Put on a car until its livery has been applied to the spawned base model.
@@ -1106,6 +1122,7 @@ fn load_pending(
     cam_path.load_for(&path, repo_dir().join("paths"));
     commands.insert_resource(Loaded {
         name,
+        path: path.clone(),
         replay,
         track,
         tv_spots,
@@ -2194,7 +2211,7 @@ fn apply_liveries(
     mesh_mats: Query<(&MeshMaterial3d<StandardMaterial>, Option<&bevy::gltf::GltfMaterialName>)>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     assets: Res<AssetServer>,
-    mut tex_cache: Local<std::collections::HashMap<String, Handle<Image>>>,
+    mut tex_cache: ResMut<LiveryTextures>,
 ) {
     use bevy::image::{ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor, ImageAddressMode};
     for (car, pending) in &cars {
@@ -2244,6 +2261,7 @@ fn apply_liveries(
                     let path = format!("{}/{}", pending.dir, file);
                     let srgb = matches!(role.as_str(), "base_color" | "emissive");
                     let h = tex_cache
+                        .0
                         .entry(path.clone())
                         .or_insert_with(|| {
                             assets.load_with_settings(path, move |s: &mut ImageLoaderSettings| {
@@ -2293,6 +2311,67 @@ fn track_no_shadow(
                 commands.entity(e).insert(bevy::pbr::NotShadowCaster);
             }
         }
+    }
+}
+
+/// The live view (track + grid) takes ~7 GB of the 8 GB card, so Blender
+/// can't fit next to it: while a render runs, unload the studio's scene and
+/// bring it back (same moment and camera) when the render is done.
+#[allow(clippy::too_many_arguments)]
+fn free_gpu_for_render(
+    mut commands: Commands,
+    job: Res<export::RenderJob>,
+    loaded: Option<Res<Loaded>>,
+    unloaded: Option<ResMut<Unloaded>>,
+    scene: Query<Entity, With<SceneEntity>>,
+    mut lmu: ResMut<LmuAssets>,
+    mut tex: ResMut<LiveryTextures>,
+    mut pending: ResMut<Pending>,
+    mut playback: ResMut<Playback>,
+    mut cam_tf: Query<&mut Transform, With<MainCam>>,
+    cap: Res<Capture>,
+    auto: Res<AutoExport>,
+) {
+    if cap.path.is_some() || std::env::var("LMU_KEEP_SCENE").is_ok() {
+        return;
+    }
+    let running = job.0.lock().map(|s| s.running).unwrap_or(false);
+    match unloaded {
+        None if running => {
+            let Some(l) = loaded else { return };
+            commands.insert_resource(Unloaded {
+                path: l.path.clone(),
+                t: playback.t,
+                cam: cam_tf.single().map(|t| *t).unwrap_or_default(),
+                restored: false,
+            });
+            for e in &scene {
+                // cars and their parts can both carry SceneEntity: a second
+                // despawn of an already removed entity would panic
+                commands.entity(e).try_despawn();
+            }
+            lmu.scenes.clear();
+            tex.0.clear();
+            commands.remove_resource::<Loaded>();
+            info!("render running: studio scene unloaded to free the GPU");
+        }
+        Some(mut u) if !running && !u.restored => {
+            if auto.0 || auto.2.is_some() {
+                return; // command-line export quits anyway
+            }
+            pending.0 = Some(u.path.clone());
+            u.restored = true;
+        }
+        Some(u) if u.restored && loaded.is_some() => {
+            playback.t = u.t;
+            playback.playing = false;
+            if let Ok(mut t) = cam_tf.single_mut() {
+                *t = u.cam;
+            }
+            commands.remove_resource::<Unloaded>();
+            info!("render done: studio scene reloaded");
+        }
+        _ => {}
     }
 }
 
