@@ -58,7 +58,7 @@ impl Default for ExportSettings {
             cycles_samples: 185,
             denoise: false,
             motion_blur: true,
-            car_radius: 700.0,
+            car_radius: 250.0,
             preview_frames: false,
         }
     }

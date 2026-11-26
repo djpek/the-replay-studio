@@ -926,6 +926,10 @@ def build(shot):
             animate(obj, "rotation_quaternion", [[q[k] for q in nr] for k in range(4)], frames)
             animate(obj, "scale", [[v[k] for v in node_scl[i]] for k in range(3)], frames)
 
+        for o in cars_coll.objects:
+            if o.type == "MESH" and hasattr(o, "cycles") and o.parent and descends(o, root):
+                o.cycles.use_camera_cull = True
+                o.cycles.use_distance_cull = True
         if car.get("model") and car["model"].endswith(".blend"):
             copied = [o for o in cars_coll.objects if o.parent and descends(o, root)]
             apply_livery(copied, car)
@@ -1123,6 +1127,156 @@ def build(shot):
     r.film_transparent = False
 
 
+def shrink_far_textures(cam_points, frames_n):
+    """Downscale each image to what its nearest user can show: closest
+    approach to the camera <25 m -> 2048, <120 m -> 1024, <500 m -> 512,
+    else 256. Animated objects (cars) use their per-frame positions."""
+    import numpy as _np
+    cams = _np.array([tuple(p) for p in cam_points], dtype=_np.float64)
+    best = {}
+    scene = bpy.context.scene
+    sample_frames = list(range(1, frames_n + 1, max(1, frames_n // 12))) or [1]
+    car_pos = {}
+    for f in sample_frames:
+        scene.frame_set(f)
+        for o in bpy.data.objects:
+            if o.name.startswith("car_") and o.parent is None:
+                car_pos.setdefault(o.name, []).append((f, tuple(o.matrix_world.translation)))
+    scene.frame_set(1)
+
+    def root_of(o):
+        while o.parent is not None:
+            o = o.parent
+        return o
+
+    for o in bpy.data.objects:
+        if o.type != "MESH" or o.hide_render:
+            continue
+        r = root_of(o)
+        if r.name in car_pos:
+            d = min(_np.linalg.norm(cams[min(f - 1, len(cams) - 1)] - _np.array(p)) for f, p in car_pos[r.name])
+        else:
+            bb = _np.array([tuple(o.matrix_world @ Vector(c)) for c in o.bound_box])
+            lo, hi = bb.min(0), bb.max(0)
+            # distance from each camera point to the object's box
+            d = float(_np.min(_np.linalg.norm(_np.maximum(0, _np.maximum(lo - cams, cams - hi)), axis=1)))
+        for slot in o.material_slots:
+            m = slot.material
+            if m and m.node_tree:
+                for n in m.node_tree.nodes:
+                    if n.type == "TEX_IMAGE" and n.image:
+                        best[n.image.name] = min(best.get(n.image.name, 1e9), d)
+    shrunk = 0
+    for name, d in best.items():
+        im = bpy.data.images.get(name)
+        if im is None or im.size[0] * im.size[1] == 0:
+            continue
+        cap = 2048 if d < 25 else 1024 if d < 120 else 512 if d < 500 else 256
+        w, h = im.size
+        if max(w, h) > cap:
+            k = cap / max(w, h)
+            try:
+                im.scale(max(1, int(w * k)), max(1, int(h * k)))
+                shrunk += 1
+            except Exception:  # noqa: BLE001
+                pass
+    print(f"textures shrunk by distance: {shrunk} of {len(best)}", flush=True)
+
+
+def vram_total_free():
+    """(total, free) bytes of the AMD card's VRAM, from sysfs; None if unknown."""
+    import glob as _g
+    for d in _g.glob("/sys/class/drm/card*/device"):
+        try:
+            tot = int(open(d + "/mem_info_vram_total").read())
+            used = int(open(d + "/mem_info_vram_used").read())
+            if tot > 1 << 30:
+                return tot, tot - used
+        except OSError:
+            continue
+    return None
+
+
+def cull_far_objects(cam_points, keep_within=1500.0):
+    """Remove track meshes far from the whole camera path (they'd be a few
+    pixels at most), except big ones (terrain, mountains) which stay."""
+    import mathutils
+    if not cam_points:
+        return 0
+    removed = 0
+    pts = [Vector(p) for p in cam_points[:: max(1, len(cam_points) // 50)]]
+    for o in list(bpy.data.objects):
+        if o.type != "MESH" or o.name.startswith("car_") or not o.visible_get() and o.hide_render:
+            continue
+        if any(c.name in ("cars", "templates") for c in o.users_collection):
+            continue
+        bb = [o.matrix_world @ Vector(c) for c in o.bound_box]
+        lo = Vector((min(v.x for v in bb), min(v.y for v in bb), min(v.z for v in bb)))
+        hi = Vector((max(v.x for v in bb), max(v.y for v in bb), max(v.z for v in bb)))
+        if (hi - lo).length > 800.0:
+            continue
+        ctr = (lo + hi) / 2
+        rad = (hi - lo).length / 2
+        if min((ctr - p).length for p in pts) - rad > keep_within:
+            o.hide_render = True
+            removed += 1
+    return removed
+
+
+def estimate_vram(limit):
+    """Rough Cycles GPU memory for the visible scene: textures (RGBA8 / half
+    float, capped at `limit` px) + geometry with BVH."""
+    imgs, tris = set(), 0
+    for o in bpy.data.objects:
+        if o.type != "MESH" or o.hide_render:
+            continue
+        me = o.data
+        tris += sum(len(p.vertices) - 2 for p in me.polygons) if len(me.polygons) < 2_000_000 else len(me.polygons) * 2
+        for slot in o.material_slots:
+            m = slot.material
+            if m and m.node_tree:
+                for n in m.node_tree.nodes:
+                    if n.type in ("TEX_IMAGE", "TEX_ENVIRONMENT") and n.image:
+                        imgs.add(n.image)
+    tex = 0
+    for im in imgs:
+        w, h = im.size
+        if w * h == 0:
+            continue
+        k = min(1.0, limit / max(w, h)) if limit else 1.0
+        bpp = 8 if im.is_float else 4
+        tex += int(w * k) * int(h * k) * bpp
+    geo = tris * 120  # vertices, normals, uvs, BVH nodes
+    return tex, geo, len(imgs), tris
+
+
+def fit_to_vram(scene, shot):
+    """Pick a texture cap so the scene fits the card; refuse if it can't."""
+    cyc = scene.cycles
+    info = vram_total_free()
+    if info is None:
+        return
+    total, free = info
+    budget = free - 1.2 * 2**30  # leave room for the desktop and Cycles' own buffers
+    cam_pts = [cv(c[0:3]) for c in shot["camera"]]
+    removed = cull_far_objects(cam_pts)
+    say("STAGE", "fitting textures to the GPU")
+    shrink_far_textures(cam_pts, shot["frame_count"])
+    for limit in ("2048", "1024", "512", "256"):
+        if int(limit) > int(os.environ.get("LMU_TEXTURE_LIMIT", "2048")):
+            continue
+        tex, geo, n_img, tris = estimate_vram(int(limit))
+        print(f"vram estimate @{limit}px: textures {tex / 2**30:.2f} GB ({n_img} images), "
+              f"geometry {geo / 2**30:.2f} GB ({tris / 1e6:.1f} M tris); free {free / 2**30:.2f} GB, "
+              f"far objects hidden {removed}", flush=True)
+        if tex + geo < budget:
+            cyc.texture_limit_render = limit
+            say("STAGE", f"fits the GPU with {limit} px textures (~{(tex + geo) / 2**30:.1f} GB)")
+            return
+    raise RuntimeError(f"scene too big for the GPU ({(tex + geo) / 2**30:.1f} GB needed, "
+                       f"{budget / 2**30:.1f} GB free) - close other GPU apps or use EEVEE")
+
+
 def render_safely(**kw):
     """Render; if the GPU runs out of memory, retry with smaller textures/tiles."""
     scene = bpy.context.scene
@@ -1162,6 +1316,12 @@ def main():
     except OSError:
         pass
     build(shot)
+    scene0 = bpy.context.scene
+    if scene0.render.engine == "CYCLES":
+        fit_to_vram(scene0, shot)
+    if os.environ.get("LMU_DRY_RUN"):
+        say("STAGE", "dry run: stopping before render")
+        return
 
     say("STAGE", "saving scene.blend")
     try:
