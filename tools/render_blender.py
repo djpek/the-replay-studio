@@ -1147,7 +1147,8 @@ def build(shot):
     r = scene.render
     try:
         scene.view_settings.view_transform = "AgX"
-        for look in ("AgX - Medium High Contrast", "Medium High Contrast"):
+        want_look = os.environ.get("LMU_LOOK", "Punchy")
+        for look in (f"AgX - {want_look}", want_look, "AgX - Medium High Contrast"):
             try:
                 scene.view_settings.look = look
                 break
@@ -1198,10 +1199,6 @@ def build(shot):
                 setattr(cyc, k, v)
         # (the user's file used +2 exposure with a much dimmer sun/sky than ours)
         scene.view_settings.exposure = 0.0
-        try:
-            scene.view_settings.look = "None"
-        except TypeError:
-            pass
         # GPU does the rendering; the CPU only prepares the scene
         r.threads_mode = "FIXED"
         r.threads = int(os.environ.get("LMU_BLENDER_THREADS", "4"))
