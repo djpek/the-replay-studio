@@ -1235,6 +1235,9 @@ def build(shot):
     else:
         engines = {e.identifier for e in r.bl_rna.properties["engine"].enum_items}
         r.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in engines else "BLENDER_EEVEE"
+        # EEVEE's sun reads hotter than Cycles' (less light scattered back
+        # into the shadows), so it gets a dimmer sun
+        sun_data.energy *= float(os.environ.get("LMU_EEVEE_SUN", "0.65"))
         ee = scene.eevee
         ee.taa_render_samples = shot["samples"]
 
