@@ -2031,6 +2031,12 @@ fn path_panel(
                 ui.colored_label(egui::Color32::LIGHT_RED, e);
             }
             ui.horizontal(|ui| {
+                if state.running {
+                    let label = if state.cancel { "⏳ Cancelling…" } else { "⏹ Cancel render" };
+                    if ui.add_enabled(!state.cancel, egui::Button::new(label)).clicked() {
+                        job.0.lock().unwrap().cancel = true;
+                    }
+                }
                 if let Some(d) = &state.out_dir {
                     if ui.button("📂 Open folder").clicked() {
                         let _ = std::process::Command::new("xdg-open").arg(d).spawn();

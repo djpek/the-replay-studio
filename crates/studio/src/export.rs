@@ -74,6 +74,8 @@ pub struct JobState {
     pub video: Option<PathBuf>,
     pub error: Option<String>,
     pub started: Option<std::time::Instant>,
+    /// Set by the Cancel button; the watcher thread stops Blender.
+    pub cancel: bool,
 }
 
 /// Shared with the Blender reader thread.
@@ -461,9 +463,28 @@ fn launch_blender(
     // follow that file.
     let progress = out_dir.join("progress.log");
     let state = job.0.clone();
+    let pgid = child.id();
     std::thread::spawn(move || {
         let mut seen = 0usize;
+        let mut cancelled_at: Option<std::time::Instant> = None;
         loop {
+            // Cancel: stop the whole Blender process group (systemd-run, nice
+            // and Blender share it), politely first, then hard after 3 s.
+            if state.lock().unwrap().cancel {
+                let sig = match cancelled_at {
+                    None => {
+                        cancelled_at = Some(std::time::Instant::now());
+                        Some("-TERM")
+                    }
+                    Some(t) if t.elapsed().as_secs() >= 3 => Some("-KILL"),
+                    _ => None,
+                };
+                if let Some(sig) = sig {
+                    let _ = std::process::Command::new("kill")
+                        .args([sig, "--", &format!("-{pgid}")])
+                        .status();
+                }
+            }
             let finished = matches!(child.try_wait(), Ok(Some(_)) | Err(_));
             if let Ok(text) = std::fs::read_to_string(&progress) {
                 let mut s = state.lock().unwrap();
@@ -489,7 +510,10 @@ fn launch_blender(
                 let ok = matches!(child.try_wait(), Ok(Some(st)) if st.success());
                 let mut s = state.lock().unwrap();
                 s.running = false;
-                if ok && s.error.is_none() {
+                if s.cancel {
+                    s.stage = "cancelled".into();
+                    s.error = None;
+                } else if ok && s.error.is_none() {
                     s.stage = "done".into();
                 } else {
                     s.stage = "failed".into();
