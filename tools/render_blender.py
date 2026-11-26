@@ -120,6 +120,15 @@ def import_gltf(path):
     return new
 
 
+def descends(obj, root):
+    p = obj.parent
+    while p is not None:
+        if p == root:
+            return True
+        p = p.parent
+    return False
+
+
 def descendants(obj):
     out = [obj]
     for c in obj.children:
@@ -569,6 +578,95 @@ def setup_world(scene, d):
 
 # ------------------------------------------------------------------ scene
 
+def is_game_asset(path):
+    """Extracted LMU assets: correct materials already, don't 'fix' them."""
+    return path.endswith(".blend") or "_full_textured" in path or "/batch_output/Vehicles/" in path
+
+
+def load_model(path):
+    """Import a .glb, or append every object of a .blend (keeps its lights,
+    custom properties and drivers)."""
+    if not path.endswith(".blend"):
+        return import_gltf(path)
+    with bpy.data.libraries.load(path, link=False) as (src, dst):
+        dst.objects = list(src.objects)
+    objs = [o for o in dst.objects if o is not None]
+    coll = bpy.context.scene.collection
+    for o in objs:
+        coll.objects.link(o)
+    return objs
+
+
+DRV_VAR = re.compile(r'\["(\w+)"\]')
+
+
+def light_series(car, frames_n, fps):
+    """Per-frame values for the car's light switches, from the replay."""
+    brake = list(car.get("brake") or [0.0] * frames_n)
+    brake_on = [1.0 if b > 0.25 else 0.0 for b in brake]
+    glow, g = [], 0.0
+    for b in brake:
+        g = min(1.0, g + b * 0.5 / fps) if b > 0.25 else max(0.0, g - 0.12 / fps)
+        glow.append(g)
+    return {"headlights": [1.0] * frames_n, "brakelights": brake_on, "rainlight": [0.0] * frames_n,
+            "brake_glow": glow, "cockpit": [0.0] * frames_n}
+
+
+def driver_factor(fc):
+    expr = fc.driver.expression.replace(" ", "")
+    m = re.match(r"^([-0-9.eE]+)\*v$", expr) or re.match(r"^v\*([-0-9.eE]+)$", expr)
+    if m:
+        return float(m.group(1))
+    return 1.0 if expr == "v" else None
+
+
+def driver_prop(fc):
+    for v in fc.driver.variables:
+        for t in v.targets:
+            m = DRV_VAR.search(t.data_path or "")
+            if m:
+                return m.group(1)
+    return None
+
+
+def bake_car_lights(objs, series, frames):
+    """Game car blends drive their lights from switches on the car root via
+    drivers. Every copied car would share the template's switches, so turn the
+    drivers into per-car keyframes (lights get their own data, glow materials
+    a per-car copy). Cockpit lights are removed (tracks light the scene)."""
+    mats = {}
+    for o in list(objs):
+        if o.type == "LIGHT" and o.data.animation_data and o.data.animation_data.drivers:
+            fc = o.data.animation_data.drivers[0]
+            prop, k = driver_prop(fc), driver_factor(fc)
+            if prop == "cockpit" or "cockpit" in o.name.lower():
+                bpy.data.objects.remove(o, do_unlink=True)
+                continue
+            o.data = o.data.copy()
+            o.data.animation_data_clear()
+            if prop in series and k is not None:
+                animate(o.data, "energy", [[k * v for v in series[prop]]], frames)
+            continue
+        if o.type == "LIGHT" and "cockpit" in o.name.lower():
+            bpy.data.objects.remove(o, do_unlink=True)
+            continue
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            nt = m.node_tree if m and m.use_nodes else None
+            if not nt or not nt.animation_data or not nt.animation_data.drivers:
+                continue
+            if m.name not in mats:
+                c = m.copy()
+                c.node_tree.animation_data_clear()
+                for fc in nt.animation_data.drivers:
+                    prop, k = driver_prop(fc), driver_factor(fc)
+                    if prop in series and k is not None:
+                        animate(c.node_tree, fc.data_path, [[k * v for v in series[prop]]], frames)
+                mats[m.name] = c
+            slot.link = "OBJECT"
+            slot.material = mats[m.name]
+
+
 def denoise_available():
     """Render a tiny throwaway scene with OIDN to see if this build has it."""
     test = bpy.data.scenes.new("oidn_probe")
@@ -607,7 +705,7 @@ def build(shot):
     say("STAGE", "loading track")
     tr = shot["track"]
     if tr.get("model"):
-        objs = import_gltf(tr["model"])
+        objs = load_model(tr["model"])
         root = bpy.data.objects.new("track", None)
         scene.collection.objects.link(root)
         t = tr["transform"]
@@ -618,7 +716,8 @@ def build(shot):
         for o in objs:
             if o.parent is None:
                 o.parent = root
-        fix_track_materials(objs)
+        if not is_game_asset(tr["model"]):
+            fix_track_materials(objs)
     elif tr.get("obj"):
         before = set(bpy.data.objects)
         bpy.ops.wm.obj_import(filepath=tr["obj"], forward_axis="NEGATIVE_Z", up_axis="Y")
@@ -639,13 +738,14 @@ def build(shot):
         if not os.path.exists(path):
             print(f"missing model {path}", flush=True)
             continue
-        objs = import_gltf(path)
+        objs = load_model(path)
         for o in objs:
             for c in o.users_collection:
                 c.objects.unlink(o)
             templates_coll.objects.link(o)
-        fix_car_materials(objs)
-        car_paint(objs)
+        if not is_game_asset(path):
+            fix_car_materials(objs)
+            car_paint(objs)
         templates[path] = [o for o in objs if o.parent is None]
     bpy.context.view_layer.layer_collection.children["templates"].exclude = True
 
@@ -753,6 +853,10 @@ def build(shot):
             animate(obj, "rotation_quaternion", [[q[k] for q in nr] for k in range(4)], frames)
             animate(obj, "scale", [[v[k] for v in node_scl[i]] for k in range(3)], frames)
 
+        if car.get("model") and car["model"].endswith(".blend"):
+            copied = [o for o in cars_coll.objects if o.parent and descends(o, root)]
+            bake_car_lights(copied, light_series(car, n, shot["fps"]), frames)
+
         # Sharp vs motion-blurred rims.
         for names, show_when_fast in ((car["sharp_rims"], False), (car["blur_rims"], True)):
             hidden = [0.0 if (fv > 0.5) == show_when_fast else 1.0 for fv in fast]
@@ -843,18 +947,32 @@ def build(shot):
         else:
             # distro Blender builds often lack OpenImageDenoise: render without
             # it, with more samples to keep the noise down
-            cyc.samples = max(cyc.samples, 128)
+            cyc.samples = max(cyc.samples, 185)
             say("STAGE", "no denoiser in this Blender build, using more samples")
+        # The user's own tuned Cycles settings (from ~/Documents/RoadAtlanta_gene.blend):
+        # max 185 samples (adaptive, 0.01 noise threshold), 12 bounces total with
+        # 4 diffuse / 4 glossy (reflections) / 12 transmission / 8 transparent,
+        # indirect clamp 10, caustics on, light tree on, AgX at +2 exposure.
         cyc.use_adaptive_sampling = True
-        cyc.adaptive_threshold = 0.02
-        # Keep each GPU job small and the scene inside 8 GB: one long pass over
-        # the whole track hung the RX 6600 (driver reset took the desktop down).
-        cyc.max_bounces = 4
-        for k, v in (("diffuse_bounces", 2), ("glossy_bounces", 3), ("transmission_bounces", 4),
-                     ("transparent_max_bounces", 8), ("use_auto_tile", True), ("tile_size", 256),
-                     ("texture_limit_render", "2048"), ("sample_clamp_indirect", 10.0)):
+        cyc.adaptive_threshold = 0.01
+        cyc.adaptive_min_samples = 0
+        cyc.max_bounces = 12
+        for k, v in (("diffuse_bounces", 4), ("glossy_bounces", 4), ("transmission_bounces", 12),
+                     ("volume_bounces", 0), ("transparent_max_bounces", 8), ("sample_clamp_direct", 0.0),
+                     ("sample_clamp_indirect", 10.0), ("blur_glossy", 1.0), ("caustics_reflective", True),
+                     ("caustics_refractive", True), ("use_light_tree", True), ("light_sampling_threshold", 0.01),
+                     ("use_auto_tile", True), ("tile_size", 2048), ("pixel_filter_type", "BLACKMAN_HARRIS"),
+                     ("filter_width", 1.5),
+                     # textures capped for the 8 GB card: whole-track scenes are much
+                     # heavier than a single shot set (the RX 6600 hung on one before)
+                     ("texture_limit_render", "4096")):
             if hasattr(cyc, k):
                 setattr(cyc, k, v)
+        scene.view_settings.exposure = 2.0
+        try:
+            scene.view_settings.look = "None"
+        except TypeError:
+            pass
         r.threads_mode = "FIXED"
         r.threads = max(2, (os.cpu_count() or 8) - 2)  # leave the desktop some CPU
         prefs = bpy.context.preferences.addons["cycles"].preferences

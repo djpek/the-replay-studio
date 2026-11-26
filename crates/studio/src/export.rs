@@ -48,7 +48,7 @@ impl Default for ExportSettings {
             width: 1920,
             height: 1080,
             engine: Engine::Eevee,
-            samples: 64,
+            samples: 185,
             motion_blur: true,
             car_radius: 700.0,
             preview_frames: false,
@@ -118,6 +118,8 @@ struct ShotCar {
     nodes: Vec<String>,
     sharp_rims: Vec<String>,
     blur_rims: Vec<String>,
+    /// Per frame: braking 0..1 (from deceleration), for brake lights / disc glow.
+    brake: Vec<f32>,
     /// Per frame: null when the car isn't on track, else
     /// [px,py,pz, qx,qy,qz,qw, fast, then per node: tx,ty,tz, qx,qy,qz,qw, sx,sy,sz].
     frames: Vec<Option<Vec<f32>>>,
@@ -248,6 +250,23 @@ pub fn export_and_render(
                 Some(v)
             })
             .collect();
+        let brake: Vec<f32> = times
+            .iter()
+            .map(|&t| {
+                let sp = |t: f32| {
+                    let (a, b) = (car.state_at(t - 0.05), car.state_at(t + 0.05));
+                    match (a, b) {
+                        (Some(a), Some(b)) => Some(to_bevy(a.pos).distance(to_bevy(b.pos)) / 0.1),
+                        _ => None,
+                    }
+                };
+                match (sp(t - 0.1), sp(t + 0.1)) {
+                    // m/s^2 of slowing down: brake lights from ~4, full at 15
+                    (Some(a), Some(b)) => (((a - b) / 0.2 - 4.0) / 11.0).clamp(0.0, 1.0),
+                    _ => 0.0,
+                }
+            })
+            .collect();
         let team = drv.map(|d| d.team.clone()).unwrap_or_default();
         let c = crate::team_color(&team).to_srgba();
         let model = input.car_models.get(id);
@@ -265,6 +284,7 @@ pub fn export_and_render(
                 .unwrap_or_default(),
             sharp_rims: rig.map(|r| r.sharp_names.clone()).unwrap_or_default(),
             blur_rims: rig.map(|r| r.blur_names.clone()).unwrap_or_default(),
+            brake,
             frames,
         });
     }

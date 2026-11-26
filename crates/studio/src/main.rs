@@ -152,6 +152,7 @@ fn main() {
             names: true,
             ..default()
         })
+        .insert_resource(LmuAssets::load())
         .init_resource::<path::CamPath>()
         .init_resource::<ground::GroundState>()
         .init_resource::<export::ExportSettings>()
@@ -446,12 +447,113 @@ fn snap_to_ground(
 #[derive(Component)]
 pub struct TrackRoot;
 
+/// A track extracted from the game itself: already in replay coordinates and
+/// with correct materials, so no material fixes or ground snapping.
+#[derive(Component)]
+pub struct NativeTrack;
+
+/// Extracted LMU game assets (models/lmu/index.json, written by tools/prep_lmu.py).
+#[derive(Resource, Default)]
+pub struct LmuAssets {
+    pub tracks: std::collections::HashMap<String, LmuTrack>,
+    pub vehicles: std::collections::HashMap<String, LmuVeh>,
+    /// livery -> loaded live-view scene (shared by cars with the same livery)
+    scenes: std::collections::HashMap<String, Handle<Scene>>,
+    /// car model -> height of the game's reference point above the road
+    /// (models/lmu/ride_height.json, from tools/ride_heights_all.py)
+    pub ride: std::collections::HashMap<String, f32>,
+}
+
+#[derive(serde::Deserialize, Clone)]
+pub struct LmuTrack {
+    pub location: String,
+    pub glb: String,
+    pub blend: Option<String>,
+}
+
+#[derive(serde::Deserialize, Clone)]
+pub struct LmuVeh {
+    pub car: String,
+    pub livery: String,
+    pub glb: String,
+    pub blend: Option<String>,
+    pub exact: bool,
+}
+
+impl LmuAssets {
+    fn load() -> Self {
+        #[derive(serde::Deserialize)]
+        struct Idx {
+            tracks: std::collections::HashMap<String, LmuTrack>,
+            vehicles: std::collections::HashMap<String, LmuVeh>,
+        }
+        let path = models_dir().join("lmu/index.json");
+        match std::fs::read_to_string(&path).map(|t| serde_json::from_str::<Idx>(&t)) {
+            Ok(Ok(i)) => {
+                info!("LMU assets: {} tracks, {} liveries", i.tracks.len(), i.vehicles.len());
+                let ride = std::fs::read_to_string(models_dir().join("lmu/ride_height.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_default();
+                Self { tracks: i.tracks, vehicles: i.vehicles, scenes: default(), ride }
+            }
+            Ok(Err(e)) => {
+                warn!("{}: {e}", path.display());
+                default()
+            }
+            Err(_) => default(),
+        }
+    }
+
+    /// Game track for this replay, if its live-view copy has been made.
+    pub fn track(&self, info: &vcr::TrackInfo) -> Option<&LmuTrack> {
+        self.tracks
+            .get(&info.location.to_uppercase())
+            .filter(|t| models_dir().join(Self::track_lite(t)).exists())
+    }
+
+    pub fn track_lite(t: &LmuTrack) -> String {
+        format!("lmu/tracks/{}.lite.glb", t.location)
+    }
+
+    /// Game car model for a replay vehicle, if its live-view copy exists.
+    pub fn vehicle(&self, vehicle: &str) -> Option<&LmuVeh> {
+        self.vehicles
+            .get(&vehicle.to_uppercase())
+            .filter(|v| models_dir().join(Self::car_lite(v)).exists())
+    }
+
+    /// Game car models sit with their wheels on y = 0, but the replay gives
+    /// the position of a point inside the body: lower the model by that much.
+    pub fn model_tf(&self, v: &LmuVeh) -> Transform {
+        Transform::from_xyz(0.0, -self.ride.get(&v.car).copied().unwrap_or(0.35), 0.0)
+    }
+
+    pub fn car_lite(v: &LmuVeh) -> String {
+        format!("lmu/cars/{}.lite.glb", v.livery)
+    }
+
+    fn scene(&mut self, assets: &AssetServer, v: &LmuVeh) -> Handle<Scene> {
+        self.scenes
+            .entry(v.livery.clone())
+            .or_insert_with(|| {
+                assets.load_with_settings(
+                    GltfAssetLabel::Scene(0).from_asset(Self::car_lite(v)),
+                    |s: &mut bevy::gltf::GltfLoaderSettings| {
+                        s.load_materials = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+                    },
+                )
+            })
+            .clone()
+    }
+}
+
 /// Track exports often lose material settings. Fix the materials the spawned
 /// track meshes actually use, judging by their textures: empty (all-zero)
 /// textures become plain grass, textures with lots of transparency become
 /// cut-out (foliage, fences) or blended (marbles, decals).
 fn fix_track_materials(
-    roots: Query<Entity, With<TrackRoot>>,
+    roots: Query<Entity, (With<TrackRoot>, Without<NativeTrack>)>,
     children: Query<&Children>,
     meshes: Query<(
         &MeshMaterial3d<StandardMaterial>,
@@ -771,6 +873,7 @@ fn load_pending(
     models: Res<CarModels>,
     track_models: Res<TrackModels>,
     assets: Res<AssetServer>,
+    mut lmu: ResMut<LmuAssets>,
     mut cam_path: ResMut<path::CamPath>,
     mut ground_state: ResMut<ground::GroundState>,
 ) {
@@ -802,11 +905,28 @@ fn load_pending(
 
     let mut tv_spots = Vec::new();
     let mut tv_targets = Vec::new();
-    let track_model = track_models.find(&replay.track);
-    if let Some((scene, tf)) = &track_model {
-        info!("using track model for {}", replay.track.scene);
-        commands.spawn((SceneRoot(scene.clone()), *tf, SceneEntity, TrackRoot));
-    }
+    let native = lmu.track(&replay.track).cloned();
+    let track_model = if let Some(t) = &native {
+        info!("using game track {} for {}", t.location, replay.track.scene);
+        let scene = assets.load_with_settings(
+            GltfAssetLabel::Scene(0).from_asset(LmuAssets::track_lite(t)),
+            |s: &mut bevy::gltf::GltfLoaderSettings| {
+                s.load_materials = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+                s.load_meshes = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+            },
+        );
+        commands.spawn((SceneRoot(scene.clone()), Transform::default(), SceneEntity, TrackRoot, NativeTrack));
+        // already in replay coordinates: nothing to snap
+        ground_state.done = true;
+        Some((scene, Transform::default()))
+    } else {
+        let tm = track_models.find(&replay.track);
+        if let Some((scene, tf)) = &tm {
+            info!("using track model for {}", replay.track.scene);
+            commands.spawn((SceneRoot(scene.clone()), *tf, SceneEntity, TrackRoot));
+        }
+        tm
+    };
     if let Some(tm) = &track {
         if track_model.is_none() {
             let tmesh = track::meshes(tm);
@@ -893,7 +1013,11 @@ fn load_pending(
             let side = if k % 2 == 0 { 1.0 } else { -1.0 };
             // Generated track: just behind the barrier on a little tower.
             // Real track model: stay close to the edge and high, clear of trees.
-            let (off, h) = if track_model.is_some() {
+            let (off, h) = if native.is_some() {
+                // no scenery data kept in memory for game tracks: stand back and up
+                let edge = if side > 0.0 { tm.right[i] } else { tm.left[i] };
+                (side * (edge + 9.0), 16.0)
+            } else if track_model.is_some() {
                 let edge = if side > 0.0 { tm.right[i] } else { tm.left[i] };
                 (side * (edge + 4.0), 10.0)
             } else {
@@ -904,7 +1028,7 @@ fn load_pending(
         }
     }
 
-    spawn_cars(&mut commands, &mut meshes, &mut mats, &models, &replay);
+    spawn_cars(&mut commands, &mut meshes, &mut mats, &models, &mut lmu, &assets, &replay);
 
     playback.t = capture.at.unwrap_or_else(|| interesting_start(&replay));
     playback.playing = capture.path.is_none();
@@ -1017,6 +1141,8 @@ fn spawn_cars(
     meshes: &mut Assets<Mesh>,
     mats: &mut Assets<StandardMaterial>,
     models: &CarModels,
+    lmu: &mut LmuAssets,
+    assets: &AssetServer,
     replay: &vcr::Replay,
 ) {
     let body = meshes.add(Cuboid::new(1.95, 0.75, 4.7));
@@ -1039,7 +1165,8 @@ fn spawn_cars(
     for id in replay.cars.keys() {
         let team = replay.driver(*id).map(|d| d.team.as_str()).unwrap_or("?");
         let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
-        if let Some((scene, model_tf)) = models.find(vehicle) {
+        let game = lmu.vehicle(vehicle).cloned().map(|v| (lmu.scene(assets, &v), lmu.model_tf(&v)));
+        if let Some((scene, model_tf)) = game.or_else(|| models.find(vehicle)) {
             // Real model: nose +Z, wheels on y = 0, metres, same as the block car.
             commands
                 .spawn((
@@ -1845,6 +1972,7 @@ fn run_export(
     rigs: Query<(&CarVis, &anim::Rig)>,
     car_models: Res<CarModels>,
     track_models: Res<TrackModels>,
+    lmu: Res<LmuAssets>,
     settings: Res<export::ExportSettings>,
     job: Res<export::RenderJob>,
     sun: Query<&GlobalTransform, With<DirectionalLight>>,
@@ -1876,7 +2004,11 @@ fn run_export(
             .driver(*id)
             .map(|d| d.vehicle.as_str())
             .unwrap_or("");
-        if let Some(m) = car_models.find_file(vehicle) {
+        if let Some(v) = lmu.vehicle(vehicle) {
+            // full-detail model for Blender; its .blend (with lights) when there is one
+            let file = v.blend.clone().filter(|b| std::path::Path::new(b).exists()).unwrap_or(v.glb.clone());
+            models.insert(*id, (file, lmu.model_tf(v)));
+        } else if let Some(m) = car_models.find_file(vehicle) {
             models.insert(*id, m);
         }
     }
@@ -1886,7 +2018,13 @@ fn run_export(
         odo: &l.odo,
         path: &cam_path,
         track: l.track.as_ref(),
-        track_model: track_models.find_file(&l.replay.track),
+        track_model: lmu
+            .track(&l.replay.track)
+            .map(|t| {
+                let f = t.blend.clone().filter(|b| std::path::Path::new(b).exists()).unwrap_or(t.glb.clone());
+                (f, Transform::default())
+            })
+            .or_else(|| track_models.find_file(&l.replay.track)),
         car_models: models,
         rigs: rigs.iter().map(|(c, r)| (c.0, r)).collect(),
         sun_dir: sun
@@ -1915,8 +2053,10 @@ fn auto_export(
     mut req: ResMut<export::ExportRequest>,
     job: Res<export::RenderJob>,
     mut exit: EventWriter<AppExit>,
+    scenes: Query<&SceneRoot>,
+    assets: Res<AssetServer>,
 ) {
-    if (!auto.0 && auto.2.is_none()) || loaded.is_none() {
+    if (!auto.0 && auto.2.is_none()) || loaded.is_none() || !all_scenes_loaded(&scenes, &assets) {
         return;
     }
     auto.1 += 1;
@@ -1953,6 +2093,17 @@ fn save_rgb(path: impl Into<PathBuf>) -> impl FnMut(Trigger<ScreenshotCaptured>)
     }
 }
 
+/// True once every spawned glTF scene (track, cars) has finished loading or failed.
+fn all_scenes_loaded(scenes: &Query<&SceneRoot>, assets: &AssetServer) -> bool {
+    use bevy::asset::RecursiveDependencyLoadState as S;
+    scenes.iter().all(|s| {
+        matches!(
+            assets.get_recursive_dependency_load_state(&s.0),
+            Some(S::Loaded) | Some(S::Failed(_)) | None
+        )
+    })
+}
+
 /// `--screenshot out.png`: wait for the scene to settle, save, quit.
 /// With `--seq N`: N frames 1/30 s apart, saved as out_0000.png ...
 fn capture(
@@ -1961,9 +2112,11 @@ fn capture(
     loaded: Option<Res<Loaded>>,
     mut playback: ResMut<Playback>,
     mut exit: EventWriter<AppExit>,
+    scenes: Query<&SceneRoot>,
+    assets: Res<AssetServer>,
 ) {
     let Some(path) = cap.path.clone() else { return };
-    if loaded.is_none() {
+    if loaded.is_none() || !all_scenes_loaded(&scenes, &assets) {
         return;
     }
     cap.frames += 1;
