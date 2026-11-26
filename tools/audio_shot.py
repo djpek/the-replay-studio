@@ -51,6 +51,7 @@ def main():
     rep, want, out = sys.argv[1], sys.argv[2].upper(), sys.argv[3]
     secs = float(sys.argv[4]) if len(sys.argv) > 4 else 8.0
     side = float(sys.argv[5]) if len(sys.argv) > 5 else 14.0
+    flyby = len(sys.argv) > 6 and sys.argv[6] == "flyby"  # fastest point, this car only
     idx = json.load(open(os.path.join(REPO, "models/lmu/index.json")))["vehicles"]
     listing = subprocess.run([VCRDUMP, rep], capture_output=True, text=True).stdout
     veh = {}
@@ -74,6 +75,10 @@ def main():
     dec = -np.gradient(sp, t)
     ok = (sp > 30) & (sp < 100) & (a[:, 6] > 0.5)
     i = int(np.argmax(np.where(ok, dec, -1)))
+    if flyby:
+        # flat-out and steady: fastest sample whose speed barely changes around it
+        steady = (np.abs(dec) < 2.0) & (sp < 100) & (a[:, 5] > 0.9)
+        i = int(np.argmax(np.where(steady, sp, -1)))
     t_brake = t[i]
     fwd = pos[min(i + 5, len(pos) - 1)] - pos[max(i - 5, 0)]
     fwd /= np.linalg.norm(fwd) + 1e-9
@@ -84,12 +89,12 @@ def main():
     yaw = math.atan2(-look[0], -look[2])
     q = [0.0, math.sin(yaw / 2), 0.0, math.cos(yaw / 2)]
     fps = 30
-    t0 = t_brake - secs * 0.45
+    t0 = t_brake - secs * (0.5 if flyby else 0.45)
     times = t0 + np.arange(int(secs * fps)) / fps
     cars = []
     for cid, v in veh.items():
         e = idx.get(v)
-        if not e or cid not in states:
+        if not e or cid not in states or (flyby and cid != target):
             continue
         s = np.array(states[cid])
         if s[0, 0] > times[-1] or s[-1, 0] < times[0]:
