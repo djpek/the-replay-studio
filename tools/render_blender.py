@@ -19,6 +19,7 @@ import time
 
 import bpy
 import numpy as np
+import mathutils
 from mathutils import Matrix, Quaternion, Vector
 
 
@@ -522,6 +523,138 @@ def grass_material(mat, bsdf):
     return True
 
 
+
+CLOUD_DIR = os.path.join(ASSETS, "clouds")
+
+
+def add_game_clouds(scene, sun, center, coverage=0.7, seed=7):
+    """The game's cloud sprites (tools/prep_clouds.py) as billboards on a ring
+    around the camera, lit with their six-way light maps from the sun.
+    sun: unit vector towards the sun. Emission + transparency, so they cost
+    almost nothing to render and don't cast shadows."""
+    if not os.path.isdir(CLOUD_DIR):
+        return 0
+    rng = np.random.default_rng(seed)
+    kinds = {
+        "low": [n for n in ("CloudThickLower01", "CloudThickLower02", "CloudThinLower01", "CloudThinLower02", "CloudThinLower03")],
+        "high": [n for n in ("CirrusThin01", "CirrusThin02", "CirrusThin03", "CirrusThick01", "CirrusThick02", "CirrusThick03")],
+    }
+    sun_col = mathutils.Color((1.0, 0.93, 0.82))
+    sky_col = mathutils.Color((0.55, 0.68, 0.9))
+    up = mathutils.Vector((0, 0, 1))
+    mats = {}
+
+    def material(name, light, amb):
+        key = (name, round(light[0], 2), round(light[1], 2), round(light[2], 2))
+        if key in mats:
+            return mats[key]
+        m = bpy.data.materials.new(f"cloud_{name}")
+        m.use_nodes = True
+        set_blend(m, "BLEND")
+        if hasattr(m, "use_shadow"):
+            pass
+        nt = m.node_tree
+        for n in list(nt.nodes):
+            nt.nodes.remove(n)
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        uv = nt.nodes.new("ShaderNodeTexCoord")
+
+        def tex(kind):
+            t = nt.nodes.new("ShaderNodeTexImage")
+            t.image = bpy.data.images.load(os.path.join(CLOUD_DIR, f"{name}_{kind}.png"), check_existing=True)
+            t.image.colorspace_settings.name = "Non-Color"
+            t.extension = "CLIP"
+            nt.links.new(uv.outputs["UV"], t.inputs["Vector"])
+            return nt.nodes.new("ShaderNodeSeparateColor"), t
+
+        (s_ov, t_ov), (s_tlr, t_tlr), (s_bbf, t_bbf) = tex("cloud_ov"), tex("tlr_ov"), tex("bbf_ov")
+        for sep, t in ((s_ov, t_ov), (s_tlr, t_tlr), (s_bbf, t_bbf)):
+            nt.links.new(t.outputs["Color"], sep.inputs["Color"])
+        # six-way light: weights from the sun direction in sprite space
+        wt, wl, wr, wbo, wbk, wf = light[3]
+        acc = None
+        for sock, w in ((s_tlr.outputs[0], wt), (s_tlr.outputs[1], wl), (s_tlr.outputs[2], wr),
+                        (s_bbf.outputs[0], wbo), (s_bbf.outputs[1], wbk), (s_bbf.outputs[2], wf)):
+            if w <= 0.001:
+                continue
+            mul = nt.nodes.new("ShaderNodeMath")
+            mul.operation = "MULTIPLY"
+            mul.inputs[1].default_value = w
+            nt.links.new(sock, mul.inputs[0])
+            if acc is None:
+                acc = mul
+            else:
+                add = nt.nodes.new("ShaderNodeMath")
+                add.operation = "ADD"
+                nt.links.new(acc.outputs[0], add.inputs[0])
+                nt.links.new(mul.outputs[0], add.inputs[1])
+                acc = add
+        lit = nt.nodes.new("ShaderNodeMix")
+        lit.data_type = "RGBA"
+        lit.inputs["A"].default_value = (*[c * amb for c in sky_col], 1)
+        lit.inputs["B"].default_value = (*[c * (amb + light[0]) for c in sun_col], 1)
+        if acc is not None:
+            nt.links.new(acc.outputs[0], lit.inputs["Factor"])
+        em = nt.nodes.new("ShaderNodeEmission")
+        em.inputs["Strength"].default_value = light[1]
+        nt.links.new(lit.outputs["Result"], em.inputs["Color"])
+        tr = nt.nodes.new("ShaderNodeBsdfTransparent")
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        alpha = nt.nodes.new("ShaderNodeMath")
+        alpha.operation = "MULTIPLY"
+        alpha.inputs[1].default_value = light[2]
+        nt.links.new(s_ov.outputs[1], alpha.inputs[0])
+        nt.links.new(alpha.outputs[0], mix.inputs["Fac"])
+        nt.links.new(tr.outputs[0], mix.inputs[1])
+        nt.links.new(em.outputs[0], mix.inputs[2])
+        nt.links.new(mix.outputs[0], out.inputs["Surface"])
+        mats[key] = m
+        return m
+
+    count = 0
+    coverage = float(os.environ.get("LMU_CLOUDS", coverage))
+    n_low = int(40 * coverage)
+    n_high = int(10 * coverage) + 2
+    for layer, n, dist_rng, elev_rng, size_rng in (
+            ("high", n_high, (9000, 14000), (14, 35), (7000, 11000)),
+            ("low", n_low, (5000, 11000), (3, 14), (2600, 5200))):
+        for _ in range(n):
+            name = kinds[layer][rng.integers(len(kinds[layer]))]
+            az = rng.uniform(0, 2 * math.pi)
+            el = math.radians(rng.uniform(*elev_rng))
+            dist = rng.uniform(*dist_rng)
+            size = rng.uniform(*size_rng)
+            dirv = mathutils.Vector((math.cos(az) * math.cos(el), math.sin(az) * math.cos(el), math.sin(el)))
+            pos = center + dirv * dist
+            # sprite faces the camera; axes: right, top, front (towards camera)
+            front = -dirv
+            right = up.cross(front).normalized()
+            top = front.cross(right).normalized()
+            sx, sy, sz = sun.dot(right), sun.dot(top), sun.dot(front)
+            weights = (max(sy, 0), max(-sx, 0), max(sx, 0), max(-sy, 0), max(-sz, 0), max(sz, 0))
+            tot = sum(weights) or 1.0
+            weights = tuple(w / tot for w in weights)
+            day = max(0.15, min(1.0, sun.z * 3 + 0.3))
+            cs = float(os.environ.get("LMU_CLOUD_BRIGHT", "2.5"))
+            m = material(name, (1.2 * day, cs * day, 1.0, weights), 0.6 * day)
+            bpy.ops.mesh.primitive_plane_add(size=1.0, location=pos)
+            o = bpy.context.active_object
+            o.name = f"cloud_{name}_{count}"
+            o.scale = (size, size * 0.6, 1)
+            rot = mathutils.Matrix((right, top, front)).transposed().to_quaternion()
+            o.rotation_mode = "QUATERNION"
+            o.rotation_quaternion = rot @ mathutils.Quaternion((0, 0, 1), rng.uniform(-0.15, 0.15)) if False else rot
+            o.data.materials.append(m)
+            if hasattr(o, "visible_shadow"):
+                o.visible_shadow = False
+            if hasattr(o, "visible_diffuse"):
+                o.visible_diffuse = False
+                o.visible_glossy = False
+            count += 1
+    print(f"game clouds: {count} sprites", flush=True)
+    return count
+
+
 def setup_world(scene, d):
     """Sky: Poly Haven HDRI (CC0) turned so its sun sits where the replay's
     sun is; falls back to the procedural Nishita sky."""
@@ -530,9 +663,13 @@ def setup_world(scene, d):
     world.use_nodes = True
     wn = world.node_tree
     bg = next(n for n in wn.nodes if n.type == "BACKGROUND")
+    game_sky = os.environ.get("LMU_SKY", "game") == "game"
     hd = os.path.join(ASSETS, "hdri")
-    files = sorted(f for f in os.listdir(hd) if f.endswith((".hdr", ".exr"))) if os.path.isdir(hd) else []
+    files = [] if game_sky else sorted(f for f in os.listdir(hd) if f.endswith((".hdr", ".exr"))) if os.path.isdir(hd) else []
     files.sort(key=lambda f: "puresky" not in f)
+    pick = os.environ.get("LMU_HDRI")
+    if pick:
+        files.sort(key=lambda f: pick not in f)
     if files:
         img = bpy.data.images.load(os.path.join(hd, files[0]), check_existing=True)
         small = img.copy()
@@ -567,13 +704,14 @@ def setup_world(scene, d):
         print(f"sky: {files[0]} (sun at row {row}, rotated {math.degrees(phi_img - phi_target):.0f} deg)", flush=True)
         return
     sky = wn.nodes.new("ShaderNodeTexSky")
-    sky.sky_type = "NISHITA"
+    types = {e.identifier for e in sky.bl_rna.properties["sky_type"].enum_items}
+    sky.sky_type = next(t for t in ("MULTIPLE_SCATTERING", "NISHITA", "HOSEK_WILKIE") if t in types)
     sky.sun_disc = False
     sky.sun_elevation = max(math.asin(max(-1.0, min(1.0, -d.z))), math.radians(5))
     sky.sun_rotation = math.atan2(-d.x, -d.y)
     sky.altitude = 200.0
     wn.links.new(sky.outputs["Color"], bg.inputs["Color"])
-    bg.inputs["Strength"].default_value = 0.9
+    bg.inputs["Strength"].default_value = float(os.environ.get("LMU_SKY_STRENGTH", "0.15"))
 
 
 # ------------------------------------------------------------------ scene
@@ -1002,6 +1140,8 @@ def build(shot):
             setattr(sun_data, k, v)
 
     setup_world(scene, d)
+    if os.environ.get("LMU_SKY", "game") == "game":
+        add_game_clouds(scene, -d, cv(shot["camera"][0][0:3]))
 
     # Render settings.
     r = scene.render
