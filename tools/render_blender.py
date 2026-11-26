@@ -1355,6 +1355,8 @@ def main():
     # One animation render: Blender keeps the scene loaded between frames
     # instead of re-syncing everything for each still.
     scene.render.filepath = os.path.join(out, "frames", "f_#####")
+    # resume: keep frames already rendered (a stopped render picks up where it left off)
+    scene.render.use_overwrite = False
     if scene.render.engine == "CYCLES":
         scene.render.use_persistent_data = True
     render_safely(animation=True)

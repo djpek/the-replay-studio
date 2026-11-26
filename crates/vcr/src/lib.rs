@@ -230,6 +230,97 @@ impl Replay {
     }
 }
 
+/// What the replay browser shows, read without parsing the whole file:
+/// the header, the trailer (track, drivers) and the last ~4 MB of frames.
+#[derive(Debug, Clone, Default)]
+pub struct Summary {
+    pub scene: String,
+    pub location: String,
+    pub start_time: f32,
+    pub end_time: f32,
+    pub drivers: usize,
+    pub vehicles: Vec<String>,
+    pub truncated: bool,
+}
+
+impl Summary {
+    pub fn duration(&self) -> f32 {
+        (self.end_time - self.start_time).max(0.0)
+    }
+}
+
+pub fn summarize(path: impl AsRef<Path>) -> Result<Summary, VcrError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len() as usize;
+    let mut head = vec![0u8; size.min(4096)];
+    f.read_exact(&mut head)?;
+    let nl = head
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or(VcrError::BadMagic("no header line"))?;
+    let mut r = Reader { d: &head, p: nl + 1 };
+    if r.bytes(4)? != b"IRSR" {
+        return Err(VcrError::BadMagic("missing IRSR tag"));
+    }
+    let _format = r.u32()?;
+    let trailer = r.u32()? as usize;
+    let _zero = r.u32()?;
+    let body = r.p;
+    let mut s = Summary::default();
+    s.start_time = r.f32().unwrap_or(0.0);
+    let end = if trailer >= body && trailer <= size {
+        trailer
+    } else {
+        s.truncated = true;
+        size
+    };
+    if !s.truncated {
+        let mut t = Vec::with_capacity(size - trailer);
+        f.seek(SeekFrom::Start(trailer as u64))?;
+        f.read_to_end(&mut t)?;
+        let mut rep = Replay::default();
+        parse_trailer(&t, &mut rep);
+        s.scene = rep.track.scene;
+        s.location = rep.track.location;
+        s.drivers = rep.drivers.len();
+        s.vehicles = rep.drivers.into_iter().map(|d| d.vehicle).collect();
+    }
+    // Last frame time: find an offset in the tail where the frame chain
+    // parses cleanly and ends exactly at the end of the frame data.
+    let w = (4usize << 20).min(end.saturating_sub(body));
+    let mut d = vec![0u8; w];
+    f.seek(SeekFrom::Start((end - w) as u64))?;
+    f.read_exact(&mut d)?;
+    s.end_time = s.start_time;
+    'outer: for start in 0..w.saturating_sub(6) {
+        let mut r = Reader { d: &d, p: start };
+        let mut last: Option<f32> = None;
+        let mut frames = 0;
+        while r.p < w {
+            let (Ok(t), Ok(n)) = (r.f32(), r.u16()) else { continue 'outer };
+            if !(0.0..1.0e6).contains(&t) || n > 400 || last.is_some_and(|l| t < l) {
+                continue 'outer;
+            }
+            for _ in 0..n {
+                let Ok(h) = r.u32() else { continue 'outer };
+                if r.bytes(1 + ((h >> 8) & 0x1ff) as usize).is_err() {
+                    continue 'outer;
+                }
+            }
+            last = Some(t);
+            frames += 1;
+        }
+        if r.p == w && (frames >= 20 || start == 0) {
+            if let Some(l) = last {
+                s.end_time = l;
+            }
+            break;
+        }
+    }
+    Ok(s)
+}
+
 fn parse_frame(r: &mut Reader, t: f32, n: u16, replay: &mut Replay) -> Result<(), VcrError> {
     for _ in 0..n {
         let h = r.u32()?;

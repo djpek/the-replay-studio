@@ -8,6 +8,7 @@
 //!   F12            screenshot            drop a .Vcr on the window to open it
 
 mod anim;
+mod browser;
 mod export;
 mod ground;
 mod path;
@@ -181,7 +182,8 @@ fn main() {
             )
                 .chain(),
         )
-        .add_systems(EguiContextPass, ui)
+        .add_systems(EguiContextPass, (ui, browser::browser_ui))
+        .init_resource::<browser::Browser>()
         .add_systems(Update, (fps_log, track_no_shadow, idle_while_rendering, free_gpu_for_render))
         .run();
 }
@@ -296,15 +298,23 @@ fn models_dir() -> PathBuf {
 
 /// `models/cars.txt`: `<text in vehicle name> = <file.glb>` per line.
 #[derive(Resource, Default)]
-struct CarModels(Vec<(String, Option<Handle<Scene>>, Transform)>, Vec<String>);
+/// Fallback car models (models/cars.txt), loaded only when a replay needs one:
+/// loading all of them up front cost ~4 GB of VRAM before any replay was open.
+struct CarModels(Vec<(String, Option<String>, Transform)>, Vec<String>);
 
 impl CarModels {
-    fn find(&self, vehicle: &str) -> Option<(Handle<Scene>, Transform)> {
+    fn find(&self, vehicle: &str, assets: &AssetServer) -> Option<(Handle<Scene>, Transform)> {
         let v = vehicle.to_uppercase();
-        self.0
-            .iter()
-            .find(|(pat, _, _)| v.contains(pat.as_str()))
-            .and_then(|(_, h, t)| h.clone().map(|h| (h, *t)))
+        let (_, live, t) = self.0.iter().find(|(pat, _, _)| v.contains(pat.as_str()))?;
+        let live = live.clone()?;
+        // the asset server hands back the same handle for the same path
+        let h = assets.load_with_settings(
+            GltfAssetLabel::Scene(0).from_asset(live),
+            |s: &mut bevy::gltf::GltfLoaderSettings| {
+                s.load_materials = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+            },
+        );
+        Some((h, *t))
     }
 
     /// Absolute model file + transform for a vehicle (for exporting).
@@ -322,19 +332,14 @@ impl CarModels {
 
 /// `models/tracks.txt`: `<scene text> = <file.glb> | yaw=.. mirror_x=.. offset=x,y,z`.
 #[derive(Resource, Default)]
-struct TrackModels(
-    Vec<(String, Handle<Scene>, Transform)>,
-    Vec<Handle<bevy::gltf::Gltf>>,
-    Vec<String>,
-);
+struct TrackModels(Vec<(String, String, Transform)>, Vec<String>);
 
 impl TrackModels {
-    fn find(&self, info: &vcr::TrackInfo) -> Option<(Handle<Scene>, Transform)> {
+    /// Loaded on first use (old fallback tracks, only for replays with no game track).
+    fn find(&self, info: &vcr::TrackInfo, assets: &AssetServer) -> Option<(Handle<Scene>, Transform)> {
         let key = format!("{} {}", info.scene, info.location).to_uppercase();
-        self.0
-            .iter()
-            .find(|(pat, _, _)| key.contains(pat.as_str()))
-            .map(|(_, h, t)| (h.clone(), *t))
+        let (_, file, t) = self.0.iter().find(|(pat, _, _)| key.contains(pat.as_str()))?;
+        Some((assets.load(GltfAssetLabel::Scene(0).from_asset(file.clone())), *t))
     }
 
     fn find_file(&self, info: &vcr::TrackInfo) -> Option<(String, Transform)> {
@@ -344,7 +349,7 @@ impl TrackModels {
             .iter()
             .position(|(pat, _, _)| key.contains(pat.as_str()))?;
         Some((
-            models_dir().join(&self.2[i]).to_string_lossy().into_owned(),
+            models_dir().join(&self.1[i]).to_string_lossy().into_owned(),
             self.0[i].2,
         ))
     }
@@ -377,7 +382,7 @@ fn parse_model_line(line: &str) -> Option<(String, String, Transform)> {
     Some((pat.trim().to_uppercase(), file.trim().to_string(), tf))
 }
 
-fn load_track_models(mut commands: Commands, assets: Res<AssetServer>) {
+fn load_track_models(mut commands: Commands) {
     let mut list = TrackModels::default();
     let path = models_dir().join("tracks.txt");
     if let Ok(text) = std::fs::read_to_string(&path) {
@@ -388,10 +393,8 @@ fn load_track_models(mut commands: Commands, assets: Res<AssetServer>) {
         {
             if let Some((pat, file, tf)) = parse_model_line(line) {
                 // Loaded lazily the first time a matching replay opens.
-                let handle = assets.load(GltfAssetLabel::Scene(0).from_asset(file.clone()));
-                list.1.push(assets.load(file.clone()));
-                list.2.push(file);
-                list.0.push((pat, handle, tf));
+                list.1.push(file.clone());
+                list.0.push((pat, file, tf));
             }
         }
         info!("{} track model(s) from {}", list.0.len(), path.display());
@@ -833,7 +836,7 @@ fn fix_car_materials(
     }
 }
 
-fn load_car_models(mut commands: Commands, assets: Res<AssetServer>) {
+fn load_car_models(mut commands: Commands) {
     let mut list = CarModels::default();
     let path = models_dir().join("cars.txt");
     if let Ok(text) = std::fs::read_to_string(&path) {
@@ -854,14 +857,7 @@ fn load_car_models(mut commands: Commands, assets: Res<AssetServer>) {
                 } else {
                     file.clone()
                 };
-                let handle = (file != "-").then(|| {
-                    assets.load_with_settings(
-                        GltfAssetLabel::Scene(0).from_asset(live),
-                        |s: &mut bevy::gltf::GltfLoaderSettings| {
-                            s.load_materials = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-                        },
-                    )
-                });
+                let handle = (file != "-").then_some(live);
                 list.0.push((pat, handle, tf));
                 list.1.push(file);
             }
@@ -993,7 +989,7 @@ fn load_pending(
         ground_state.done = true;
         Some((scene, Transform::default()))
     } else {
-        let tm = track_models.find(&replay.track);
+        let tm = track_models.find(&replay.track, &assets);
         if let Some((scene, tf)) = &tm {
             info!("using track model for {}", replay.track.scene);
             commands.spawn((SceneRoot(scene.clone()), *tf, SceneEntity, TrackRoot));
@@ -1244,7 +1240,7 @@ fn spawn_cars(
         let livery = game
             .as_ref()
             .and_then(|_| LmuAssets::live_livery(&lmu.livery_key(vehicle, driver_name)));
-        if let Some((scene, model_tf)) = game.or_else(|| models.find(vehicle)) {
+        if let Some((scene, model_tf)) = game.or_else(|| models.find(vehicle, assets)) {
             // Real model: nose +Z, wheels on y = 0, metres, same as the block car.
             commands
                 .spawn((
@@ -1634,7 +1630,7 @@ fn ui(
                     let msg = flags
                         .error
                         .clone()
-                        .unwrap_or_else(|| "Drop an LMU replay (.Vcr) here".into());
+                        .unwrap_or_else(|| "Pick a replay, or drop a .Vcr here".into());
                     ui.heading(msg);
                 });
             });

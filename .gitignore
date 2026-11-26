@@ -7,3 +7,5 @@
 !/models/tracks.txt
 /models/**/*.lite.glb
 /cache
+/Replays
+__pycache__/
