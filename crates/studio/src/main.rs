@@ -181,7 +181,7 @@ fn main() {
                 .chain(),
         )
         .add_systems(EguiContextPass, ui)
-        .add_systems(Update, (fps_log, track_no_shadow))
+        .add_systems(Update, (fps_log, track_no_shadow, idle_while_rendering))
         .run();
 }
 
@@ -482,6 +482,9 @@ pub struct LmuVeh {
     pub base_blend: Option<String>,
     pub livery_json: String,
     pub default_livery_json: Option<String>,
+    /// team liveries of the same base (stand-ins for plain player liveries)
+    #[serde(default)]
+    pub team_liveries: Vec<String>,
 }
 
 /// Live-view livery (models/lmu/liveries/<veh>/livery.json from tools/prep_lmu.py):
@@ -545,6 +548,27 @@ impl LmuAssets {
         self.vehicles
             .get(&vehicle.to_uppercase())
             .filter(|v| models_dir().join(Self::car_lite(v)).exists())
+    }
+
+    /// Livery to show for a replay vehicle. Player-livery cars (397_..) have
+    /// no paint in the game files: give them one of the same car's team
+    /// liveries, picked by driver name (stable, and varied across the grid).
+    pub fn livery_key(&self, vehicle: &str, driver: &str) -> String {
+        let key = vehicle.to_uppercase();
+        let Some(v) = self.vehicles.get(&key) else { return key };
+        if !key.starts_with("397") {
+            return key;
+        }
+        let ready: Vec<&String> = v
+            .team_liveries
+            .iter()
+            .filter(|k| models_dir().join(format!("lmu/liveries/{k}/livery.json")).exists())
+            .collect();
+        if ready.is_empty() {
+            return key;
+        }
+        let h = driver.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+        ready[h as usize % ready.len()].clone()
     }
 
     /// The live-view livery for a replay vehicle, if prepared.
@@ -1199,7 +1223,10 @@ fn spawn_cars(
         let team = replay.driver(*id).map(|d| d.team.as_str()).unwrap_or("?");
         let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
         let game = lmu.vehicle(vehicle).cloned().map(|v| (lmu.scene(assets, &v), lmu.model_tf(&v)));
-        let livery = game.as_ref().and_then(|_| LmuAssets::live_livery(vehicle));
+        let driver_name = replay.driver(*id).map(|d| d.name.as_str()).unwrap_or("");
+        let livery = game
+            .as_ref()
+            .and_then(|_| LmuAssets::live_livery(&lmu.livery_key(vehicle, driver_name)));
         if let Some((scene, model_tf)) = game.or_else(|| models.find(vehicle)) {
             // Real model: nose +Z, wheels on y = 0, metres, same as the block car.
             commands
@@ -1900,16 +1927,21 @@ fn path_panel(
         ui.heading("🎬 Render (Blender)");
         egui::Grid::new("export_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label("Resolution");
-            egui::ComboBox::from_id_salt("res")
-                .selected_text(format!("{}×{}", settings.width, settings.height))
-                .show_ui(ui, |ui| {
-                    for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
-                        if ui.selectable_label(settings.width == w, format!("{w}×{h}")).clicked() {
-                            settings.width = w;
-                            settings.height = h;
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("res")
+                    .selected_text(format!("{}×{}", settings.width, settings.height))
+                    .show_ui(ui, |ui| {
+                        for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (1080, 1920), (1080, 1350), (1080, 1080)] {
+                            if ui.selectable_label(settings.width == w && settings.height == h, format!("{w}×{h}")).clicked() {
+                                settings.width = w;
+                                settings.height = h;
+                            }
                         }
-                    }
-                });
+                    });
+                ui.add(egui::DragValue::new(&mut settings.width).range(64..=7680).speed(8)).on_hover_text("custom width");
+                ui.label("×");
+                ui.add(egui::DragValue::new(&mut settings.height).range(64..=4320).speed(8)).on_hover_text("custom height");
+            });
             ui.end_row();
             ui.label("Frame rate");
             ui.horizontal(|ui| {
@@ -1925,8 +1957,16 @@ fn path_panel(
             });
             ui.end_row();
             ui.label("Samples");
-            ui.add(egui::Slider::new(&mut settings.samples, 8..=512).logarithmic(true));
+            match settings.engine {
+                export::Engine::Eevee => ui.add(egui::Slider::new(&mut settings.eevee_samples, 8..=512).logarithmic(true)),
+                export::Engine::Cycles => ui.add(egui::Slider::new(&mut settings.cycles_samples, 8..=2048).logarithmic(true)),
+            };
             ui.end_row();
+            if settings.engine == export::Engine::Cycles {
+                ui.label("Denoiser");
+                ui.checkbox(&mut settings.denoise, "OpenImageDenoise (GPU)");
+                ui.end_row();
+            }
             ui.label("Motion blur");
             ui.checkbox(&mut settings.motion_blur, "");
             ui.end_row();
@@ -1938,7 +1978,7 @@ fn path_panel(
             let frames = ((t1 - t0) * settings.fps as f32).ceil() as u32 + 1;
             let per = match settings.engine {
                 export::Engine::Eevee => 2.0,
-                export::Engine::Cycles => 0.4 * settings.samples as f32,
+                export::Engine::Cycles => 0.4 * settings.cycles_samples as f32,
             } * (settings.width * settings.height) as f32
                 / (1920.0 * 1080.0);
             ui.label(egui::RichText::new(format!("{frames} frames · roughly {} to render", fmt_dur(frames as f32 * per))).small().weak());
@@ -2050,7 +2090,10 @@ fn run_export(
             // full-detail base model for Blender (its .blend has the lights) + livery
             let file = v.base_blend.clone().filter(|b| std::path::Path::new(b).exists()).unwrap_or(v.base_glb.clone());
             models.insert(*id, (file, lmu.model_tf(v)));
-            liveries.insert(*id, (v.livery_json.clone(), v.default_livery_json.clone()));
+            let drv = l.replay.driver(*id).map(|d| d.name.as_str()).unwrap_or("");
+            let key = lmu.livery_key(vehicle, drv);
+            let lj = lmu.vehicles.get(&key).map(|x| x.livery_json.clone()).unwrap_or(v.livery_json.clone());
+            liveries.insert(*id, (lj, v.default_livery_json.clone()));
         } else if let Some(m) = car_models.find_file(vehicle) {
             models.insert(*id, m);
         }
@@ -2250,6 +2293,31 @@ fn track_no_shadow(
                 commands.entity(e).insert(bevy::pbr::NotShadowCaster);
             }
         }
+    }
+}
+
+/// While Blender renders, only redraw on input so the GPU (and its 8 GB) is
+/// free for the render; full speed again when it's done.
+fn idle_while_rendering(
+    job: Res<export::RenderJob>,
+    mut winit: ResMut<bevy::winit::WinitSettings>,
+    mut was: Local<bool>,
+    cap: Res<Capture>,
+) {
+    if cap.path.is_some() {
+        return;
+    }
+    let running = job.0.lock().map(|s| s.running).unwrap_or(false);
+    if running != *was {
+        *was = running;
+        *winit = if running {
+            bevy::winit::WinitSettings {
+                focused_mode: bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_secs(1)),
+                unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_secs(2)),
+            }
+        } else {
+            bevy::winit::WinitSettings::game()
+        };
     }
 }
 

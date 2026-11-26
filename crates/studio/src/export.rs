@@ -30,7 +30,12 @@ pub struct ExportSettings {
     pub width: u32,
     pub height: u32,
     pub engine: Engine,
+    /// samples for the chosen engine (EEVEE and Cycles keep their own)
     pub samples: u32,
+    pub eevee_samples: u32,
+    pub cycles_samples: u32,
+    /// Cycles: OpenImageDenoise on the GPU
+    pub denoise: bool,
     pub motion_blur: bool,
     /// Only cars that come within this distance of the camera are exported.
     pub car_radius: f32,
@@ -48,7 +53,10 @@ impl Default for ExportSettings {
             width: 1920,
             height: 1080,
             engine: Engine::Eevee,
-            samples: 185,
+            samples: 64,
+            eevee_samples: 64,
+            cycles_samples: 185,
+            denoise: false,
             motion_blur: true,
             car_radius: 700.0,
             preview_frames: false,
@@ -122,6 +130,8 @@ struct ShotCar {
     blur_rims: Vec<String>,
     /// Per frame: braking 0..1 (from deceleration), for brake lights / disc glow.
     brake: Vec<f32>,
+    /// Per frame: [rpm (0 = unknown), throttle 0..1, speed m/s] for engine audio.
+    engine: Vec<[f32; 3]>,
     /// Per frame: null when the car isn't on track, else
     /// [px,py,pz, qx,qy,qz,qw, fast, then per node: tx,ty,tz, qx,qy,qz,qw, sx,sy,sz].
     frames: Vec<Option<Vec<f32>>>,
@@ -137,6 +147,7 @@ struct Shot<'a> {
     height: u32,
     engine: Engine,
     samples: u32,
+    denoise: bool,
     motion_blur: bool,
     preview: bool,
     out_dir: String,
@@ -271,6 +282,17 @@ pub fn export_and_render(
                 }
             })
             .collect();
+        let engine: Vec<[f32; 3]> = times
+            .iter()
+            .map(|&t| match (car.state_at(t), car.state_at(t - 0.05), car.state_at(t + 0.05)) {
+                (Some(s), Some(a), Some(b)) => {
+                    let v = to_bevy(a.pos).distance(to_bevy(b.pos)) / 0.1;
+                    [s.rpm, s.throttle, if v < 150.0 { v } else { 0.0 }]
+                }
+                (Some(s), _, _) => [s.rpm, s.throttle, 0.0],
+                _ => [0.0, 0.0, 0.0],
+            })
+            .collect();
         let team = drv.map(|d| d.team.clone()).unwrap_or_default();
         let c = crate::team_color(&team).to_srgba();
         let model = input.car_models.get(id);
@@ -295,6 +317,7 @@ pub fn export_and_render(
                 .unwrap_or_default(),
             blur_rims: rig.map(|r| r.blur_names.clone()).unwrap_or_default(),
             brake,
+            engine,
             frames,
         });
     }
@@ -329,7 +352,11 @@ pub fn export_and_render(
         width: settings.width,
         height: settings.height,
         engine: settings.engine,
-        samples: settings.samples,
+        samples: match settings.engine {
+            Engine::Eevee => settings.eevee_samples,
+            Engine::Cycles => settings.cycles_samples,
+        },
+        denoise: settings.denoise,
         motion_blur: settings.motion_blur,
         preview: settings.preview_frames,
         out_dir: out_dir.to_string_lossy().into_owned(),
@@ -371,7 +398,42 @@ fn launch_blender(
         return Err(format!("missing {}", script.display()));
     }
     let blender = std::env::var("BLENDER").unwrap_or_else(|_| find_blender());
-    let mut child = std::process::Command::new(&blender)
+    // Run Blender in its own memory scope: started from the studio it would
+    // otherwise share the studio's cap (the system then killed the studio, and
+    // the render with it).
+    let systemd = std::process::Command::new("systemd-run")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let mut cmd = if systemd {
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "1000".into());
+        let rt = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
+        let mut c = std::process::Command::new("systemd-run");
+        c.env("XDG_RUNTIME_DIR", &rt)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_else(|_| format!("unix:path={rt}/bus")),
+            )
+            .args(["--user", "--scope", "--quiet", "-p"])
+            .arg(format!(
+                "MemoryMax={}",
+                std::env::var("LMU_BLENDER_MEM").unwrap_or_else(|_| "26G".into())
+            ))
+            .args(["nice", "-n", "10"])
+            .arg(&blender);
+        c
+    } else {
+        std::process::Command::new(&blender)
+    };
+    let mut child = cmd
         .arg("-b")
         .arg("--factory-startup")
         .arg("--python")

@@ -42,13 +42,16 @@ pub struct Sample {
     pub info1: u32,
     /// Raw second info word (accel / lights / damage bits in rF2).
     pub info2: u32,
+    /// Engine speed, rpm (payload u16 at 6, raw / 2.89 — matches known redlines:
+    /// 992 GT3 R ~9400, M4 GT3 ~7100). 0 when the car doesn't report it.
+    pub rpm: f32,
+    /// Throttle 0..1 (payload byte 5, 0..250).
+    pub throttle: f32,
+    /// Brake 0..1 (payload byte 36, 0..~200).
+    pub brake: f32,
 }
 
 impl Sample {
-    /// Throttle 0..1, from rF2's info1 bits 11-16 (unverified for LMU).
-    pub fn throttle(&self) -> f32 {
-        ((self.info1 >> 11) & 0x3f) as f32 / 63.0
-    }
     pub fn in_pit_lane(&self) -> bool {
         (self.info1 >> 17) & 1 == 1
     }
@@ -87,6 +90,9 @@ impl CarTrack {
             out.pos[k] = a.pos[k] + (b.pos[k] - a.pos[k]) * f;
             out.rot[k] = lerp_angle(a.rot[k], b.rot[k], f);
         }
+        out.rpm = a.rpm + (b.rpm - a.rpm) * f;
+        out.throttle = a.throttle + (b.throttle - a.throttle) * f;
+        out.brake = a.brake + (b.brake - a.brake) * f;
         out.t = t;
         Some(out)
     }
@@ -257,6 +263,12 @@ fn parse_frame(r: &mut Reader, t: f32, n: u16, replay: &mut Replay) -> Result<()
                     rot: [f(53), f(57), f(61)],
                     info1: u(0),
                     info2: u(4),
+                    rpm: {
+                        let raw = u16::from_le_bytes([payload[6], payload[7]]) as f32;
+                        if raw > 1000.0 { raw / 2.89 } else { 0.0 }
+                    },
+                    throttle: (payload[5] as f32 / 250.0).min(1.0),
+                    brake: (payload[36] as f32 / 192.0).min(1.0),
                 });
         }
     }

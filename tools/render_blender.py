@@ -785,6 +785,12 @@ def build(shot):
                 o.parent = root
         if not is_game_asset(tr["model"]):
             fix_track_materials(objs)
+        # Cycles on an 8 GB card: leave out track pieces that are both outside
+        # the camera's view and far away (they can't show up in reflections).
+        for o in objs:
+            if o.type == "MESH" and hasattr(o, "cycles"):
+                o.cycles.use_camera_cull = True
+                o.cycles.use_distance_cull = True
     elif tr.get("obj"):
         before = set(bpy.data.objects)
         bpy.ops.wm.obj_import(filepath=tr["obj"], forward_axis="NEGATIVE_Z", up_axis="Y")
@@ -1009,10 +1015,16 @@ def build(shot):
         r.engine = "CYCLES"
         cyc = scene.cycles
         cyc.samples = shot["samples"]
-        cyc.use_denoising = denoise_available()
+        want = shot.get("denoise", False)
+        cyc.use_denoising = bool(want) and denoise_available()
         if cyc.use_denoising:
             cyc.denoiser = "OPENIMAGEDENOISE"
-        else:
+            for k, v in (("denoising_use_gpu", True), ("denoising_input_passes", "RGB_ALBEDO_NORMAL"),
+                         ("denoising_prefilter", "ACCURATE"), ("denoising_quality", "HIGH")):
+                if hasattr(cyc, k):
+                    setattr(cyc, k, v)
+            say("STAGE", "denoiser on (OpenImageDenoise, GPU)")
+        elif want:
             # distro Blender builds often lack OpenImageDenoise: render without
             # it, with more samples to keep the noise down
             cyc.samples = max(cyc.samples, 185)
@@ -1023,6 +1035,10 @@ def build(shot):
         # indirect clamp 10, caustics on, light tree on, AgX at +2 exposure.
         cyc.use_adaptive_sampling = True
         cyc.adaptive_threshold = 0.01
+        for k, v in (("use_camera_cull", True), ("camera_cull_margin", 0.25),
+                     ("use_distance_cull", True), ("distance_cull_margin", 300.0)):
+            if hasattr(cyc, k):
+                setattr(cyc, k, v)
         cyc.adaptive_min_samples = 0
         cyc.max_bounces = 12
         for k, v in (("diffuse_bounces", 4), ("glossy_bounces", 4), ("transmission_bounces", 12),
@@ -1033,17 +1049,23 @@ def build(shot):
                      ("filter_width", 1.5),
                      # textures capped for the 8 GB card: whole-track scenes are much
                      # heavier than a single shot set (the RX 6600 hung on one before)
-                     ("texture_limit_render", "4096")):
+                     ("texture_limit_render", os.environ.get("LMU_TEXTURE_LIMIT", "2048"))):
             if hasattr(cyc, k):
                 setattr(cyc, k, v)
-        scene.view_settings.exposure = 2.0
+        # (the user's file used +2 exposure with a much dimmer sun/sky than ours)
+        scene.view_settings.exposure = 0.0
         try:
             scene.view_settings.look = "None"
         except TypeError:
             pass
+        # GPU does the rendering; the CPU only prepares the scene
         r.threads_mode = "FIXED"
-        r.threads = max(2, (os.cpu_count() or 8) - 2)  # leave the desktop some CPU
+        r.threads = int(os.environ.get("LMU_BLENDER_THREADS", "4"))
         prefs = bpy.context.preferences.addons["cycles"].preferences
+        # HIP-RT (hardware ray tracing) fails on the RX 6600 ("Failed to create
+        # hiprt Global Stack Buffer") and pushes work back onto the CPU
+        if hasattr(prefs, "use_hiprt"):
+            prefs.use_hiprt = False
         device = "CPU"
         kinds = () if shot.get("cycles_cpu") or os.environ.get("LMU_CYCLES_CPU") else ("HIP", "OPTIX", "CUDA", "ONEAPI", "METAL")
         for kind in kinds:
@@ -1060,6 +1082,9 @@ def build(shot):
             except TypeError:
                 continue
         print(f"cycles device: {device}", flush=True)
+        if device == "CPU" and not (shot.get("cycles_cpu") or os.environ.get("LMU_CYCLES_CPU")):
+            raise RuntimeError("no GPU found for Cycles (refusing to render on the CPU; "
+                               "set LMU_CYCLES_CPU=1 to allow it)")
         say("STAGE", f"Cycles on {device}")
         r.use_motion_blur = shot["motion_blur"]
         r.motion_blur_shutter = 0.5
@@ -1098,6 +1123,30 @@ def build(shot):
     r.film_transparent = False
 
 
+def render_safely(**kw):
+    """Render; if the GPU runs out of memory, retry with smaller textures/tiles."""
+    scene = bpy.context.scene
+    try:
+        bpy.ops.render.render(**kw)
+        return
+    except RuntimeError as e:
+        if scene.render.engine != "CYCLES" or "memory" not in str(e).lower():
+            raise
+    cyc = scene.cycles
+    for limit, tile in (("1024", 512), ("512", 256)):
+        say("STAGE", f"GPU out of memory, retrying with {limit} px textures")
+        cyc.texture_limit_render = limit
+        cyc.tile_size = tile
+        cyc.distance_cull_margin = 120.0
+        try:
+            bpy.ops.render.render(**kw)
+            return
+        except RuntimeError as e:
+            if "memory" not in str(e).lower():
+                raise
+    raise RuntimeError("GPU out of memory even with small textures")
+
+
 def main():
     shot_path = sys.argv[sys.argv.index("--") + 1]
     shot = json.load(open(shot_path))
@@ -1133,7 +1182,7 @@ def main():
         scene.frame_set(shot["still_frame"])
         photo = os.path.join(out, "photo.png")
         scene.render.filepath = photo
-        bpy.ops.render.render(write_still=True)
+        render_safely(write_still=True)
         say("FRAME", f"1 1 {time.time() - t0:.1f}")
         say("VIDEO", photo)
         return
@@ -1142,15 +1191,24 @@ def main():
     scene.render.filepath = os.path.join(out, "frames", "f_#####")
     if scene.render.engine == "CYCLES":
         scene.render.use_persistent_data = True
-    bpy.ops.render.render(animation=True)
+    render_safely(animation=True)
 
+    say("STAGE", "engine audio")
+    audio = os.path.join(out, "engine.wav")
+    try:
+        subprocess.run(["python3", os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine_audio.py"),
+                        shot_path, audio], timeout=1800)
+    except Exception as e:  # noqa: BLE001
+        print(f"engine audio failed: {e}", flush=True)
     say("STAGE", "encoding video")
     video = os.path.join(out, "video.mp4")
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error", "-framerate", str(shot["fps"]),
         "-i", os.path.join(out, "frames", "f_%05d.png"),
-        "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", video,
     ]
+    if os.path.exists(audio):
+        cmd += ["-i", audio, "-c:a", "aac", "-b:a", "256k", "-shortest"]
+    cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", video]
     res = subprocess.run(cmd)
     if res.returncode == 0:
         say("VIDEO", video)

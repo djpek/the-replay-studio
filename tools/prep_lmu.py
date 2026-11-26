@@ -66,6 +66,13 @@ def build_index():
             "base_blend": blend if os.path.isfile(blend) else None,
             "livery_json": lj, "default_livery_json": default,
         }
+    # team liveries per base model: stand-ins for plain player-livery cars (397_..)
+    team = {}
+    for k, e in vehicles.items():
+        if not k.startswith("397"):
+            team.setdefault(e["base"], []).append(k)
+    for k, e in vehicles.items():
+        e["team_liveries"] = sorted(team.get(e["base"], []))
     tracks = {}
     for loc in sorted(os.listdir(TRK)) if os.path.isdir(TRK) else []:
         g = sorted(glob.glob(os.path.join(TRK, loc, "*_full_textured.glb")))
@@ -189,7 +196,12 @@ def main():
             continue
         if loc and loc.upper() in idx["tracks"]:
             want_tracks.add(loc.upper())
-        want_vehs.update(v.upper() for v in vehs if v.upper() in idx["vehicles"])
+        for v in vehs:
+            e = idx["vehicles"].get(v.upper())
+            if e:
+                want_vehs.add(v.upper())
+                if v.upper().startswith("397"):
+                    want_vehs.update(e["team_liveries"])
     want_bases = {idx["vehicles"][v]["base"]: idx["vehicles"][v]["base_glb"] for v in want_vehs}
     print(f"{len(files)} replays -> {len(want_tracks)} tracks, {len(want_bases)} base models, "
           f"{len(want_vehs)} liveries", flush=True)
