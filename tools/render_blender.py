@@ -667,6 +667,73 @@ def bake_car_lights(objs, series, frames):
             slot.material = mats[m.name]
 
 
+_livery_cache = {}
+
+
+def _load_livery(path):
+    if path not in _livery_cache:
+        try:
+            _livery_cache[path] = json.load(open(path))
+        except Exception as e:  # noqa: BLE001
+            print(f"livery {path}: {e}", flush=True)
+            _livery_cache[path] = None
+    return _livery_cache[path]
+
+
+def apply_livery(objs, car):
+    """Game cars: one shared base model per .gen + a livery.json per entry.
+    Show/hide the livery's parts and swap the textures that differ from the
+    base's default livery (images in the base are named after their files)."""
+    liv = _load_livery(car["livery"]) if car.get("livery") else None
+    if not liv:
+        return
+    ldir = os.path.dirname(car["livery"])
+    default = _load_livery(car["default_livery"]) if car.get("default_livery") else None
+    show, hide = set(liv.get("show_meshes", [])), set(liv.get("hide_meshes", []))
+    for o in objs:
+        n = base_name(o.name)
+        if n in hide:
+            o.hide_render = o.hide_viewport = True
+        elif n in show and o.get("lmu_rim_variant", "sharp") == "sharp":
+            o.hide_render = o.hide_viewport = False
+    # image swaps: default livery file name -> this livery's file
+    swap = {}
+    for mname, m in (liv.get("materials") or {}).items():
+        for role, t in (m.get("textures") or {}).items():
+            if t.get("same_as_base", True) or not t.get("file"):
+                continue
+            old = None
+            if default:
+                dt = ((default.get("materials") or {}).get(mname) or {}).get("textures", {}).get(role)
+                old = os.path.basename(dt["file"]) if dt and dt.get("file") else None
+            new = os.path.join(ldir, t["file"])
+            if old and os.path.exists(new):
+                swap[(mname, old)] = new
+    if not swap:
+        return
+    done = {}
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or not m.use_nodes:
+                continue
+            mname = base_name(m.name)
+            hits = [(n, swap[(mname, n.image.name)]) for n in m.node_tree.nodes
+                    if n.type == "TEX_IMAGE" and n.image and (mname, n.image.name) in swap]
+            if not hits:
+                continue
+            if m.name not in done:
+                c = m.copy()
+                for n in c.node_tree.nodes:
+                    if n.type == "TEX_IMAGE" and n.image and (mname, n.image.name) in swap:
+                        img = bpy.data.images.load(swap[(mname, n.image.name)], check_existing=True)
+                        img.colorspace_settings.name = n.image.colorspace_settings.name
+                        n.image = img
+                done[m.name] = c
+            slot.link = "OBJECT"
+            slot.material = done[m.name]
+
+
 def denoise_available():
     """Render a tiny throwaway scene with OIDN to see if this build has it."""
     test = bpy.data.scenes.new("oidn_probe")
@@ -855,6 +922,7 @@ def build(shot):
 
         if car.get("model") and car["model"].endswith(".blend"):
             copied = [o for o in cars_coll.objects if o.parent and descends(o, root)]
+            apply_livery(copied, car)
             bake_car_lights(copied, light_series(car, n, shot["fps"]), frames)
 
         # Sharp vs motion-blurred rims.

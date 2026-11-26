@@ -169,6 +169,7 @@ fn main() {
                 place_cars,
                 snap_to_ground,
                 anim::rig_models,
+                apply_liveries,
                 fix_track_materials,
                 fix_car_materials,
                 animate_parts,
@@ -474,10 +475,32 @@ pub struct LmuTrack {
 #[derive(serde::Deserialize, Clone)]
 pub struct LmuVeh {
     pub car: String,
-    pub livery: String,
-    pub glb: String,
-    pub blend: Option<String>,
-    pub exact: bool,
+    /// base model id: <car>__<gen>
+    pub base: String,
+    pub base_glb: String,
+    pub base_blend: Option<String>,
+    pub livery_json: String,
+    pub default_livery_json: Option<String>,
+}
+
+/// Live-view livery (models/lmu/liveries/<veh>/livery.json from tools/prep_lmu.py):
+/// what to show/hide on the base model and which textures to swap.
+#[derive(serde::Deserialize, Clone, Default)]
+pub struct LiveLivery {
+    #[serde(default)]
+    pub show: Vec<String>,
+    #[serde(default)]
+    pub hide: Vec<String>,
+    /// material name -> role (base_color, normal, emissive, ...) -> file in the livery folder
+    #[serde(default)]
+    pub materials: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+}
+
+/// Put on a car until its livery has been applied to the spawned base model.
+#[derive(Component)]
+pub struct PendingLivery {
+    pub dir: String,
+    pub livery: LiveLivery,
 }
 
 impl LmuAssets {
@@ -523,6 +546,13 @@ impl LmuAssets {
             .filter(|v| models_dir().join(Self::car_lite(v)).exists())
     }
 
+    /// The live-view livery for a replay vehicle, if prepared.
+    pub fn live_livery(vehicle: &str) -> Option<(String, LiveLivery)> {
+        let dir = format!("lmu/liveries/{}", vehicle.to_uppercase());
+        let text = std::fs::read_to_string(models_dir().join(&dir).join("livery.json")).ok()?;
+        Some((dir, serde_json::from_str(&text).ok()?))
+    }
+
     /// Game car models sit with their wheels on y = 0, but the replay gives
     /// the position of a point inside the body: lower the model by that much.
     pub fn model_tf(&self, v: &LmuVeh) -> Transform {
@@ -530,12 +560,12 @@ impl LmuAssets {
     }
 
     pub fn car_lite(v: &LmuVeh) -> String {
-        format!("lmu/cars/{}.lite.glb", v.livery)
+        format!("lmu/bases/{}.lite.glb", v.base)
     }
 
     fn scene(&mut self, assets: &AssetServer, v: &LmuVeh) -> Handle<Scene> {
         self.scenes
-            .entry(v.livery.clone())
+            .entry(v.base.clone())
             .or_insert_with(|| {
                 assets.load_with_settings(
                     GltfAssetLabel::Scene(0).from_asset(Self::car_lite(v)),
@@ -1168,6 +1198,7 @@ fn spawn_cars(
         let team = replay.driver(*id).map(|d| d.team.as_str()).unwrap_or("?");
         let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
         let game = lmu.vehicle(vehicle).cloned().map(|v| (lmu.scene(assets, &v), lmu.model_tf(&v)));
+        let livery = game.as_ref().and_then(|_| LmuAssets::live_livery(vehicle));
         if let Some((scene, model_tf)) = game.or_else(|| models.find(vehicle)) {
             // Real model: nose +Z, wheels on y = 0, metres, same as the block car.
             commands
@@ -1180,7 +1211,14 @@ fn spawn_cars(
                 ))
                 .with_children(|p| {
                     p.spawn((SceneRoot(scene), model_tf));
-                });
+                })
+                .insert_if(
+                    PendingLivery {
+                        dir: livery.as_ref().map(|l| l.0.clone()).unwrap_or_default(),
+                        livery: livery.clone().map(|l| l.1).unwrap_or_default(),
+                    },
+                    || livery.is_some(),
+                );
             continue;
         }
         let paint = mats.add(StandardMaterial {
@@ -2000,6 +2038,7 @@ fn run_export(
     });
     let Some(l) = loaded else { return };
     let mut models = std::collections::HashMap::new();
+    let mut liveries = std::collections::HashMap::new();
     for id in l.replay.cars.keys() {
         let vehicle = l
             .replay
@@ -2007,9 +2046,10 @@ fn run_export(
             .map(|d| d.vehicle.as_str())
             .unwrap_or("");
         if let Some(v) = lmu.vehicle(vehicle) {
-            // full-detail model for Blender; its .blend (with lights) when there is one
-            let file = v.blend.clone().filter(|b| std::path::Path::new(b).exists()).unwrap_or(v.glb.clone());
+            // full-detail base model for Blender (its .blend has the lights) + livery
+            let file = v.base_blend.clone().filter(|b| std::path::Path::new(b).exists()).unwrap_or(v.base_glb.clone());
             models.insert(*id, (file, lmu.model_tf(v)));
+            liveries.insert(*id, (v.livery_json.clone(), v.default_livery_json.clone()));
         } else if let Some(m) = car_models.find_file(vehicle) {
             models.insert(*id, m);
         }
@@ -2028,6 +2068,7 @@ fn run_export(
             })
             .or_else(|| track_models.find_file(&l.replay.track)),
         car_models: models,
+        liveries,
         rigs: rigs.iter().map(|(c, r)| (c.0, r)).collect(),
         sun_dir: sun
             .iter()
@@ -2092,6 +2133,100 @@ fn save_rgb(path: impl Into<PathBuf>) -> impl FnMut(Trigger<ScreenshotCaptured>)
             }
         }
         Err(e) => error!("screenshot conversion failed: {e:?}"),
+    }
+}
+
+/// Apply each game car's livery to its (shared) base model once the scene is in:
+/// hide parts tagged lmu_default_visible=false and the livery's hide list, show
+/// its show list, and swap the changed textures on per-car material copies.
+#[allow(clippy::too_many_arguments)]
+fn apply_liveries(
+    mut commands: Commands,
+    cars: Query<(Entity, &PendingLivery)>,
+    children: Query<&Children>,
+    names: Query<&Name>,
+    extras: Query<&bevy::gltf::GltfExtras>,
+    mut vis: Query<&mut Visibility>,
+    mesh_mats: Query<(&MeshMaterial3d<StandardMaterial>, Option<&bevy::gltf::GltfMaterialName>)>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    assets: Res<AssetServer>,
+    mut tex_cache: Local<std::collections::HashMap<String, Handle<Image>>>,
+) {
+    use bevy::image::{ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor, ImageAddressMode};
+    for (car, pending) in &cars {
+        // wait until the base scene has spawned its meshes
+        if !children.iter_descendants(car).any(|e| mesh_mats.contains(e)) {
+            continue;
+        }
+        let liv = &pending.livery;
+        let show: std::collections::HashSet<&str> = liv.show.iter().map(|s| s.as_str()).collect();
+        let hide: std::collections::HashSet<&str> = liv.hide.iter().map(|s| s.as_str()).collect();
+        let mut copies: std::collections::HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>> = default();
+        for e in children.iter_descendants(car).collect::<Vec<_>>() {
+            if let Ok(name) = names.get(e) {
+                let n = name.as_str();
+                let x = extras
+                    .get(e)
+                    .ok()
+                    .and_then(|x| serde_json::from_str::<serde_json::Value>(&x.value).ok());
+                let default_visible = x
+                    .as_ref()
+                    .and_then(|x| x.get("lmu_default_visible"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let rim_alt = x
+                    .as_ref()
+                    .and_then(|x| x.get("lmu_rim_variant"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v != "sharp");
+                if x.is_some() || show.contains(n) || hide.contains(n) {
+                    let visible = (default_visible || show.contains(n)) && !hide.contains(n) && !rim_alt;
+                    if let Ok(mut v) = vis.get_mut(e) {
+                        *v = if visible { Visibility::Inherited } else { Visibility::Hidden };
+                    } else if !visible {
+                        commands.entity(e).insert(Visibility::Hidden);
+                    }
+                }
+            }
+            let Ok((mm, mname)) = mesh_mats.get(e) else { continue };
+            let Some(swaps) = mname.and_then(|m| liv.materials.get(m.0.as_str())) else { continue };
+            let id = mm.0.id();
+            let handle = if let Some(h) = copies.get(&id) {
+                h.clone()
+            } else {
+                let Some(base) = mats.get(id).cloned() else { continue };
+                let mut m = base;
+                for (role, file) in swaps {
+                    let path = format!("{}/{}", pending.dir, file);
+                    let srgb = matches!(role.as_str(), "base_color" | "emissive");
+                    let h = tex_cache
+                        .entry(path.clone())
+                        .or_insert_with(|| {
+                            assets.load_with_settings(path, move |s: &mut ImageLoaderSettings| {
+                                s.is_srgb = srgb;
+                                s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                                    address_mode_u: ImageAddressMode::Repeat,
+                                    address_mode_v: ImageAddressMode::Repeat,
+                                    ..ImageSamplerDescriptor::linear()
+                                });
+                            })
+                        })
+                        .clone();
+                    match role.as_str() {
+                        "base_color" => m.base_color_texture = Some(h),
+                        "normal" => m.normal_map_texture = Some(h),
+                        "emissive" => m.emissive_texture = Some(h),
+                        "ao" => m.occlusion_texture = Some(h),
+                        _ => {}
+                    }
+                }
+                let h = mats.add(m);
+                copies.insert(id, h.clone());
+                h
+            };
+            commands.entity(e).insert(MeshMaterial3d(handle));
+        }
+        commands.entity(car).remove::<PendingLivery>();
     }
 }
 

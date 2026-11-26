@@ -3,12 +3,17 @@
 
   tools/prep_lmu.py [--index-only] [replay.Vcr ...]     (default: all replays)
 
+Cars come as one base model per .gen plus one livery folder per .veh
+(Vehicles/<car>/Base/<gen>/, Vehicles/<car>/Liveries/<veh>/livery.json).
+
 Writes models/lmu/index.json:
-  tracks:   location -> {glb, blend}            (game coordinates: no transform)
-  vehicles: VEHICLE  -> {glb, blend, car, exact} (exact = this livery's own model;
-            otherwise another livery of the same car)
-and, for the replays given, small live-view copies (textures <= 1024 px):
-  models/lmu/tracks/<location>.lite.glb, models/lmu/cars/<livery>.lite.glb
+  tracks:   LOCATION -> {location, glb, blend}           (game coordinates: no transform)
+  vehicles: VEH ID   -> {car, base, base_glb, base_blend, livery_json, default_livery_json}
+and live-view copies for the replays given:
+  models/lmu/tracks/<location>.lite.glb          textures <= 1024 px
+  models/lmu/bases/<car>__<gen>.lite.glb          one per base model, textures <= 1024 px
+  models/lmu/liveries/<veh>/livery.json + *.jpg/png   only the textures that differ
+                                                  from the base, <= 1024 px
 The originals in ~/lmu-analysis are only read, never written.
 """
 import glob
@@ -18,6 +23,8 @@ import re
 import subprocess
 import sys
 
+from PIL import Image
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 OUT = os.path.join(REPO, "models", "lmu")
@@ -26,42 +33,39 @@ VEH = os.path.join(LMU, "batch_output", "Vehicles")
 TRK = os.path.join(LMU, "mas_extractor", "test_results", "car_mas", "run_008", "full_tracks")
 REPLAYS = os.path.expanduser("~/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/Replays")
 VCRDUMP = os.path.join(REPO, "target", "release", "vcrdump")
-
-
-def read_veh(path):
-    text = open(path, errors="replace").read()
-
-    def kv(k):
-        m = re.search(rf'^\s*{k}\s*=\s*"?([^"\r\n/]*)', text, re.M | re.I)
-        return m.group(1).strip() if m else ""
-    return kv
+LITE_VERSION = 4  # bump to rebuild all live-view copies
+TEX_MAX = 1024
+ROLES = ("base_color", "normal", "metal_rough", "ao", "emissive")
 
 
 def build_index():
     vehicles = {}
-    for car in sorted(os.listdir(VEH)) if os.path.isdir(VEH) else []:
-        cdir = os.path.join(VEH, car)
-        glbs = {os.path.splitext(f)[0].lower(): os.path.join(cdir, "GLB", f)
-                for f in os.listdir(os.path.join(cdir, "GLB")) if f.lower().endswith(".glb")} \
-            if os.path.isdir(os.path.join(cdir, "GLB")) else {}
-        if not glbs:
+    for lj in sorted(glob.glob(os.path.join(VEH, "*", "Liveries", "*", "livery.json"))):
+        try:
+            d = json.load(open(lj))
+        except Exception as e:  # noqa: BLE001
+            print(f"  bad {lj}: {e}")
             continue
-        # fallback for liveries without their own model: the generic user livery
-        # (397_..), else the first one
-        generic = sorted(glbs, key=lambda s: (not s.startswith("397_"), s))[0]
-        for dp, _, fs in os.walk(os.path.join(cdir, "Extracted")):
-            for f in fs:
-                if not f.lower().endswith(".veh"):
-                    continue
-                stem = os.path.splitext(f)[0]
-                key = stem.lower()
-                use = key if key in glbs else generic
-                glb = glbs[use]
-                blend = os.path.join(cdir, "Models", os.path.basename(glb)[:-4] + ".blend")
-                vehicles[stem.upper()] = {
-                    "car": car, "livery": os.path.basename(glb)[:-4], "glb": glb,
-                    "blend": blend if os.path.exists(blend) else None, "exact": use == key,
-                }
+        ldir = os.path.dirname(lj)
+        bm = d.get("base_model", {})
+        glb = os.path.normpath(os.path.join(ldir, bm.get("glb", "")))
+        blend = os.path.normpath(os.path.join(ldir, bm.get("blend", "")))
+        if not os.path.isfile(glb):
+            continue
+        car = d.get("vehicle") or lj.split(os.sep)[-4]
+        gen = os.path.splitext(bm.get("gen", os.path.basename(glb)))[0]
+        base_dir = os.path.dirname(glb)
+        default = None
+        bj = os.path.join(base_dir, "base.json")
+        if os.path.exists(bj):
+            dl = json.load(open(bj)).get("default_livery")
+            p = os.path.join(VEH, car, "Liveries", dl or "", "livery.json")
+            default = p if dl and os.path.exists(p) else None
+        vehicles[os.path.basename(ldir).upper()] = {
+            "car": car, "base": f"{car}__{gen}", "base_glb": glb,
+            "base_blend": blend if os.path.isfile(blend) else None,
+            "livery_json": lj, "default_livery_json": default,
+        }
     tracks = {}
     for loc in sorted(os.listdir(TRK)) if os.path.isdir(TRK) else []:
         g = sorted(glob.glob(os.path.join(TRK, loc, "*_full_textured.glb")))
@@ -91,19 +95,27 @@ def replay_info(path):
     return loc, vehs
 
 
-LITE_VERSION = 2  # bump to rebuild all live-view copies
+def fresh(dst, src):
+    stamp = dst + ".v"
+    return (os.path.exists(stamp) and open(stamp).read().strip() == str(LITE_VERSION)
+            and os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src))
+
+
+def mark(dst):
+    open(dst + ".v", "w").write(str(LITE_VERSION))
 
 
 def shrink(src, dst, mx):
-    stamp = dst + ".v"
-    fresh = os.path.exists(stamp) and open(stamp).read().strip() == str(LITE_VERSION)
-    if fresh and os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+    if "/tracks/" in dst and os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+        return False
+    if fresh(dst, src) or (dst.endswith(".lite.glb") and "/tracks/" in dst and os.path.exists(dst)
+                           and os.path.exists(dst + ".v") and os.path.getmtime(dst) >= os.path.getmtime(src)):
         return False
     tmp = dst + ".part"
     r = subprocess.run([sys.executable, os.path.join(HERE, "shrink_glb.py"), "--strip", "--max", str(mx), src, tmp])
     if r.returncode == 0:
         os.replace(tmp, dst)
-        open(stamp, "w").write(str(LITE_VERSION))
+        mark(dst)
         return True
     if os.path.exists(tmp):
         os.remove(tmp)
@@ -111,19 +123,64 @@ def shrink(src, dst, mx):
     return False
 
 
+def make_livery(veh, e):
+    """Small live-view livery: the textures that differ from the base, shrunk,
+    plus what to show/hide. Returns True if (re)written."""
+    lj = e["livery_json"]
+    d_out = os.path.join(OUT, "liveries", veh)
+    dst = os.path.join(d_out, "livery.json")
+    if fresh(dst, lj):
+        return False
+    d = json.load(open(lj))
+    ldir = os.path.dirname(lj)
+    os.makedirs(d_out, exist_ok=True)
+    mats = {}
+    for mname, m in (d.get("materials") or {}).items():
+        for role, t in (m.get("textures") or {}).items():
+            if role not in ROLES or t.get("same_as_base", True) or not t.get("file"):
+                continue
+            src = os.path.join(ldir, t["file"])
+            if not os.path.exists(src):
+                continue
+            stem = os.path.splitext(os.path.basename(src))[0]
+            try:
+                im = Image.open(src)
+                im.load()
+                if max(im.size) > TEX_MAX:
+                    k = TEX_MAX / max(im.size)
+                    im = im.resize((max(1, int(im.width * k)), max(1, int(im.height * k))), Image.LANCZOS)
+                alpha = im.mode in ("RGBA", "LA") and im.getchannel("A").getextrema()[0] < 250
+                if alpha:
+                    name = stem + ".png"
+                    im.convert("RGBA").save(os.path.join(d_out, name), "PNG", optimize=True)
+                else:
+                    name = stem + ".jpg"
+                    im.convert("RGB").save(os.path.join(d_out, name), "JPEG", quality=90)
+            except Exception as ex:  # noqa: BLE001
+                print(f"  {veh}: {src}: {ex}")
+                continue
+            mats.setdefault(mname, {})[role] = name
+    json.dump({"base": e["base"], "show": d.get("show_meshes", []), "hide": d.get("hide_meshes", []),
+               "materials": mats, "team": d.get("team"), "number": d.get("number")},
+              open(dst, "w"), indent=0)
+    mark(dst)
+    return True
+
+
 def main():
     args = sys.argv[1:]
     index_only = "--index-only" in args
     args = [a for a in args if a != "--index-only"]
-    os.makedirs(os.path.join(OUT, "cars"), exist_ok=True)
-    os.makedirs(os.path.join(OUT, "tracks"), exist_ok=True)
+    for sub in ("tracks", "bases", "liveries"):
+        os.makedirs(os.path.join(OUT, sub), exist_ok=True)
     idx = build_index()
     json.dump(idx, open(os.path.join(OUT, "index.json"), "w"), indent=1)
-    print(f"index: {len(idx['vehicles'])} liveries, {len(idx['tracks'])} tracks", flush=True)
+    bases = {e["base"] for e in idx["vehicles"].values()}
+    print(f"index: {len(idx['vehicles'])} liveries on {len(bases)} base models, {len(idx['tracks'])} tracks", flush=True)
     if index_only:
         return
     files = args or sorted(glob.glob(os.path.join(REPLAYS, "*.Vcr")))
-    want_tracks, want_cars = set(), set()
+    want_tracks, want_vehs = set(), set()
     for f in files:
         try:
             loc, vehs = replay_info(f)
@@ -132,21 +189,21 @@ def main():
             continue
         if loc and loc.upper() in idx["tracks"]:
             want_tracks.add(loc.upper())
-        for v in vehs:
-            e = idx["vehicles"].get(v.upper())
-            if e:
-                want_cars.add(e["livery"] + "|" + e["glb"])
-    print(f"{len(files)} replays -> {len(want_tracks)} tracks, {len(want_cars)} car models", flush=True)
+        want_vehs.update(v.upper() for v in vehs if v.upper() in idx["vehicles"])
+    want_bases = {idx["vehicles"][v]["base"]: idx["vehicles"][v]["base_glb"] for v in want_vehs}
+    print(f"{len(files)} replays -> {len(want_tracks)} tracks, {len(want_bases)} base models, "
+          f"{len(want_vehs)} liveries", flush=True)
     for n, t in enumerate(sorted(want_tracks), 1):
         e = idx["tracks"][t]
-        dst = os.path.join(OUT, "tracks", e["location"] + ".lite.glb")
-        print(f"[track {n}/{len(want_tracks)}] {e['location']}", flush=True)
-        shrink(e["glb"], dst, 1024)
-    for n, c in enumerate(sorted(want_cars), 1):
-        livery, glb = c.split("|", 1)
-        dst = os.path.join(OUT, "cars", livery + ".lite.glb")
-        if shrink(glb, dst, 512):
-            print(f"[car {n}/{len(want_cars)}] {livery}", flush=True)
+        if shrink(e["glb"], os.path.join(OUT, "tracks", e["location"] + ".lite.glb"), 1024):
+            print(f"[track {n}/{len(want_tracks)}] {e['location']}", flush=True)
+    for n, (b, glb) in enumerate(sorted(want_bases.items()), 1):
+        if shrink(glb, os.path.join(OUT, "bases", b + ".lite.glb"), 512):
+            print(f"[base {n}/{len(want_bases)}] {b}", flush=True)
+    done = 0
+    for v in sorted(want_vehs):
+        done += make_livery(v, idx["vehicles"][v])
+    print(f"liveries written: {done}", flush=True)
 
 
 if __name__ == "__main__":

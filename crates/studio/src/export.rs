@@ -114,6 +114,8 @@ struct ShotCar {
     vehicle: String,
     model: Option<String>,
     model_transform: Option<Tf>,
+    livery: Option<String>,
+    default_livery: Option<String>,
     color: [f32; 3],
     nodes: Vec<String>,
     sharp_rims: Vec<String>,
@@ -160,6 +162,8 @@ pub struct ExportInput<'a> {
     pub track_model: Option<(String, Transform)>,
     /// car id -> (model file, model transform)
     pub car_models: std::collections::HashMap<u8, (String, Transform)>,
+    /// car id -> (livery.json, the base model's default livery.json) for game cars
+    pub liveries: std::collections::HashMap<u8, (String, Option<String>)>,
     pub rigs: std::collections::HashMap<u8, &'a crate::anim::Rig>,
     pub sun_dir: Vec3,
     pub repo: PathBuf,
@@ -278,6 +282,8 @@ pub fn export_and_render(
             vehicle: drv.map(|d| d.vehicle.clone()).unwrap_or_default(),
             model: model.map(|(f, _)| f.clone()),
             model_transform: model.map(|(_, t)| (*t).into()),
+            livery: input.liveries.get(id).map(|l| l.0.clone()),
+            default_livery: input.liveries.get(id).and_then(|l| l.1.clone()),
             color: [c.red, c.green, c.blue],
             nodes: rig
                 .map(|r| r.nodes.iter().map(|n| n.name.clone()).collect())
