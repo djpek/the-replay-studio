@@ -161,7 +161,12 @@ pub fn browser_ui(
     mut pending: ResMut<crate::Pending>,
     loaded: Option<Res<crate::Loaded>>,
     keys: Res<ButtonInput<KeyCode>>,
+    job: Res<crate::export::RenderJob>,
 ) {
+    // while Blender renders the studio unloads its scene: that isn't "no replay open"
+    if job.0.lock().map(|s| s.running).unwrap_or(false) {
+        return;
+    }
     let ctx = contexts.ctx_mut();
     if !b.scanning {
         rescan(&mut b);

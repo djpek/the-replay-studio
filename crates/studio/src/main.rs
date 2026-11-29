@@ -9,6 +9,7 @@
 
 mod anim;
 mod browser;
+mod cams;
 mod export;
 mod ground;
 mod path;
@@ -220,6 +221,8 @@ struct Loaded {
     track: Option<track::TrackModel>,
     /// Trackside camera spots for the TV camera.
     tv_spots: Vec<Vec3>,
+    /// car id -> its onboard cameras
+    onboards: cams::Onboards,
     /// Point on the track each TV spot looks across to.
     tv_targets: Vec<Vec3>,
     odo: anim::Odometers,
@@ -239,6 +242,8 @@ enum CamMode {
     Orbit,
     #[default]
     Tv,
+    /// Fixed to the car (cockpit, T-cam, bonnet, ...).
+    Onboard,
     /// Follow the keyframed camera path.
     Path,
 }
@@ -254,11 +259,34 @@ struct CamState {
     tv_spot: usize,
     /// FOV (degrees) for free / chase / orbit cameras; 0 = default 50.
     fov: f32,
+    /// Index into cams::ONBOARD.
+    onboard_view: u8,
+    /// Record cuts: while playing, every camera / car / view change adds a keyframe.
+    recording: bool,
+    rec_last: Option<(CamMode, Option<u8>, u8)>,
+}
+
+/// Keyframe for the camera that's on screen: live cameras (chase, orbit, TV,
+/// onboard) are stored as that camera, so the path keeps following the car.
+fn key_for(cam: &CamState, t: f32, tf: &Transform, fov: f32) -> path::Key {
+    let mut k = path::Key::new(t, tf, fov);
+    if let Some(car) = cam.car {
+        k.cam = match cam.mode {
+            CamMode::Chase => path::KeyCam::Chase { car },
+            CamMode::Orbit => path::KeyCam::Orbit { car, yaw: cam.yaw, pitch: cam.pitch, dist: cam.orbit_dist },
+            CamMode::Tv => path::KeyCam::Tv { car },
+            CamMode::Onboard => path::KeyCam::Onboard { car, view: cam.onboard_view },
+            CamMode::Free | CamMode::Path => path::KeyCam::Free,
+        };
+    }
+    k
 }
 
 #[derive(Resource, Default)]
 struct UiFlags {
     names: bool,
+    /// curve editor window
+    curves: bool,
     egui_pointer: bool,
     egui_keyboard: bool,
     error: Option<String>,
@@ -488,6 +516,8 @@ pub struct LmuAssets {
     /// car model -> height of the game's reference point above the road
     /// (models/lmu/ride_height.json, from tools/ride_heights_all.py)
     pub ride: std::collections::HashMap<String, f32>,
+    /// car model -> the game's onboard cameras (models/lmu/cams.json)
+    pub cams: std::collections::HashMap<String, cams::CarCams>,
 }
 
 #[derive(serde::Deserialize, Clone)]
@@ -568,6 +598,10 @@ impl LmuAssets {
                     vehicles: i.vehicles,
                     scenes: default(),
                     ride,
+                    cams: std::fs::read_to_string(models_dir().join("lmu/cams.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok())
+                        .unwrap_or_default(),
                 }
             }
             Ok(Err(e)) => {
@@ -1165,6 +1199,16 @@ fn load_pending(
         .unwrap_or_default();
     let odo = anim::Odometers::build(&replay);
     cam_path.load_for(&path, repo_dir().join("paths"));
+    let mut onboards = cams::Onboards::new();
+    for id in replay.cars.keys() {
+        let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
+        if let Some(v) = lmu.vehicle(vehicle) {
+            if let Some(c) = lmu.cams.get(&v.car) {
+                let ride = lmu.ride.get(&v.car).copied().unwrap_or(0.35);
+                onboards.insert(*id, cams::convert(c, ride));
+            }
+        }
+    }
     commands.insert_resource(Loaded {
         name,
         path: path.clone(),
@@ -1172,6 +1216,7 @@ fn load_pending(
         track,
         tv_spots,
         tv_targets,
+        onboards,
         odo,
     });
 }
@@ -1380,11 +1425,31 @@ fn keyboard(
     if keys.just_pressed(KeyCode::Space) {
         playback.playing = !playback.playing;
     }
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     if keys.just_pressed(KeyCode::ArrowLeft) {
-        playback.t -= 5.0;
+        playback.t -= if shift { 1.0 } else { 5.0 };
     }
     if keys.just_pressed(KeyCode::ArrowRight) {
-        playback.t += 5.0;
+        playback.t += if shift { 1.0 } else { 5.0 };
+    }
+    // , and . step one frame (1/60 s) back / forward and pause
+    if keys.just_pressed(KeyCode::Comma) {
+        playback.playing = false;
+        playback.t -= 1.0 / 60.0;
+    }
+    if keys.just_pressed(KeyCode::Period) {
+        playback.playing = false;
+        playback.t += 1.0 / 60.0;
+    }
+    if keys.just_pressed(KeyCode::Home) {
+        if let Some(l) = &loaded {
+            playback.t = l.replay.start_time;
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyV) {
+        let n = loaded.as_ref().map_or(cams::ONBOARD.len(), |l| cams::view_names(&l.onboards, cam.car).len()).max(1);
+        cam.onboard_view = (cam.onboard_view + 1) % n as u8;
+        cam.mode = CamMode::Onboard;
     }
     if keys.just_pressed(KeyCode::BracketLeft) {
         playback.speed = (playback.speed * 0.5).max(1.0 / 16.0);
@@ -1397,6 +1462,7 @@ fn keyboard(
         (KeyCode::Digit2, CamMode::Chase),
         (KeyCode::Digit3, CamMode::Orbit),
         (KeyCode::Digit4, CamMode::Tv),
+        (KeyCode::Digit5, CamMode::Onboard),
     ] {
         if keys.just_pressed(k) {
             cam.mode = m;
@@ -1605,6 +1671,15 @@ fn camera_control(
             }
         }
         CamMode::Path => {}
+        CamMode::Onboard => {
+            if let (Some(car), Some(l)) = (cam.car, loaded.as_ref()) {
+                if let Some((p, r, f)) = cams::onboard(&l.replay, &l.odo, &l.onboards, car, cam.onboard_view, playback.t) {
+                    tf.translation = p;
+                    tf.rotation = r;
+                    fov = f.to_radians();
+                }
+            }
+        }
         CamMode::Tv => {
             if let (Some((p, _)), Some(l)) = (target, loaded.as_ref()) {
                 if !l.tv_spots.is_empty() {
@@ -1630,7 +1705,11 @@ fn camera_control(
         }
     }
     if cam.mode == CamMode::Path {
-        if let Some((p, r, f)) = cam_path.sample(playback.t) {
+        let pose = match loaded.as_ref() {
+            Some(l) => cams::path_pose(&cam_path, &l.replay, &l.odo, &l.tv_spots, &l.onboards, playback.t),
+            None => cam_path.sample(playback.t),
+        };
+        if let Some((p, r, f)) = pose {
             tf.translation = p;
             tf.rotation = r;
             fov = f.to_radians();
@@ -1668,7 +1747,12 @@ fn ui(
     mut export_settings: ResMut<export::ExportSettings>,
     job: Res<export::RenderJob>,
     mut export_req: ResMut<export::ExportRequest>,
+    proj_q: Query<&Projection, With<MainCam>>,
 ) {
+    let cur_fov = match proj_q.single() {
+        Ok(Projection::Perspective(pp)) => pp.fov.to_degrees(),
+        _ => 50.0,
+    };
     let ctx = contexts.ctx_mut();
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = egui::Color32::from_rgb(20, 24, 31);
@@ -1676,7 +1760,7 @@ fn ui(
     visuals.faint_bg_color = egui::Color32::from_rgb(34, 40, 50);
     visuals.extreme_bg_color = egui::Color32::from_rgb(15, 19, 25);
     visuals.code_bg_color = egui::Color32::from_rgb(28, 33, 42);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(83, 190, 239);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(34, 110, 150);
     visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(112, 208, 255));
     visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(28, 33, 42);
     visuals.widgets.noninteractive.bg_stroke =
@@ -1733,9 +1817,18 @@ fn ui(
     if !flags.egui_keyboard && !clean {
         if keys.just_pressed(KeyCode::KeyK) {
             if let Ok(tf) = cam_tf.single() {
-                let fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
-                cam_path.add(path::Key::new(playback.t, tf, fov));
+                let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard) {
+                    cur_fov
+                } else if cam.fov > 1.0 {
+                    cam.fov
+                } else {
+                    50.0
+                };
+                cam_path.add(key_for(&cam, playback.t, tf, fov));
             }
+        }
+        if keys.just_pressed(KeyCode::KeyG) {
+            flags.curves = !flags.curves;
         }
         if keys.just_pressed(KeyCode::KeyP) {
             toggle_preview(&mut cam, &mut playback, &cam_path);
@@ -1758,21 +1851,83 @@ fn ui(
             &mut export_settings,
             &job,
             &mut export_req,
+            cur_fov,
+            &mut flags.curves,
         );
+        curve_editor(ctx, &l, &mut playback, &mut cam, &mut cam_path, &mut flags.curves);
+        // Record cuts: each camera / car / view change while playing adds a key.
+        if cam.recording {
+            let now = (cam.mode, cam.car, cam.onboard_view);
+            if cam.mode != CamMode::Path && cam.rec_last != Some(now) {
+                if let Ok(tf) = cam_tf.single() {
+                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard) {
+                        cur_fov
+                    } else if cam.fov > 1.0 {
+                        cam.fov
+                    } else {
+                        50.0
+                    };
+                    let mut k = key_for(&cam, playback.t, tf, fov);
+                    k.ease = path::Ease::Hold;
+                    cam_path.add(k);
+                }
+                cam.rec_last = Some(now);
+            }
+            if !playback.playing && cam.rec_last.is_some() {
+                // stopping playback ends the recording
+                cam.recording = false;
+            }
+        }
     }
 
     if !clean {
         egui::TopBottomPanel::bottom("timeline").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                let (st, en) = (l.replay.start_time, l.replay.end_time);
+                let prev_key = cam_path.keys.iter().rev().find(|k| k.t < playback.t - 0.01).map(|k| k.t);
+                let next_key = cam_path.keys.iter().find(|k| k.t > playback.t + 0.01).map(|k| k.t);
+                let mut jump: Option<f32> = None;
+                if ui.small_button("⏮").on_hover_text("start  [Home]").clicked() {
+                    jump = Some(st);
+                }
+                if ui.add_enabled(prev_key.is_some(), egui::Button::new("◀ key").small()).on_hover_text("previous keyframe").clicked() {
+                    jump = prev_key;
+                }
+                if ui.small_button("-10s").clicked() {
+                    jump = Some(playback.t - 10.0);
+                }
+                if ui.small_button("-1s").on_hover_text("[Shift+Left]").clicked() {
+                    jump = Some(playback.t - 1.0);
+                }
+                if ui.small_button("◀|").on_hover_text("one frame back  [,]").clicked() {
+                    jump = Some(playback.t - 1.0 / 60.0);
+                    playback.playing = false;
+                }
                 if ui
                     .button(if playback.playing { "⏸" } else { "▶" })
                     .clicked()
                 {
                     playback.playing = !playback.playing;
                 }
+                if ui.small_button("|▶").on_hover_text("one frame forward  [.]").clicked() {
+                    jump = Some(playback.t + 1.0 / 60.0);
+                    playback.playing = false;
+                }
+                if ui.small_button("+1s").on_hover_text("[Shift+Right]").clicked() {
+                    jump = Some(playback.t + 1.0);
+                }
+                if ui.small_button("+10s").clicked() {
+                    jump = Some(playback.t + 10.0);
+                }
+                if ui.add_enabled(next_key.is_some(), egui::Button::new("key ▶").small()).on_hover_text("next keyframe").clicked() {
+                    jump = next_key;
+                }
+                if let Some(t) = jump {
+                    playback.t = t.clamp(st, en);
+                }
                 ui.label(fmt_time(playback.t - l.replay.start_time));
                 let (a, b) = (l.replay.start_time, l.replay.end_time);
-                ui.spacing_mut().slider_width = ui.available_width() - 330.0;
+                ui.spacing_mut().slider_width = (ui.available_width() - 330.0).max(120.0);
                 let resp = ui.add(egui::Slider::new(&mut playback.t, a..=b).show_value(false));
                 // Keyframe markers + path span under the slider.
                 let r = resp.rect;
@@ -1823,9 +1978,23 @@ fn ui(
                     (CamMode::Chase, "2 Chase"),
                     (CamMode::Orbit, "3 Orbit"),
                     (CamMode::Tv, "4 TV"),
+                    (CamMode::Onboard, "5 Onboard"),
                     (CamMode::Path, "P Path"),
                 ] {
                     ui.selectable_value(&mut cam.mode, m, label);
+                }
+                if cam.mode == CamMode::Onboard {
+                    let names = cams::view_names(&l.onboards, cam.car);
+                    egui::ComboBox::from_id_salt("onboard_view")
+                        .selected_text(names[cam.onboard_view as usize % names.len()].clone())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for (i, v) in names.iter().enumerate() {
+                                ui.selectable_value(&mut cam.onboard_view, i as u8, v);
+                            }
+                        })
+                        .response
+                        .on_hover_text("V cycles the onboard views");
                 }
                 ui.separator();
                 let label = |id: u8| {
@@ -1907,49 +2076,262 @@ fn render_paused_overlay(ctx: &egui::Context, state: &export::JobState, job: &ex
         egui::Order::Foreground,
         egui::Id::new("render_pause_dim"),
     ))
-    .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(205));
+    .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(225));
+    // live preview: the newest finished frame (or the photo), reloaded when it changes
+    let tex = state.preview.as_ref().and_then(|p| preview_texture(ctx, p));
     egui::Area::new(egui::Id::new("render_paused_card"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_min_width(370.0);
-                ui.vertical_centered(|ui| {
+                let w = (screen.width() * 0.62).clamp(370.0, 1400.0);
+                ui.set_width(w);
+                ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("◉  VIEWPORT PAUSED WHILE RENDERING")
+                        egui::RichText::new("◉  RENDERING IN BLENDER")
                             .strong()
                             .color(egui::Color32::from_rgb(102, 207, 250)),
                     );
-                    ui.add_space(8.0);
-                    ui.heading("Your render is in progress");
                     ui.label(egui::RichText::new(state.stage.as_str()).weak());
                 });
-                ui.add_space(12.0);
-                let fraction = if state.total > 0 {
-                    state.done as f32 / state.total as f32
+                ui.add_space(6.0);
+                if let Some(t) = &tex {
+                    let sz = t.size_vec2();
+                    let h = (w * sz.y / sz.x).min(screen.height() * 0.62);
+                    ui.add(egui::Image::new((t.id(), egui::vec2(h * sz.x / sz.y, h))));
+                    ui.label(egui::RichText::new("last finished frame").small().weak());
                 } else {
-                    0.0
+                    ui.add_space(30.0);
+                    ui.vertical_centered(|ui| ui.label(egui::RichText::new("preview appears when the first frame is done").weak()));
+                    ui.add_space(30.0);
+                }
+                ui.add_space(8.0);
+                // progress counts samples inside the current frame too
+                let (sn, sm) = state.sample.unwrap_or((0, 1));
+                let within = if state.stage == "rendering" || state.done > 0 { sn as f32 / sm.max(1) as f32 } else { 0.0 };
+                let total = state.total.max(1) as f32;
+                let fraction = ((state.done as f32 + within) / total).clamp(0.0, 1.0);
+                let text = match state.sample {
+                    Some((n, m)) => format!("frame {}/{}  ·  sample {n}/{m}", (state.done + 1).min(state.total), state.total),
+                    None => format!("{}/{} frames", state.done, state.total),
                 };
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(370.0)
-                        .text(format!("{}/{} frames", state.done, state.total)),
-                );
+                ui.add(egui::ProgressBar::new(fraction).desired_width(w).text(text));
                 ui.horizontal(|ui| {
                     if let Some(started) = state.started {
-                        ui.label(format!(
-                            "Elapsed {}",
-                            fmt_dur(started.elapsed().as_secs_f32())
-                        ));
+                        let el = started.elapsed().as_secs_f32();
+                        let left = if fraction > 0.01 { format!("  ·  ~{} left", fmt_dur(el / fraction * (1.0 - fraction))) } else { String::new() };
+                        ui.label(format!("Elapsed {}{left}", fmt_dur(el)));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("⏹ Cancel render").clicked() {
+                        let label = if state.cancel { "⏳ Cancelling…" } else { "⏹ Cancel render" };
+                        if ui.add_enabled(!state.cancel, egui::Button::new(label)).clicked() {
                             job.0.lock().unwrap().cancel = true;
                         }
                     });
                 });
             });
         });
+    // keep the overlay ticking while Blender works
+    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+}
+
+/// Load (and cache) a preview PNG as an egui texture, reloading when the file changes.
+fn preview_texture(ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new("render_preview_tex");
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let cached: Option<(PathBuf, std::time::SystemTime, egui::TextureHandle)> = ctx.data(|d| d.get_temp(id));
+    if let Some((p, t, h)) = &cached {
+        if p == path && *t == mtime {
+            return Some(h.clone());
+        }
+    }
+    let img = image::open(path).ok()?;
+    let img = if img.width() > 1280 { img.thumbnail(1280, 1280) } else { img };
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    let h = match cached {
+        Some((_, _, mut h)) => {
+            h.set(color, egui::TextureOptions::LINEAR);
+            h
+        }
+        None => ctx.load_texture("render_preview", color, egui::TextureOptions::LINEAR),
+    };
+    ctx.data_mut(|d| d.insert_temp(id, (path.to_path_buf(), mtime, h.clone())));
+    Some(h)
+}
+
+fn curve_editor(
+    ctx: &egui::Context,
+    l: &Loaded,
+    playback: &mut Playback,
+    cam: &mut CamState,
+    cam_path: &mut path::CamPath,
+    open: &mut bool,
+) {
+    if !*open {
+        return;
+    }
+    let mut keep = true;
+    egui::Window::new("📈 Curve editor")
+        .open(&mut keep)
+        .default_size([760.0, 340.0])
+        .resizable(true)
+        .show(ctx, |ui| {
+            let Some((k0, k1)) = cam_path.span() else {
+                ui.label("Add keyframes (K) to edit their curves.");
+                return;
+            };
+            let pad = ((k1 - k0) * 0.08).max(1.0);
+            let (t0, t1) = (k0 - pad, k1 + pad);
+            ui.horizontal(|ui| {
+                if let Some(i) = cam_path.selected.filter(|&i| i < cam_path.keys.len()) {
+                    ui.label(format!("Key {}  ·  {}", i + 1, cam_path.keys[i].cam.label()));
+                    let mut e = cam_path.keys[i].ease;
+                    egui::ComboBox::from_id_salt("curve_ease").selected_text(e.label()).show_ui(ui, |ui| {
+                        for x in path::Ease::ALL {
+                            ui.selectable_value(&mut e, x, x.label());
+                        }
+                    });
+                    if e != cam_path.keys[i].ease {
+                        cam_path.keys[i].ease = e;
+                        cam_path.save();
+                    }
+                    let mut fov = cam_path.keys[i].fov;
+                    if ui.add(egui::DragValue::new(&mut fov).range(5.0..=100.0).speed(0.2).suffix("°")).changed() {
+                        cam_path.keys[i].fov = fov;
+                        cam_path.save();
+                    }
+                    if ui.small_button("↺").on_hover_text("reset FOV 50° and Smooth").clicked() {
+                        cam_path.keys[i].fov = 50.0;
+                        cam_path.keys[i].ease = path::Ease::Smooth;
+                        cam_path.save();
+                    }
+                } else {
+                    ui.label(egui::RichText::new("Click a key to select it. Drag keys: left/right retimes, up/down changes FOV.").weak());
+                }
+            });
+            let size = egui::vec2(ui.available_width(), ui.available_height().max(220.0));
+            let (rect, bg) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(16, 20, 26));
+            let fov_r = egui::Rect::from_min_max(rect.min + egui::vec2(36.0, 8.0), egui::pos2(rect.max.x - 8.0, rect.center().y - 6.0));
+            let spd_r = egui::Rect::from_min_max(egui::pos2(fov_r.min.x, rect.center().y + 10.0), rect.max - egui::vec2(8.0, 18.0));
+            let xt = |t: f32| fov_r.left() + (t - t0) / (t1 - t0) * fov_r.width();
+            let tx = |x: f32| t0 + (x - fov_r.left()) / fov_r.width() * (t1 - t0);
+            let (f_lo, f_hi) = (5.0f32, 100.0f32);
+            let yf = |f: f32| fov_r.bottom() - (f - f_lo) / (f_hi - f_lo) * fov_r.height();
+            let fy = |y: f32| f_lo + (fov_r.bottom() - y) / fov_r.height() * (f_hi - f_lo);
+            let grid = egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 46, 56));
+            for f in [10.0, 30.0, 50.0, 70.0, 90.0] {
+                painter.line_segment([egui::pos2(fov_r.left(), yf(f)), egui::pos2(fov_r.right(), yf(f))], grid);
+                painter.text(egui::pos2(rect.left() + 4.0, yf(f)), egui::Align2::LEFT_CENTER, format!("{f:.0}°"), egui::FontId::monospace(10.0), egui::Color32::GRAY);
+            }
+            painter.text(egui::pos2(rect.left() + 4.0, spd_r.top()), egui::Align2::LEFT_TOP, "speed", egui::FontId::proportional(10.0), egui::Color32::GRAY);
+            // segments: live camera bands
+            for (i, k) in cam_path.keys.iter().enumerate() {
+                let end = cam_path.keys.get(i + 1).map_or(k1, |n| n.t);
+                if k.cam.is_live() && end > k.t {
+                    let band = egui::Rect::from_min_max(egui::pos2(xt(k.t), fov_r.bottom() + 1.0), egui::pos2(xt(end), fov_r.bottom() + 7.0));
+                    painter.rect_filled(band, 2.0, egui::Color32::from_rgb(40, 120, 170));
+                    painter.text(band.left_center() + egui::vec2(3.0, 0.0), egui::Align2::LEFT_CENTER, k.cam.label(), egui::FontId::proportional(9.0), egui::Color32::WHITE);
+                }
+            }
+            // sampled curves
+            let n = (fov_r.width() as usize / 3).clamp(40, 600);
+            let mut fov_pts = Vec::with_capacity(n);
+            let mut poses = Vec::with_capacity(n);
+            for j in 0..n {
+                let t = t0 + (t1 - t0) * j as f32 / (n - 1) as f32;
+                if let Some((p, _, f)) = cams::path_pose(cam_path, &l.replay, &l.odo, &l.tv_spots, &l.onboards, t) {
+                    fov_pts.push(egui::pos2(xt(t), yf(f.clamp(f_lo, f_hi))));
+                    poses.push((t, p));
+                }
+            }
+            painter.add(egui::Shape::line(fov_pts, egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 200, 60))));
+            // camera speed; jumps faster than 150 m/s are cuts and break the line
+            let speeds: Vec<(f32, f32)> = poses.windows(2).map(|w| ((w[0].0 + w[1].0) * 0.5, w[0].1.distance(w[1].1) / (w[1].0 - w[0].0).max(1e-4))).collect();
+            let mut sorted: Vec<f32> = speeds.iter().map(|s| s.1).filter(|v| *v < 150.0).collect();
+            sorted.sort_by(f32::total_cmp);
+            let vmax = sorted.get(sorted.len().saturating_sub(1).min(sorted.len() * 97 / 100)).copied().unwrap_or(1.0).max(1.0) * 1.1;
+            painter.line_segment([spd_r.left_bottom(), spd_r.right_bottom()], grid);
+            let mut run: Vec<egui::Pos2> = Vec::new();
+            for (t, v) in &speeds {
+                if *v >= 150.0 {
+                    if run.len() > 1 {
+                        painter.add(egui::Shape::line(std::mem::take(&mut run), egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 210, 255))));
+                    }
+                    run.clear();
+                    painter.line_segment([egui::pos2(xt(*t), spd_r.top()), egui::pos2(xt(*t), spd_r.bottom())], egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 90, 110)));
+                    continue;
+                }
+                run.push(egui::pos2(xt(*t), spd_r.bottom() - (v.min(vmax) / vmax) * spd_r.height()));
+            }
+            if run.len() > 1 {
+                painter.add(egui::Shape::line(run, egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 210, 255))));
+            }
+            painter.text(spd_r.right_top(), egui::Align2::RIGHT_TOP, format!("{:.0} km/h", vmax * 3.6), egui::FontId::proportional(10.0), egui::Color32::GRAY);
+            // playhead
+            let px = xt(playback.t);
+            if rect.x_range().contains(px) {
+                painter.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 80, 80)));
+            }
+            // time labels
+            for j in 0..=4 {
+                let t = t0 + (t1 - t0) * j as f32 / 4.0;
+                painter.text(egui::pos2(xt(t), rect.bottom() - 2.0), egui::Align2::CENTER_BOTTOM, fmt_time(t - l.replay.start_time), egui::FontId::monospace(10.0), egui::Color32::GRAY);
+            }
+            // draggable keys
+            let mut changed = false;
+            let mut hit_key = false;
+            for i in 0..cam_path.keys.len() {
+                let k = cam_path.keys[i];
+                let c = egui::pos2(xt(k.t), yf(k.fov.clamp(f_lo, f_hi)));
+                let id = ui.id().with(("curve_key", i));
+                let resp = ui.interact(egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0)), id, egui::Sense::click_and_drag());
+                if resp.clicked() || resp.drag_started() {
+                    cam_path.selected = Some(i);
+                    playback.t = k.t;
+                    playback.playing = false;
+                    hit_key = true;
+                }
+                if resp.dragged() {
+                    let p = resp.interact_pointer_pos().unwrap_or(c);
+                    let prev = if i > 0 { cam_path.keys[i - 1].t + 0.05 } else { f32::MIN };
+                    let next = cam_path.keys.get(i + 1).map_or(f32::MAX, |n| n.t - 0.05);
+                    cam_path.keys[i].t = tx(p.x).clamp(prev, next).clamp(l.replay.start_time, l.replay.end_time);
+                    cam_path.keys[i].fov = fy(p.y).clamp(f_lo, f_hi);
+                    playback.t = cam_path.keys[i].t;
+                    changed = true;
+                    hit_key = true;
+                }
+                if resp.drag_stopped() {
+                    cam_path.save();
+                }
+                let sel = cam_path.selected == Some(i);
+                let col = if sel { egui::Color32::from_rgb(0, 200, 255) } else if k.cam.is_live() { egui::Color32::from_rgb(120, 210, 255) } else { egui::Color32::from_rgb(255, 200, 60) };
+                let d = if resp.hovered() || sel { 7.0 } else { 5.5 };
+                painter.add(egui::Shape::convex_polygon(
+                    vec![c + egui::vec2(0.0, -d), c + egui::vec2(d, 0.0), c + egui::vec2(0.0, d), c + egui::vec2(-d, 0.0)],
+                    col,
+                    egui::Stroke::new(1.0, egui::Color32::BLACK),
+                ));
+                resp.on_hover_text(format!("key {} · {} · {:.0}° · {}", i + 1, k.cam.label(), k.fov, k.ease.label()));
+            }
+            if changed {
+                cam.mode = CamMode::Path;
+            }
+            // click / drag on empty space scrubs the playhead
+            if !hit_key && (bg.clicked() || bg.dragged()) {
+                if let Some(p) = bg.interact_pointer_pos() {
+                    playback.t = tx(p.x).clamp(l.replay.start_time, l.replay.end_time);
+                    playback.playing = false;
+                }
+            }
+        });
+    if !keep {
+        *open = false;
+    }
 }
 
 fn toggle_preview(cam: &mut CamState, playback: &mut Playback, path: &path::CamPath) {
@@ -1970,6 +2352,29 @@ fn go_to_key(
     cam_tf: &mut Query<&mut Transform, With<MainCam>>,
 ) {
     cam.mode = CamMode::Free;
+    match k.cam {
+        path::KeyCam::Free => {}
+        path::KeyCam::Chase { car } => {
+            cam.mode = CamMode::Chase;
+            cam.car = Some(car);
+        }
+        path::KeyCam::Orbit { car, yaw, pitch, dist } => {
+            cam.mode = CamMode::Orbit;
+            cam.car = Some(car);
+            cam.yaw = yaw;
+            cam.pitch = pitch;
+            cam.orbit_dist = dist;
+        }
+        path::KeyCam::Tv { car } => {
+            cam.mode = CamMode::Tv;
+            cam.car = Some(car);
+        }
+        path::KeyCam::Onboard { car, view } => {
+            cam.mode = CamMode::Onboard;
+            cam.car = Some(car);
+            cam.onboard_view = view;
+        }
+    }
     cam.fov = k.fov;
     playback.t = k.t;
     playback.playing = false;
@@ -1990,6 +2395,8 @@ fn path_panel(
     settings: &mut export::ExportSettings,
     job: &export::RenderJob,
     export_req: &mut export::ExportRequest,
+    cur_fov: f32,
+    curves_open: &mut bool,
 ) {
     egui::SidePanel::right("path_panel").default_width(360.0).resizable(true).show(ctx, |ui| {
         egui::Frame::group(ui.style())
@@ -2000,13 +2407,14 @@ fn path_panel(
             .show(ui, |ui| {
         ui.add_space(2.0);
         ui.heading("🎥 Camera path");
-        ui.label(egui::RichText::new("Fly the free camera (1), pause where you want a shot, press K. Repeat, then P to preview.").small().weak());
+        ui.label(egui::RichText::new("Pick a camera (1 free, 2 chase, 3 orbit, 4 TV, 5 onboard), pause where you want a shot, press K. Live cameras keep following the car until the next key. P previews, G opens the curve editor.").small().weak());
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("➕ Keyframe  [K]").clicked() {
+            if ui.button("➕ Keyframe  [K]").on_hover_text("keyframe the camera on screen; chase / orbit / TV / onboard keep following the car").clicked() {
                 if let Ok(tf) = cam_tf.single() {
                     let fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
-                    cam_path.add(path::Key::new(playback.t, tf, fov));
+                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard) { cur_fov } else { fov };
+                    cam_path.add(key_for(cam, playback.t, tf, fov));
                 }
             }
             let previewing = cam.mode == CamMode::Path;
@@ -2015,6 +2423,23 @@ fn path_panel(
                 .clicked()
             {
                 toggle_preview(cam, playback, cam_path);
+            }
+        });
+        ui.horizontal(|ui| {
+            let rec = cam.recording;
+            if ui
+                .add(egui::Button::new(if rec { "⏺ Recording cuts…" } else { "⏺ Record cuts" }).selected(rec))
+                .on_hover_text("play the replay and switch cameras / cars / onboard views: every switch becomes a keyframe")
+                .clicked()
+            {
+                cam.recording = !rec;
+                cam.rec_last = None;
+                if cam.recording {
+                    playback.playing = true;
+                }
+            }
+            if ui.add(egui::Button::new("📈 Curves  [G]").selected(*curves_open)).clicked() {
+                *curves_open = !*curves_open;
             }
         });
         ui.horizontal(|ui| {
@@ -2048,6 +2473,25 @@ fn path_panel(
                         retime = true;
                     }
                     ui.label(format!("{:.0}°", cam_path.keys[i].fov));
+                    let k = cam_path.keys[i];
+                    let tag = match k.cam {
+                        path::KeyCam::Onboard { car, view } => {
+                            let names = cams::view_names(&l.onboards, Some(car));
+                            names[view as usize % names.len()].clone()
+                        }
+                        c => c.label().to_string(),
+                    };
+                    let car_no = match k.cam {
+                        path::KeyCam::Chase { car } | path::KeyCam::Tv { car } | path::KeyCam::Orbit { car, .. } | path::KeyCam::Onboard { car, .. } => {
+                            l.replay.driver(car).map(|d| format!(" #{}", d.number)).unwrap_or_default()
+                        }
+                        path::KeyCam::Free => String::new(),
+                    };
+                    ui.label(egui::RichText::new(format!("{tag}{car_no}")).small().color(if k.cam.is_live() {
+                        egui::Color32::from_rgb(120, 210, 255)
+                    } else {
+                        egui::Color32::GRAY
+                    }));
                     if ui.small_button("⟳").on_hover_text("set to current camera").clicked() {
                         set = Some(i);
                     }
@@ -2066,7 +2510,9 @@ fn path_panel(
             if let Ok(tf) = cam_tf.single() {
                 let fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
                 let t = cam_path.keys[i].t;
-                cam_path.keys[i] = path::Key::new(t, tf, fov);
+                let ease = cam_path.keys[i].ease;
+                cam_path.keys[i] = key_for(cam, t, tf, fov);
+                cam_path.keys[i].ease = ease;
                 cam_path.save();
             }
         }
@@ -2083,6 +2529,23 @@ fn path_panel(
                 }
                 if ui.small_button("↺").on_hover_text("reset selected FOV to 50°").clicked() {
                     cam_path.keys[i].fov = 50.0;
+                    cam_path.save();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Move to next key");
+                let mut e = cam_path.keys[i].ease;
+                egui::ComboBox::from_id_salt("ease_sel").selected_text(e.label()).show_ui(ui, |ui| {
+                    for x in path::Ease::ALL {
+                        ui.selectable_value(&mut e, x, x.label());
+                    }
+                });
+                if e != cam_path.keys[i].ease {
+                    cam_path.keys[i].ease = e;
+                    cam_path.save();
+                }
+                if ui.small_button("↺").on_hover_text("reset to Smooth").clicked() {
+                    cam_path.keys[i].ease = path::Ease::Smooth;
                     cam_path.save();
                 }
             });
@@ -2110,6 +2573,23 @@ fn path_panel(
             .corner_radius(egui::CornerRadius::same(16))
             .show(ui, |ui| {
         ui.heading("🎬 Render (Blender)");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut settings.photo_tab, false, "🎬 Video");
+            ui.selectable_value(&mut settings.photo_tab, true, "📷 Photo");
+        });
+        ui.add_space(4.0);
+        if settings.photo_tab {
+            photo_settings_ui(ui, &mut settings.photo);
+            let state = job.0.lock().unwrap().clone();
+            ui.add_enabled_ui(!state.running, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("📷 Render photo of this view").clicked() {
+                        export_req.1 = Some(settings.photo.engine);
+                    }
+                });
+            });
+        }
+        if !settings.photo_tab {
         egui::Grid::new("export_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label("Resolution");
             ui.horizontal(|ui| {
@@ -2176,6 +2656,23 @@ fn path_panel(
                 }
             });
             ui.end_row();
+            ui.label("Exposure");
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut settings.exposure, -4.0..=4.0).step_by(0.1).suffix(" EV"));
+                if ui.small_button("↺").clicked() {
+                    settings.exposure = 0.0;
+                }
+            });
+            ui.end_row();
+            ui.label("Sun");
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut settings.sun_exposure, 0.0..=14.0).step_by(0.1).suffix(" EV"))
+                    .on_hover_text("sun lamp exposure (Blender light normalisation off)");
+                if ui.small_button("↺").clicked() {
+                    settings.sun_exposure = 9.5;
+                }
+            });
+            ui.end_row();
             ui.label("Cars within");
             ui.add(egui::Slider::new(&mut settings.car_radius, 100.0..=3000.0).suffix(" m"));
             ui.end_row();
@@ -2196,17 +2693,8 @@ fn path_panel(
                 export_req.0 = true;
             }
         });
-        ui.add_enabled_ui(!state.running, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("📷 Photo of this view:");
-                if ui.button("EEVEE").on_hover_text("fast, a few seconds").clicked() {
-                    export_req.1 = Some(export::Engine::Eevee);
-                }
-                if ui.button("Cycles").on_hover_text("path traced, best quality, slower").clicked() {
-                    export_req.1 = Some(export::Engine::Cycles);
-                }
-            });
-        });
+        }
+        let state = job.0.lock().unwrap().clone();
         if state.running || state.out_dir.is_some() {
             ui.separator();
             let frac = if state.total > 0 { state.done as f32 / state.total as f32 } else { 0.0 };
@@ -2247,6 +2735,96 @@ fn path_panel(
     });
 }
 
+/// Photo tab: its own resolution, renderer, samples, aperture and focus,
+/// each with a reset button.
+fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
+    let d = export::PhotoSettings::default();
+    egui::Grid::new("photo_grid").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
+        ui.label("Resolution");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("photo_res")
+                .selected_text(format!("{}×{}", p.width, p.height))
+                .show_ui(ui, |ui| {
+                    for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160), (5120, 2880), (1080, 1350), (1080, 1920), (2160, 2160)] {
+                        if ui.selectable_label(p.width == w && p.height == h, format!("{w}×{h}")).clicked() {
+                            p.width = w;
+                            p.height = h;
+                        }
+                    }
+                });
+            ui.add(egui::DragValue::new(&mut p.width).range(64..=7680).speed(8));
+            ui.label("×");
+            ui.add(egui::DragValue::new(&mut p.height).range(64..=4320).speed(8));
+        });
+        if ui.small_button("↺").clicked() {
+            p.width = d.width;
+            p.height = d.height;
+        }
+        ui.end_row();
+        ui.label("Renderer");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut p.engine, export::Engine::Eevee, "EEVEE");
+            ui.selectable_value(&mut p.engine, export::Engine::Cycles, "Cycles");
+        });
+        if ui.small_button("↺").clicked() {
+            p.engine = d.engine;
+        }
+        ui.end_row();
+        ui.label("Samples");
+        match p.engine {
+            export::Engine::Eevee => ui.add(egui::Slider::new(&mut p.eevee_samples, 8..=1024).logarithmic(true)),
+            export::Engine::Cycles => ui.add(egui::Slider::new(&mut p.cycles_samples, 8..=4096).logarithmic(true)),
+        };
+        if ui.small_button("↺").clicked() {
+            p.eevee_samples = d.eevee_samples;
+            p.cycles_samples = d.cycles_samples;
+        }
+        ui.end_row();
+        if p.engine == export::Engine::Cycles {
+            ui.label("Denoiser");
+            ui.checkbox(&mut p.denoise, "OpenImageDenoise (GPU)");
+            if ui.small_button("↺").clicked() {
+                p.denoise = d.denoise;
+            }
+            ui.end_row();
+        }
+        ui.label("Aperture");
+        ui.horizontal(|ui| {
+            ui.label(format!("f/{:.1}", p.aperture_fstop));
+            ui.add(egui::Slider::new(&mut p.aperture_fstop, 0.7..=22.0).logarithmic(true).show_value(false));
+        });
+        if ui.small_button("↺").clicked() {
+            p.aperture_fstop = d.aperture_fstop;
+        }
+        ui.end_row();
+        ui.label("Focus");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut p.autofocus, "Auto");
+            if !p.autofocus {
+                ui.add(egui::Slider::new(&mut p.focus_distance, 1.0..=500.0).suffix(" m"));
+            }
+        });
+        if ui.small_button("↺").clicked() {
+            p.autofocus = d.autofocus;
+            p.focus_distance = d.focus_distance;
+        }
+        ui.end_row();
+        ui.label("Exposure");
+        ui.add(egui::Slider::new(&mut p.exposure, -4.0..=4.0).step_by(0.1).suffix(" EV"));
+        if ui.small_button("↺").clicked() {
+            p.exposure = d.exposure;
+        }
+        ui.end_row();
+        ui.label("Sun");
+        ui.add(egui::Slider::new(&mut p.sun_exposure, 0.0..=14.0).step_by(0.1).suffix(" EV"))
+            .on_hover_text("sun lamp exposure (Blender light normalisation off)");
+        if ui.small_button("↺").clicked() {
+            p.sun_exposure = d.sun_exposure;
+        }
+        ui.end_row();
+    });
+}
+
 fn fmt_dur(secs: f32) -> String {
     let s = secs.max(0.0) as u32;
     if s >= 3600 {
@@ -2280,9 +2858,7 @@ fn run_export(
     req.0 = false;
     let mut settings = settings.clone();
     let still = photo.and_then(|engine| {
-        settings.engine = engine;
-        // the camera is held still for a photo, so blur would smear the car
-        settings.motion_blur = false;
+        settings = settings.for_photo(engine);
         let (g, proj) = cam_q.single().ok()?;
         let fov = match proj {
             Projection::Perspective(p) => p.fov.to_degrees(),
@@ -2319,11 +2895,13 @@ fn run_export(
             models.insert(*id, m);
         }
     }
+    let camera_at = |t: f32| cams::path_pose(&cam_path, &l.replay, &l.odo, &l.tv_spots, &l.onboards, t);
     let input = export::ExportInput {
         replay: &l.replay,
         replay_name: &l.name,
         odo: &l.odo,
         path: &cam_path,
+        camera_at: &camera_at,
         track: l.track.as_ref(),
         track_model: lmu
             .track(&l.replay.track)

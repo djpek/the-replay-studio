@@ -312,6 +312,12 @@ pub fn rig_models(
 /// its suspension (the replay only records the chassis pose on the road).
 /// Returned as a car-space rotation to apply after the replay rotation.
 pub fn body_tilt(car: &vcr::CarTrack, odo: &Odometers, t: f32) -> Quat {
+    // The replay rotation already carries the body's pitch and roll (about
+    // +-1 to 3 degrees from the game's physics); adding our own on top made
+    // cars lean twice as much. Off unless asked for.
+    if std::env::var("LMU_EXTRA_TILT").is_err() {
+        return Quat::IDENTITY;
+    }
     let h = 0.15;
     let (v0, _) = motion(car, odo, t - h);
     let (v1, _) = motion(car, odo, t + h);

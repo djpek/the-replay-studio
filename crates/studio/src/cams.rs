@@ -1,0 +1,264 @@
+//! Live cameras that follow a car, worked out from replay time alone so the
+//! same shot comes out in the viewport, in path previews and in exports.
+
+use crate::anim;
+use crate::path::KeyCam;
+use crate::track::{rot_to_bevy, to_bevy};
+use bevy::prelude::*;
+
+/// Onboard views: name, eye position in the car's frame (nose +Z, up +Y,
+/// left +X, origin at the replay reference point ~0.35 m above the road),
+/// where it looks (car frame), vertical FOV.
+pub const ONBOARD: [(&str, [f32; 3], [f32; 3], f32); 7] = [
+    ("Cockpit", [0.3, 0.74, -0.3], [0.0, -0.05, 1.0], 64.0),
+    ("T-cam", [0.0, 0.92, -0.55], [0.0, -0.08, 1.0], 58.0),
+    ("Bonnet", [0.0, 0.55, 1.0], [0.0, -0.04, 1.0], 58.0),
+    ("Front wing", [0.0, -0.12, 2.2], [0.0, 0.0, 1.0], 62.0),
+    ("Rear wing (back)", [0.0, 0.8, -2.3], [0.0, -0.1, -1.0], 60.0),
+    ("Side pod", [1.12, 0.05, 0.55], [-0.08, 0.0, 1.0], 62.0),
+    ("Rear wheel (back)", [1.1, 0.0, -1.2], [-0.1, 0.02, -1.0], 62.0),
+];
+
+/// A car's onboard cameras from the game (tools/index_cams.py -> models/lmu/cams.json).
+#[derive(serde::Deserialize, Clone)]
+pub struct CamView {
+    pub id: String,
+    pub name: String,
+    pub pos: [f32; 3],
+    pub ori: [f32; 3],
+    pub fov: f32,
+}
+
+#[derive(serde::Deserialize, Clone)]
+pub struct CarCams {
+    pub eye: [f32; 3],
+    pub views: Vec<CamView>,
+}
+
+/// An onboard camera in our car frame (nose +Z, left +X, up +Y).
+#[derive(Clone)]
+pub struct OnboardView {
+    pub name: String,
+    pub eye: Vec3,
+    pub look: Quat,
+    pub fov: f32,
+}
+
+/// Per car id: its onboard cameras.
+pub type Onboards = std::collections::HashMap<u8, Vec<OnboardView>>;
+
+/// The game's cameras in our frame. rFactor's car frame is x = left, y = up,
+/// z = backwards, camera offsets relative to the driver's eyepoint, which is
+/// measured from the road; our cars sit `ride` above the road.
+pub fn convert(c: &CarCams, ride: f32) -> Vec<OnboardView> {
+    let mut v: Vec<&CamView> = c.views.iter().filter(|v| v.id != "TVCOCKPIT").collect();
+    v.sort_by_key(|v| match v.id.as_str() {
+        "COCKPIT" => 0,
+        "NOSECAM" => 1,
+        _ => 2,
+    });
+    v.iter()
+        .map(|cv| {
+            let rf = Vec3::from_array(c.eye) + Vec3::from_array(cv.pos);
+            let name = match cv.id.as_str() {
+                "COCKPIT" => "Cockpit".to_string(),
+                "NOSECAM" => "Nose / bonnet".to_string(),
+                _ => {
+                    let mut n = cv.name.clone();
+                    if let Some(f) = n.get_mut(0..1) {
+                        f.make_ascii_uppercase();
+                    }
+                    n
+                }
+            };
+            OnboardView {
+                name,
+                eye: Vec3::new(rf.x, rf.y - ride, -rf.z),
+                look: Quat::from_rotation_y(-cv.ori[1]) * Quat::from_rotation_x(-cv.ori[0]) * Quat::from_rotation_z(cv.ori[2]),
+                fov: cv.fov.clamp(20.0, 90.0),
+            }
+        })
+        .collect()
+}
+
+/// Generic views for cars without camera data.
+pub fn generic_views() -> Vec<OnboardView> {
+    ONBOARD
+        .iter()
+        .map(|(n, eye, look, fov)| {
+            let d = Vec3::from_array(*look).normalize();
+            OnboardView {
+                name: n.to_string(),
+                eye: Vec3::from_array(*eye),
+                look: Quat::from_rotation_arc(Vec3::Z, d),
+                fov: *fov,
+            }
+        })
+        .collect()
+}
+
+/// Names of a car's onboard views (generic ones when the car has no data).
+pub fn view_names(onb: &Onboards, id: Option<u8>) -> Vec<String> {
+    match id.and_then(|i| onb.get(&i)) {
+        Some(v) if !v.is_empty() => v.iter().map(|x| x.name.clone()).collect(),
+        _ => ONBOARD.iter().map(|x| x.0.to_string()).collect(),
+    }
+}
+
+/// Car position and rotation (with body tilt) at time `t`.
+pub fn car_pose(replay: &vcr::Replay, odo: &anim::Odometers, id: u8, t: f32) -> Option<(Vec3, Quat)> {
+    let car = replay.cars.get(&id)?;
+    let s = car.state_at(t)?;
+    Some((to_bevy(s.pos), rot_to_bevy(s.rot) * anim::body_tilt(car, odo, t)))
+}
+
+/// Behind the car, heading and height averaged over the last ~0.5 s.
+pub fn chase(replay: &vcr::Replay, odo: &anim::Odometers, id: u8, t: f32) -> Option<(Vec3, Quat)> {
+    let (p, r) = car_pose(replay, odo, id, t)?;
+    let mut fwd = Vec3::ZERO;
+    let mut y = 0.0;
+    let mut n = 0.0;
+    for i in 0..12 {
+        let ti = t - i as f32 * 0.04;
+        if let Some((pi, ri)) = car_pose(replay, odo, id, ti) {
+            let w = 1.0 - i as f32 / 12.0;
+            fwd += (ri * Vec3::Z).with_y(0.0).normalize_or_zero() * w;
+            y += pi.y * w;
+            n += w;
+        }
+    }
+    let fwd = if fwd.length_squared() > 1e-6 {
+        fwd.normalize()
+    } else {
+        (r * Vec3::Z).with_y(0.0).normalize_or(Vec3::Z)
+    };
+    let base = p.with_y(if n > 0.0 { y / n } else { p.y });
+    let tf = Transform::from_translation(base - fwd * 9.5 + Vec3::Y * 3.0)
+        .looking_at(base + Vec3::Y * 1.0 + fwd * 4.0, Vec3::Y);
+    Some((tf.translation, tf.rotation))
+}
+
+pub fn orbit(
+    replay: &vcr::Replay,
+    odo: &anim::Odometers,
+    id: u8,
+    t: f32,
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+) -> Option<(Vec3, Quat)> {
+    let (p, _) = car_pose(replay, odo, id, t)?;
+    let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch.min(-0.05), 0.0);
+    let tf = Transform::from_translation(p + Vec3::Y * 0.8 + rot * Vec3::Z * dist)
+        .looking_at(p + Vec3::Y * 0.8, Vec3::Y);
+    Some((tf.translation, tf.rotation))
+}
+
+/// Camera fixed to the car: the game's own onboard cameras when known.
+pub fn onboard(
+    replay: &vcr::Replay,
+    odo: &anim::Odometers,
+    onb: &Onboards,
+    id: u8,
+    view: u8,
+    t: f32,
+) -> Option<(Vec3, Quat, f32)> {
+    let (p, r) = car_pose(replay, odo, id, t)?;
+    let generic;
+    let views = match onb.get(&id) {
+        Some(v) if !v.is_empty() => v,
+        _ => {
+            generic = generic_views();
+            &generic
+        }
+    };
+    let v = &views[view as usize % views.len()];
+    let dir = r * (v.look * Vec3::Z);
+    let up = r * (v.look * Vec3::Y);
+    let tf = Transform::from_translation(p + r * v.eye).looking_to(dir, up);
+    Some((tf.translation, tf.rotation, v.fov))
+}
+
+fn nearest(spots: &[Vec3], p: Vec3) -> usize {
+    spots
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p)))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+/// Trackside TV camera: starts on the spot nearest the car at `start`, stays
+/// on a spot until the car is 140 m past it, then cuts to the nearest one.
+/// Zooms so the car fills a similar share of the frame.
+pub fn tv(
+    replay: &vcr::Replay,
+    odo: &anim::Odometers,
+    spots: &[Vec3],
+    id: u8,
+    t: f32,
+    start: f32,
+) -> Option<(Vec3, Quat, f32)> {
+    let (p, _) = car_pose(replay, odo, id, t)?;
+    if spots.is_empty() {
+        return None;
+    }
+    let start = start.max(t - 600.0).min(t);
+    let mut tt = start;
+    let mut cur = car_pose(replay, odo, id, tt).map_or_else(|| nearest(spots, p), |(q, _)| nearest(spots, q));
+    while tt < t {
+        tt = (tt + 0.25).min(t);
+        if let Some((q, _)) = car_pose(replay, odo, id, tt) {
+            if spots[cur].distance(q) > 140.0 {
+                cur = nearest(spots, q);
+            }
+        }
+    }
+    let spot = spots[cur];
+    let tf = Transform::from_translation(spot).looking_at(p + Vec3::Y * 0.7, Vec3::Y);
+    let d = spot.distance(p).max(1.0);
+    let fov = (2.0 * (7.0 / d).atan()).clamp(4f32.to_radians(), 55f32.to_radians()).to_degrees();
+    Some((tf.translation, tf.rotation, fov))
+}
+
+/// Pose and FOV (degrees, None = use the key's) of a live keyframe camera.
+pub fn live(
+    cam: &KeyCam,
+    replay: &vcr::Replay,
+    odo: &anim::Odometers,
+    spots: &[Vec3],
+    onb: &Onboards,
+    t: f32,
+    start: f32,
+) -> Option<(Vec3, Quat, Option<f32>)> {
+    match *cam {
+        KeyCam::Free => None,
+        KeyCam::Chase { car } => chase(replay, odo, car, t).map(|(p, r)| (p, r, None)),
+        KeyCam::Orbit { car, yaw, pitch, dist } => {
+            orbit(replay, odo, car, t, yaw, pitch, dist).map(|(p, r)| (p, r, None))
+        }
+        KeyCam::Tv { car } => tv(replay, odo, spots, car, t, start).map(|(p, r, f)| (p, r, Some(f))),
+        KeyCam::Onboard { car, view } => onboard(replay, odo, onb, car, view, t).map(|(p, r, f)| (p, r, Some(f))),
+    }
+}
+
+/// Camera along a keyframed path: live keys film their camera until the
+/// next key; free keys are flown between smoothly.
+pub fn path_pose(
+    path: &crate::path::CamPath,
+    replay: &vcr::Replay,
+    odo: &anim::Odometers,
+    spots: &[Vec3],
+    onb: &Onboards,
+    t: f32,
+) -> Option<(Vec3, Quat, f32)> {
+    if let Some(i) = path.segment(t) {
+        let k = path.keys[i];
+        if k.cam.is_live() {
+            if let Some((p, r, f)) = live(&k.cam, replay, odo, spots, onb, t, k.t) {
+                return Some((p, r, f.unwrap_or(k.fov)));
+            }
+        }
+    }
+    path.sample(t)
+}

@@ -5,6 +5,60 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// What a keyframe films until the next keyframe. `Free` keys are fixed
+/// poses the path flies smoothly between; the others are live cameras that
+/// follow a car (a cut to that camera, like a TV director would make).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum KeyCam {
+    #[default]
+    Free,
+    Chase { car: u8 },
+    Orbit { car: u8, yaw: f32, pitch: f32, dist: f32 },
+    Tv { car: u8 },
+    Onboard { car: u8, view: u8 },
+}
+
+impl KeyCam {
+    pub fn is_live(&self) -> bool {
+        !matches!(self, KeyCam::Free)
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            KeyCam::Free => "free",
+            KeyCam::Chase { .. } => "chase",
+            KeyCam::Orbit { .. } => "orbit",
+            KeyCam::Tv { .. } => "TV",
+            KeyCam::Onboard { .. } => "onboard",
+        }
+    }
+}
+
+/// How the camera moves from this key to the next.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum Ease {
+    /// Smooth curve through the keys (keeps moving through middle keys).
+    #[default]
+    Smooth,
+    /// Constant speed, straight line.
+    Linear,
+    /// Slow out of this key and slow into the next (stops at each key).
+    EaseInOut,
+    /// Stay on this key, then jump to the next.
+    Hold,
+}
+
+impl Ease {
+    pub const ALL: [Ease; 4] = [Ease::Smooth, Ease::Linear, Ease::EaseInOut, Ease::Hold];
+    pub fn label(&self) -> &'static str {
+        match self {
+            Ease::Smooth => "Smooth",
+            Ease::Linear => "Linear",
+            Ease::EaseInOut => "Ease in/out",
+            Ease::Hold => "Hold",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Key {
     /// Replay (session) time in seconds.
@@ -14,6 +68,10 @@ pub struct Key {
     pub rot: [f32; 4],
     /// Vertical field of view, degrees.
     pub fov: f32,
+    #[serde(default)]
+    pub cam: KeyCam,
+    #[serde(default)]
+    pub ease: Ease,
 }
 
 impl Key {
@@ -23,6 +81,8 @@ impl Key {
             pos: tf.translation.to_array(),
             rot: tf.rotation.to_array(),
             fov: fov_deg,
+            cam: KeyCam::Free,
+            ease: Ease::Smooth,
         }
     }
     pub fn pos(&self) -> Vec3 {
@@ -78,6 +138,15 @@ impl CamPath {
         Some((self.keys.first()?.t, self.keys.last()?.t))
     }
 
+    /// Index of the key whose segment contains `t` (the last key at or before it).
+    pub fn segment(&self, t: f32) -> Option<usize> {
+        let first = self.keys.first()?;
+        if t < first.t {
+            return None;
+        }
+        Some(self.keys.partition_point(|x| x.t <= t).saturating_sub(1))
+    }
+
     /// Camera position, rotation and FOV (degrees) at replay time `t`.
     /// Positions follow a time-aware Catmull-Rom curve through the keys;
     /// rotations slerp with smoothed speed; FOV eases between keys.
@@ -95,6 +164,25 @@ impl CamPath {
         let (a, b) = (&k[i], &k[i + 1]);
         let dt = (b.t - a.t).max(1e-4);
         let u = ((t - a.t) / dt).clamp(0.0, 1.0);
+        match a.ease {
+            Ease::Hold => return Some((a.pos(), a.rot(), a.fov)),
+            Ease::Linear => {
+                let (ra, mut rb) = (a.rot(), b.rot());
+                if ra.dot(rb) < 0.0 {
+                    rb = -rb;
+                }
+                return Some((a.pos().lerp(b.pos(), u), ra.slerp(rb, u), a.fov + (b.fov - a.fov) * u));
+            }
+            Ease::EaseInOut => {
+                let s = u * u * (3.0 - 2.0 * u);
+                let (ra, mut rb) = (a.rot(), b.rot());
+                if ra.dot(rb) < 0.0 {
+                    rb = -rb;
+                }
+                return Some((a.pos().lerp(b.pos(), s), ra.slerp(rb, s), a.fov + (b.fov - a.fov) * s));
+            }
+            Ease::Smooth => {}
+        }
 
         // Tangents (units per second) from neighbouring keys.
         let tangent = |j: usize| -> Vec3 {
@@ -180,6 +268,8 @@ mod tests {
             pos: [x, 0.0, 0.0],
             rot: [0.0, 0.0, 0.0, 1.0],
             fov: 50.0,
+            cam: KeyCam::Free,
+            ease: Ease::Smooth,
         }
     }
 

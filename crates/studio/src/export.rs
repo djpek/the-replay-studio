@@ -41,10 +41,74 @@ pub struct ExportSettings {
     pub aperture_fstop: f32,
     pub autofocus: bool,
     pub focus_distance: f32,
+    /// Film exposure in stops (0 = as is).
+    pub exposure: f32,
+    /// Sun lamp exposure in stops, with Blender's light normalisation off
+    /// (9.5 looks right with the game sky).
+    pub sun_exposure: f32,
     /// Only cars that come within this distance of the camera are exported.
     pub car_radius: f32,
     /// Hide the generated track / track model (cars only, e.g. for testing).
     pub preview_frames: bool,
+    /// Photos keep their own settings, separate from videos.
+    pub photo: PhotoSettings,
+    /// Which tab the render panel shows (false = video, true = photo).
+    pub photo_tab: bool,
+}
+
+#[derive(Clone)]
+pub struct PhotoSettings {
+    pub width: u32,
+    pub height: u32,
+    pub engine: Engine,
+    pub eevee_samples: u32,
+    pub cycles_samples: u32,
+    pub denoise: bool,
+    pub aperture_fstop: f32,
+    pub autofocus: bool,
+    pub focus_distance: f32,
+    pub exposure: f32,
+    pub sun_exposure: f32,
+}
+
+impl Default for PhotoSettings {
+    fn default() -> Self {
+        Self {
+            width: 2560,
+            height: 1440,
+            engine: Engine::Cycles,
+            eevee_samples: 128,
+            cycles_samples: 185,
+            denoise: false,
+            aperture_fstop: 2.8,
+            autofocus: true,
+            focus_distance: 30.0,
+            exposure: 0.0,
+            sun_exposure: 9.5,
+        }
+    }
+}
+
+impl ExportSettings {
+    /// These settings with the photo ones swapped in.
+    pub fn for_photo(&self, engine: Engine) -> Self {
+        let p = &self.photo;
+        let mut s = self.clone();
+        s.width = p.width;
+        s.height = p.height;
+        s.engine = engine;
+        s.eevee_samples = p.eevee_samples;
+        s.cycles_samples = p.cycles_samples;
+        s.denoise = p.denoise;
+        s.aperture_fstop = p.aperture_fstop;
+        s.autofocus = p.autofocus;
+        s.focus_distance = p.focus_distance;
+        s.exposure = p.exposure;
+        s.sun_exposure = p.sun_exposure;
+        // the camera is held still for a photo, so blur would smear the car
+        s.motion_blur = false;
+        s
+    }
 }
 
 impl Default for ExportSettings {
@@ -65,8 +129,12 @@ impl Default for ExportSettings {
             aperture_fstop: 4.0,
             autofocus: true,
             focus_distance: 30.0,
+            exposure: 0.0,
+            sun_exposure: 9.5,
             car_radius: 250.0,
             preview_frames: false,
+            photo: PhotoSettings::default(),
+            photo_tab: false,
         }
     }
 }
@@ -83,6 +151,10 @@ pub struct JobState {
     pub started: Option<std::time::Instant>,
     /// Set by the Cancel button; the watcher thread stops Blender.
     pub cancel: bool,
+    /// Samples done / total in the frame being rendered (from Blender's log).
+    pub sample: Option<(u32, u32)>,
+    /// Newest finished image (frame or photo), for the live preview.
+    pub preview: Option<PathBuf>,
 }
 
 /// Shared with the Blender reader thread.
@@ -161,6 +233,8 @@ struct Shot<'a> {
     aperture_fstop: f32,
     autofocus: bool,
     focus_distance: f32,
+    exposure: f32,
+    sun_exposure: f32,
     preview: bool,
     out_dir: String,
     frame_count: usize,
@@ -181,6 +255,8 @@ pub struct ExportInput<'a> {
     pub replay_name: &'a str,
     pub odo: &'a crate::anim::Odometers,
     pub path: &'a crate::path::CamPath,
+    /// Camera at a replay time (path incl. live TV / onboard / chase keys).
+    pub camera_at: &'a dyn Fn(f32) -> Option<(Vec3, Quat, f32)>,
     pub track: Option<&'a crate::track::TrackModel>,
     pub track_model: Option<(String, Transform)>,
     /// car id -> (model file, model transform)
@@ -232,7 +308,7 @@ pub fn export_and_render(
         let camera = times
             .iter()
             .map(|&t| {
-                let (p, r, f) = input.path.sample(t).unwrap();
+                let (p, r, f) = (input.camera_at)(t).or_else(|| input.path.sample(t)).unwrap();
                 [p.x, p.y, p.z, r.x, r.y, r.z, r.w, f]
             })
             .collect();
@@ -377,6 +453,8 @@ pub fn export_and_render(
         denoise: settings.denoise,
         motion_blur: settings.motion_blur,
         aperture_fstop: settings.aperture_fstop,
+        exposure: settings.exposure,
+        sun_exposure: settings.sun_exposure,
         autofocus: settings.autofocus,
         focus_distance: settings.focus_distance,
         preview: settings.preview_frames,
@@ -468,7 +546,11 @@ fn launch_blender(
         .arg(&script)
         .arg("--")
         .arg(shot)
-        .stdout(std::process::Stdio::null())
+        .stdout(
+            std::fs::File::create(out_dir.join("blender_stdout.log"))
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null()),
+        )
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .spawn()
@@ -488,6 +570,9 @@ fn launch_blender(
     // Blender writes progress.log itself (so it survives the studio closing);
     // follow that file.
     let progress = out_dir.join("progress.log");
+    let stdout_log = out_dir.join("blender_stdout.log");
+    let frames_dir = out_dir.join("frames");
+    let photo_png = out_dir.join("photo.png");
     let state = job.0.clone();
     let pgid = child.id();
     std::thread::spawn(move || {
@@ -532,6 +617,18 @@ fn launch_blender(
                     }
                 }
             }
+            // live progress: samples in the current frame + newest image
+            let sample = last_sample(&stdout_log);
+            let preview = newest_png(&frames_dir).or_else(|| photo_png.exists().then(|| photo_png.clone()));
+            {
+                let mut s = state.lock().unwrap();
+                if sample.is_some() {
+                    s.sample = sample;
+                }
+                if preview.is_some() {
+                    s.preview = preview;
+                }
+            }
             if finished {
                 let ok = matches!(child.try_wait(), Ok(Some(st)) if st.success());
                 let mut s = state.lock().unwrap();
@@ -555,6 +652,49 @@ fn launch_blender(
     Ok(())
 }
 
+/// "Sample 64/185" (Cycles) or "Rendering 12 / 64 samples" (EEVEE) from the
+/// end of Blender's log.
+fn last_sample(log: &Path) -> Option<(u32, u32)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(4096))).ok()?;
+    let mut buf = String::new();
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    buf.push_str(&String::from_utf8_lossy(&bytes));
+    let parse = |s: &str| -> Option<(u32, u32)> {
+        let (a, b) = s.split_once('/')?;
+        let a: u32 = a.trim().rsplit(' ').next()?.parse().ok()?;
+        let b: u32 = b.trim().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+        (b > 0).then_some((a.min(b), b))
+    };
+    for line in buf.lines().rev() {
+        if let Some(i) = line.rfind("Sample ") {
+            if let Some(v) = parse(&line[i + 7..]) {
+                return Some(v);
+            }
+        }
+        if let Some(i) = line.find("Rendering ") {
+            if line.contains("samples") {
+                if let Some(v) = parse(&line[i + 10..]) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn newest_png(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "png"))
+        .max()
+}
+
 /// Newest portable Blender in ~/opt/blender-*/ (official builds have EEVEE
 /// Next, OpenImageDenoise and GPU Cycles), else the one on PATH.
 fn find_blender() -> String {
@@ -576,9 +716,13 @@ fn find_blender() -> String {
         })
         .collect();
     found.sort();
+    // Steam's Blender (keeps itself up to date) when there's no portable one
+    let steam = Path::new(&home).join(".steam/debian-installation/steamapps/common/Blender/blender");
     found
         .pop()
-        .map(|(_, p)| p.to_string_lossy().into_owned())
+        .map(|(_, p)| p)
+        .or_else(|| steam.exists().then_some(steam))
+        .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "blender".into())
 }
 

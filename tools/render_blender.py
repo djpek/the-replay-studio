@@ -1174,6 +1174,11 @@ def build(shot):
         if hasattr(sun_data, k):
             setattr(sun_data, k, v)
 
+    # Sun: exposure in stops with normalisation off (user's tuned look: 9.5)
+    sun_exp = float(os.environ.get("LMU_SUN_EXPOSURE", shot.get("sun_exposure", 9.5)))
+    if hasattr(sun_data, "normalize") and hasattr(sun_data, "exposure"):
+        sun_data.normalize = False
+        sun_data.exposure = sun_exp
     setup_world(scene, d)
     if os.environ.get("LMU_SKY", "game") == "game":
         try:
@@ -1194,6 +1199,7 @@ def build(shot):
                 continue
     except TypeError:
         scene.view_settings.view_transform = "Filmic"
+    scene.view_settings.exposure = float(shot.get("exposure", 0.0))
     if shot["engine"] == "CYCLES":
         r.engine = "CYCLES"
         cyc = scene.cycles
@@ -1236,7 +1242,7 @@ def build(shot):
             if hasattr(cyc, k):
                 setattr(cyc, k, v)
         # (the user's file used +2 exposure with a much dimmer sun/sky than ours)
-        scene.view_settings.exposure = 0.0
+        pass
         # GPU does the rendering; the CPU only prepares the scene
         r.threads_mode = "FIXED"
         r.threads = int(os.environ.get("LMU_BLENDER_THREADS", "4"))

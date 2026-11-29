@@ -86,8 +86,22 @@ impl CarTrack {
         }
         let f = (t - a.t) / dt;
         let mut out = a;
+        // Position: cubic Hermite with tangents from the neighbouring samples, so
+        // cars sampled only a few times a second follow crests and dips instead
+        // of cutting straight lines through them (floating / sinking).
+        let ok = |p: &Sample, q: &Sample| {
+            let d = q.t - p.t;
+            d > 0.0 && d <= 1.0 && (0..3).map(|k| (q.pos[k] - p.pos[k]).powi(2)).sum::<f32>() < 60.0 * 60.0
+        };
+        let prev = (i >= 2 && ok(&s[i - 2], &a)).then(|| s[i - 2]);
+        let next = (i + 1 < s.len() && ok(&b, &s[i + 1])).then(|| s[i + 1]);
+        let (f2, f3) = (f * f, f * f * f);
+        let (h00, h10, h01, h11) = (2.0 * f3 - 3.0 * f2 + 1.0, f3 - 2.0 * f2 + f, -2.0 * f3 + 3.0 * f2, f3 - f2);
         for k in 0..3 {
-            out.pos[k] = a.pos[k] + (b.pos[k] - a.pos[k]) * f;
+            let lin = (b.pos[k] - a.pos[k]) / dt;
+            let ma = prev.map_or(lin, |p| (b.pos[k] - p.pos[k]) / (b.t - p.t)) * dt;
+            let mb = next.map_or(lin, |n| (n.pos[k] - a.pos[k]) / (n.t - a.t)) * dt;
+            out.pos[k] = h00 * a.pos[k] + h10 * ma + h01 * b.pos[k] + h11 * mb;
             out.rot[k] = lerp_angle(a.rot[k], b.rot[k], f);
         }
         out.rpm = a.rpm + (b.rpm - a.rpm) * f;
