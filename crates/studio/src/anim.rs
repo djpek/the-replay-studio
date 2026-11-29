@@ -178,6 +178,15 @@ pub fn rig_models(
     extras: Query<&bevy::gltf::GltfExtras>,
 ) {
     for (car, car_tf) in &cars {
+        // wait until every mesh of the car has loaded: rigging a half-loaded
+        // car missed most wheel parts and the steering wheel
+        let pending = children
+            .iter_descendants(car)
+            .filter_map(|d| mesh3d.get(d).ok())
+            .any(|m| meshes.get(&m.0).is_none());
+        if pending {
+            continue;
+        }
         let mut rig = Rig::default();
         // Pass 1: classify nodes by name. Sim-style exports use WHEEL_LF etc;
         // other exports use "Tyre LF", "3DWheel Front L", "Rim Part72" ...
@@ -270,6 +279,10 @@ pub fn rig_models(
                 }
             } else if n.starts_with("SUSP_") {
                 Some(Part::Upright)
+            } else if n == "WHEEL" || n == "STEERING" {
+                // game cars: the steering-column slot group (its children are
+                // tagged); matching it as a road wheel hid the steering wheel
+                None
             } else if is_wheel_name(&n) {
                 Some(Part::Wheel { front: false })
             } else {

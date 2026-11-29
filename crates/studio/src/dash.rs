@@ -137,6 +137,7 @@ pub fn dash_system(
             }
         }
         let Some(e) = first else { return };
+        info!("dash on {} ({:?})", node.name, e);
         st.quad = Some(e);
         let _ = &meshes;
     }
