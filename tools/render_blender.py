@@ -1046,6 +1046,17 @@ def build(shot):
             body.material_slots[0].link = "OBJECT"
             body.material_slots[0].material = mat
 
+        # Cockpit shots: hide this car's helmet while the camera sits in it.
+        hh = car.get("hide_helmet") or []
+        if hh:
+            helmets = [o for o in mapping.values() if hasattr(o, "name") and "HELMET" in o.name.upper()]
+            prev = None
+            for fi, hide in enumerate(hh):
+                if hide != prev:
+                    for o in helmets:
+                        o.hide_render = bool(hide)
+                        o.keyframe_insert("hide_render", frame=fi + 1)
+                    prev = hide
         # Per-frame car pose.
         locs, rots = [], []
         nodes = car["nodes"]

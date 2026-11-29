@@ -216,6 +216,9 @@ struct ShotCar {
     /// Per frame: null when the car isn't on track, else
     /// [px,py,pz, qx,qy,qz,qw, fast, then per node: tx,ty,tz, qx,qy,qz,qw, sx,sy,sz].
     frames: Vec<Option<Vec<f32>>>,
+    /// Per frame: hide the driver's helmet (camera is in this car's cockpit).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hide_helmet: Vec<bool>,
 }
 
 #[derive(Serialize)]
@@ -413,6 +416,18 @@ pub fn export_and_render(
             brake,
             engine,
             frames,
+            hide_helmet: {
+                let h: Vec<bool> = times
+                    .iter()
+                    .map(|&t| {
+                        input.still.is_none()
+                            && input.path.segment(t).is_some_and(|i| {
+                                matches!(input.path.keys[i].cam, crate::path::KeyCam::Onboard { car, view: 0 } if car == *id)
+                            })
+                    })
+                    .collect();
+                if h.iter().any(|x| *x) { h } else { Vec::new() }
+            },
         });
     }
 
