@@ -176,6 +176,7 @@ pub fn rig_models(
     mesh3d: Query<&Mesh3d>,
     meshes: Res<Assets<Mesh>>,
     extras: Query<&bevy::gltf::GltfExtras>,
+    mut waited: Local<HashMap<Entity, u32>>,
 ) {
     for (car, car_tf) in &cars {
         // wait until every mesh of the car has loaded: rigging a half-loaded
@@ -184,7 +185,10 @@ pub fn rig_models(
             .iter_descendants(car)
             .filter_map(|d| mesh3d.get(d).ok())
             .any(|m| meshes.get(&m.0).is_none());
-        if pending {
+        // (give up waiting after ~10 s so a mesh that never loads can't stop it)
+        let w = waited.entry(car).or_default();
+        *w += 1;
+        if pending && *w < 600 {
             continue;
         }
         let mut rig = Rig::default();
