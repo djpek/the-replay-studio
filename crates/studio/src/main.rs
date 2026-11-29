@@ -13,6 +13,7 @@ mod cams;
 mod dash;
 mod mips;
 mod liveries;
+mod hands;
 mod export;
 mod ground;
 mod path;
@@ -195,6 +196,7 @@ fn main() {
         .init_resource::<browser::Browser>()
         .init_resource::<dash::DashState>()
         .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
+        .add_systems(Update, hands::animate_hands.after(animate_parts))
         .add_systems(PostUpdate, mips::generate_mips)
         .add_systems(
             Update,
@@ -566,6 +568,8 @@ pub struct LmuAssets {
     pub wheel_bottom: std::collections::HashMap<String, f32>,
     /// driver name -> livery key picked in the Liveries window (models/lmu/custom/assign.json)
     pub custom_assign: std::collections::HashMap<String, String>,
+    /// the player's in-game cockpit FOV and seat position
+    pub player_cam: cams::PlayerCam,
 }
 
 #[derive(serde::Deserialize, Clone)]
@@ -654,6 +658,11 @@ impl LmuAssets {
                         .ok()
                         .and_then(|t| serde_json::from_str(&t).ok())
                         .unwrap_or_default(),
+                    player_cam: {
+                        let p = cams::PlayerCam::load();
+                        info!("player cockpit view: {p:?}");
+                        p
+                    },
                     custom_assign: std::fs::read_to_string(models_dir().join("lmu/custom/assign.json"))
                         .ok()
                         .and_then(|t| serde_json::from_str(&t).ok())
@@ -1280,7 +1289,7 @@ fn load_pending(
         let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
         let views = match lmu.vehicle(vehicle) {
             Some(v) => match lmu.cams.get(&v.car) {
-                Some(c) => cams::convert(c, -lmu.model_tf(v).translation.y, &v.car),
+                Some(c) => cams::convert(c, -lmu.model_tf(v).translation.y, &v.car, &lmu.player_cam),
                 None => cams::generic_views(&v.car),
             },
             None => cams::generic_views("generic"),
@@ -2189,7 +2198,7 @@ fn ui(
     if flags.names {
         if let Ok((camera, gt)) = cams.single() {
             let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
+                egui::Order::Background,
                 egui::Id::new("tags"),
             ));
             let cam_pos = gt.translation();

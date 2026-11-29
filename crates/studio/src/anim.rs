@@ -109,6 +109,20 @@ pub struct Rig {
     pub helmet: Vec<Entity>,
     pub cockpit_in: Vec<Entity>,
     pub cockpit_out: Vec<Entity>,
+    /// the driver's body mesh (arms + hands deformed with the steering)
+    pub driver: Vec<Entity>,
+}
+
+/// Steering-wheel angle (radians about its column) at time `t`, from the
+/// car's turn rate, the same as the steering wheel part uses.
+pub fn steer_wheel_angle(car: &vcr::CarTrack, odo: &Odometers, t: f32) -> f32 {
+    let (v, yaw_rate) = motion(car, odo, t);
+    let steer = if v.abs() > 2.0 {
+        (WHEELBASE * yaw_rate / v).atan().clamp(-0.45, 0.45)
+    } else {
+        0.0
+    };
+    -steer * STEER_RATIO
 }
 
 /// Distance driven by each car at each sample (metres), for wheel rotation.
@@ -214,6 +228,7 @@ pub fn rig_models(
                         "HELMET" => rig.helmet.push(e),
                         "COCKPIT" => rig.cockpit_in.push(e),
                         "COCKPIT_OUT" => rig.cockpit_out.push(e),
+                        "DRIVER" if n.contains("DRIVER") => rig.driver.push(e),
                         _ => {}
                     }
                 }

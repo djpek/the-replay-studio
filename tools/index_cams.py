@@ -6,8 +6,9 @@ models/lmu/cams.json:  { "<car folder>": {"eye": [x,y,z], "views": [
 Sources (per car, in Vehicles/<car>/Extracted/<ver>/files/):
   *_cockpitinfo.ini  Eyepoint=(left, up, back)   driver's eye, car frame
   *.cam              LocalCam=NAME // comment { Fov=(h, v) PositionOffset=(..) OrientationOffset=(..) }
-Positions are rFactor's car frame (x = left, y = up, z = backwards); camera
-offsets are relative to the eyepoint. The studio converts them.
+Positions are rFactor's car frame (x = left, y = up, z = backwards); the
+cockpit view sits at Eyepoint, every other camera's offset is relative to
+CameraTarget (also in cockpitinfo). The studio converts them.
 """
 import glob
 import json
@@ -31,9 +32,11 @@ def parse_cam(text):
             continue
         get = lambda k: next((vec(l.split("=", 1)[1]) for l in body.splitlines() if l.strip().startswith(k + "=")), None)
         fov, pos, ori = get("Fov"), get("PositionOffset"), get("OrientationOffset")
+        inc = next((l.split("=", 1)[1].strip().upper() for l in body.splitlines() if l.strip().startswith("InCockpit=")), None)
         label = comment.replace("//", "").strip() or name.title()
         out.append({"id": name, "name": label[:28], "pos": (pos or [0, 0, 0])[:3],
-                    "ori": (ori or [0, 0, 0])[:3], "fov": (fov or [0, 50])[1] if fov and len(fov) > 1 else 50.0})
+                    "ori": (ori or [0, 0, 0])[:3], "fov": (fov or [0, 50])[1] if fov and len(fov) > 1 else 50.0,
+                    "in_cockpit": None if inc is None else inc.startswith("TRUE")})
     return out
 
 
@@ -50,16 +53,23 @@ def main():
         if not cams:
             continue
         eye = [0.3, 0.8, 0.0]
+        target = None
         if info:
             for line in open(info[0], errors="ignore"):
-                if line.strip().lower().startswith("eyepoint"):
-                    v = vec(line.split("=", 1)[1].split("//")[0])
-                    if len(v) >= 3:
-                        eye = v[:3]
-                    break
+                l = line.strip().lower()
+                for key in ("eyepoint", "cameratarget"):
+                    if l.startswith(key):
+                        v = vec(line.split("=", 1)[1].split("//")[0])
+                        if len(v) >= 3:
+                            if key == "eyepoint":
+                                eye = v[:3]
+                            else:
+                                target = v[:3]
         views = parse_cam(open(cams[0], errors="ignore").read())
         if views:
-            res[car] = {"eye": eye, "views": views}
+            # Eyepoint is for the cockpit view only; CameraTarget is "the base
+            # for all other views" (onboard / bumper / roof cams)
+            res[car] = {"eye": eye, "target": target, "views": views}
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     json.dump(res, open(OUT, "w"), indent=1)
     print(f"{len(res)} cars -> {OUT}")

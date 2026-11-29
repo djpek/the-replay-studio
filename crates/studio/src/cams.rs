@@ -31,8 +31,67 @@ pub struct CamView {
 
 #[derive(serde::Deserialize, Clone)]
 pub struct CarCams {
+    /// cockpitinfo Eyepoint: the cockpit (and nose) view only
     pub eye: [f32; 3],
+    /// cockpitinfo CameraTarget: "base for all other views"
+    #[serde(default)]
+    pub target: Option<[f32; 3]>,
     pub views: Vec<CamView>,
+}
+
+/// The player's own cockpit view settings (UserData/player/Settings.JSON):
+/// vertical FOV for the cockpit and seat adjustments.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PlayerCam {
+    pub fov: Option<f32>,
+    /// metres: forward (+) / back, up (+) / down
+    pub seat_fwd: f32,
+    pub seat_up: f32,
+    /// degrees
+    pub pitch: f32,
+    pub yaw: f32,
+    pub roll: f32,
+}
+
+impl PlayerCam {
+    pub fn load() -> Self {
+        let path = dirs_lmu().join("UserData/player/Settings.JSON");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        // the keys live in some section of the file: search them all
+        let find = |key: &str| -> Option<f32> {
+            fn walk(v: &serde_json::Value, key: &str) -> Option<f64> {
+                match v {
+                    serde_json::Value::Object(m) => m
+                        .get(key)
+                        .and_then(|x| x.as_f64())
+                        .or_else(|| m.values().find_map(|x| walk(x, key))),
+                    _ => None,
+                }
+            }
+            walk(&v, key).map(|x| x as f32)
+        };
+        let fov = find("Vertical FOV Degrees").filter(|f| *f > 10.0 && (*f - 9.0).abs() > 0.01);
+        Self {
+            fov,
+            seat_fwd: find("Seat Adjustment Horizontal").unwrap_or(0.0),
+            seat_up: find("Seat Adjustment Vertical").unwrap_or(0.0),
+            pitch: find("Seat Pitch").unwrap_or(0.0),
+            yaw: find("Seat Yaw").unwrap_or(0.0),
+            roll: find("Seat Roll").unwrap_or(0.0),
+        }
+    }
+}
+
+fn dirs_lmu() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(std::env::var("LMU_DIR").unwrap_or(format!(
+        "{home}/.steam/debian-installation/steamapps/common/Le Mans Ultimate"
+    )))
 }
 
 /// An onboard camera in our car frame (nose +Z, left +X, up +Y).
@@ -112,7 +171,7 @@ pub type Onboards = std::collections::HashMap<u8, Vec<OnboardView>>;
 /// The game's cameras in our frame. rFactor's car frame is x = left, y = up,
 /// z = backwards, camera offsets relative to the driver's eyepoint, which is
 /// measured from the road; our cars sit `ride` above the road.
-pub fn convert(c: &CarCams, ride: f32, model: &str) -> Vec<OnboardView> {
+pub fn convert(c: &CarCams, ride: f32, model: &str, player: &PlayerCam) -> Vec<OnboardView> {
     let mut v: Vec<&CamView> = c.views.iter().filter(|v| v.id != "TVCOCKPIT").collect();
     v.sort_by_key(|v| match v.id.as_str() {
         "COCKPIT" => 0,
@@ -121,7 +180,18 @@ pub fn convert(c: &CarCams, ride: f32, model: &str) -> Vec<OnboardView> {
     });
     v.iter()
         .map(|cv| {
-            let rf = Vec3::from_array(c.eye) + Vec3::from_array(cv.pos);
+            // The cockpit (and nose) view sits at the driver's eyepoint; every
+            // other camera is placed from CameraTarget (cockpitinfo: "base for
+            // all other views"). Measuring those from the eyepoint put e.g.
+            // bumper cams 0.3-0.5 m off and dash cams above the roof.
+            let at_eye = matches!(cv.id.as_str(), "COCKPIT" | "NOSECAM");
+            let base = if at_eye { c.eye } else { c.target.unwrap_or(c.eye) };
+            let mut rf = Vec3::from_array(base) + Vec3::from_array(cv.pos);
+            let cockpit = cv.id == "COCKPIT";
+            if cockpit {
+                // the player's seat adjustment (rF z is backwards)
+                rf += Vec3::new(0.0, player.seat_up, -player.seat_fwd);
+            }
             let name = match cv.id.as_str() {
                 "COCKPIT" => "Cockpit".to_string(),
                 "NOSECAM" => "Nose / bonnet".to_string(),
@@ -134,8 +204,20 @@ pub fn convert(c: &CarCams, ride: f32, model: &str) -> Vec<OnboardView> {
                 }
             };
             let eye = Vec3::new(rf.x, rf.y - ride, -rf.z);
-            let look = Quat::from_rotation_y(-cv.ori[1]) * Quat::from_rotation_x(-cv.ori[0]) * Quat::from_rotation_z(cv.ori[2]);
-            let fov = cv.fov.clamp(20.0, 90.0);
+            let mut look = Quat::from_rotation_y(-cv.ori[1]) * Quat::from_rotation_x(-cv.ori[0]) * Quat::from_rotation_z(cv.ori[2]);
+            let mut fov = cv.fov.clamp(20.0, 90.0);
+            if cockpit {
+                look = look
+                    * Quat::from_euler(
+                        EulerRot::YXZ,
+                        -player.yaw.to_radians(),
+                        -player.pitch.to_radians(),
+                        player.roll.to_radians(),
+                    );
+                if let Some(f) = player.fov {
+                    fov = f.clamp(15.0, 100.0);
+                }
+            }
             OnboardView { name, eye, look, fov, base: (eye, look, fov), model: model.to_string() }
         })
         .collect()

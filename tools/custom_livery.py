@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Custom (player) liveries for the studio.
 
-  tools/custom_livery.py cache <VEH> <UID> [<VEH> <UID> ...]
+  tools/custom_livery.py cache <VEH> <UID> <NAME> [<VEH> <UID> <NAME> ...]
       Replay cars: extract UserData/CustomLiveryCache/<UID>.mas (if present) and
       build CUSTOM_<UID>.
-  tools/custom_livery.py import <file.mas|.dds|.png|.jpg> <VEH> [name]
+  tools/custom_livery.py import <file.mas|.xcf|.dds|.png|.jpg> <VEH> [name]
+      .xcf (GIMP, LMU paint template layout): the visible layers become the
+      paint, the "Region" group the material regions, "* Stickers" groups the
+      stickers; the UVW / wiremesh and "Disable for export" layers are left out.
       Import a livery file for a car (VEH = any of that car's veh ids, e.g.
       397_24_BMW). Prints the new livery key.
   tools/custom_livery.py list
@@ -122,7 +125,7 @@ def done(uid):
 
 def cmd_cache(pairs):
     out = {}
-    for veh, uid in zip(pairs[0::2], pairs[1::2]):
+    for veh, uid, name in zip(pairs[0::3], pairs[1::3], pairs[2::3]):
         if not re.fullmatch(r"[0-9a-f]{24}", uid):
             continue
         if done(uid):
@@ -133,11 +136,44 @@ def cmd_cache(pairs):
             print(f"  {veh} {uid}: not in the livery cache", flush=True)
             continue
         try:
-            out[uid] = from_mas(mas, uid, veh, uid[-6:])
+            out[uid] = from_mas(mas, uid, veh, name or uid[-6:])
             print(f"  {veh} {uid}: extracted", flush=True)
         except Exception as ex:  # noqa: BLE001
             print(f"  {veh} {uid}: {ex}", flush=True)
     print(json.dumps(out))
+
+
+XCF_SKIP = ("uvw", "wire", "disable for export")
+
+
+def split_xcf(path, out_dir, log=print):
+    """GIMP livery -> paint / region / stickers PNGs in out_dir. Returns paths."""
+    from xcf import Xcf
+    x = Xcf(path)
+
+    def names(l):
+        return [p.name.lower() for p in l.parents] + [l.name.lower()]
+
+    skip = lambda l: any(any(k in n for k in XCF_SKIP) for n in names(l))
+    region = lambda l: any(n.startswith("region") for n in names(l))
+    sticker = lambda l: any("sticker" in n for n in names(l))
+    shown = x.shown
+    out = {}
+    os.makedirs(out_dir, exist_ok=True)
+    paint = x.composite(lambda l, _: not skip(l) and not region(l), log=log)
+    # the Region group is usually hidden while painting: its layers still count
+    x.shown = lambda l: l.visible and all(p.visible or p.name.lower().startswith("region") for p in l.parents)
+    reg = x.composite(lambda l, _: region(l) and not skip(l), log=log)
+    x.shown = shown
+    stk = x.composite(lambda l, _: sticker(l) and not skip(l), log=log)
+    for key, arr, mode in (("paint", paint, "RGB"), ("region", reg, "RGB"), ("stickers", stk, "RGBA")):
+        if key != "paint" and arr[..., 3].max() == 0:
+            continue
+        p = os.path.join(out_dir, f"xcf_{key}.png")
+        Image.fromarray(arr).convert(mode).save(p)
+        out[key] = p
+    log(f"  xcf: {', '.join(out)} from {len(x.layers)} layers")
+    return out
 
 
 def cmd_import(path, veh, name=None):
@@ -145,6 +181,10 @@ def cmd_import(path, veh, name=None):
     uid = "imp_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:40]
     if path.lower().endswith(".mas"):
         key = from_mas(path, uid, veh, name)
+    elif path.lower().endswith(".xcf"):
+        d = os.path.join(CUSTOM, uid)
+        parts = split_xcf(path, d)
+        key = build(uid, veh, name, os.path.abspath(path), {"WCCARBODY": parts["paint"]})
     else:
         key = build(uid, veh, name, os.path.abspath(path), {"WCCARBODY": path})
     print(key)

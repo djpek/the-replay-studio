@@ -115,6 +115,7 @@ fn missing(replay: &vcr::Replay) -> Vec<String> {
         {
             args.push(d.vehicle.clone());
             args.push(uid.to_string());
+            args.push(format!("#{} {}", d.number, d.name));
         }
     }
     args
@@ -156,7 +157,7 @@ pub fn livery_jobs(mut liv: ResMut<Liveries>, loaded: Option<Res<Loaded>>) {
     liv.scanned_for = Some(l.path.clone());
     let args = missing(&l.replay);
     if !args.is_empty() {
-        let n = args.len() / 2;
+        let n = args.len() / 3;
         let mut a = vec!["cache".to_string()];
         a.extend(args);
         liv.run(a, &format!("extracting {n} custom liveries from the game cache"));
@@ -194,6 +195,56 @@ pub fn livery_respawn(
         &assets,
         &l.replay,
     );
+}
+
+/// Where the player keeps livery files (LMU's paint templates live here too).
+fn templates_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(format!(
+        "{home}/.steam/debian-installation/steamapps/common/Le Mans Ultimate/Support/LiveryTemplates"
+    ))
+}
+
+/// The player's own livery files (.xcf; the .psd files there are LMU's templates).
+fn my_livery_files() -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(templates_dir())
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .map(|e| e.eq_ignore_ascii_case("xcf"))
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn norm(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// Best car for a template file name ("Template_GT3_McLaren720EVO" ->
+/// McLaren_720sGT3Evo_2023): most shared letter triples.
+fn guess_car(file: &str, cars: &[String]) -> Option<String> {
+    let f = norm(file).replace("template", "");
+    let tri = |s: &str| -> std::collections::HashSet<String> {
+        let b: Vec<char> = s.chars().collect();
+        b.windows(3).map(|w| w.iter().collect()).collect()
+    };
+    let ft = tri(&f);
+    cars.iter()
+        .map(|c| {
+            let ct = tri(&norm(c));
+            let shared = ft.intersection(&ct).count() as f32;
+            (shared - 0.02 * ct.len() as f32, c)
+        })
+        .filter(|(s, _)| *s >= 3.0)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, c)| c.clone())
 }
 
 fn label_for(key: &str, list: &[Meta]) -> String {
@@ -323,13 +374,39 @@ pub fn liveries_ui(
                 });
             ui.separator();
             ui.heading("Import a livery");
-            ui.label(egui::RichText::new("A livery .mas (exported/shared custom paint) or a body texture (.dds / .png / .jpg in the car's paint template layout).").weak());
+            ui.label(egui::RichText::new("Your GIMP .xcf (paint template layout: Region group, stickers, wiremesh left out), a livery .mas, or a body texture (.dds / .png / .jpg).").weak());
+            let files = my_livery_files();
+            if !files.is_empty() {
+                let mut all_cars: Vec<String> = lmu.vehicles.values().map(|v| v.car.clone()).collect();
+                all_cars.sort();
+                all_cars.dedup();
+                ui.horizontal(|ui| {
+                    ui.label("Mine");
+                    egui::ComboBox::from_id_salt("my_xcf")
+                        .width(360.0)
+                        .selected_text("pick one of your .xcf liveries…")
+                        .show_ui(ui, |ui| {
+                            for f in &files {
+                                let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                if ui.selectable_label(liv.import_path == f.to_string_lossy(), &stem).clicked() {
+                                    liv.import_path = f.to_string_lossy().to_string();
+                                    liv.import_name = stem.trim_start_matches("Template_").replace('_', " ");
+                                    if let Some(c) = guess_car(&stem, &all_cars) {
+                                        liv.import_car = c;
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(templates_dir().display().to_string());
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("File");
                 ui.add(egui::TextEdit::singleline(&mut liv.import_path).desired_width(360.0));
                 if ui.button("Browse…").clicked() {
                     if let Ok(o) = std::process::Command::new("zenity")
-                        .args(["--file-selection", "--title=Livery file", "--file-filter=Liveries | *.mas *.MAS *.dds *.DDS *.png *.jpg *.jpeg"])
+                        .args(["--file-selection", "--title=Livery file", "--file-filter=Liveries | *.xcf *.XCF *.mas *.MAS *.dds *.DDS *.png *.jpg *.jpeg"])
                         .output()
                     {
                         let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
