@@ -42,6 +42,31 @@ pub struct RigNode {
     /// the mesh tilt it off the car's X axis; spinning about X made the
     /// wheel wobble).
     pub axis: Vec3,
+    /// Rotation centre in car space (for suspension travel).
+    pub car_pos: Vec3,
+}
+
+/// Quick body movement on the springs: the replay attitude minus its
+/// average over the surrounding ~0.6 s (slow changes are the road's slope
+/// and camber, which the wheels follow too).
+pub fn body_bounce(car: &vcr::CarTrack, t: f32) -> Quat {
+    let Some(s) = car.state_at(t) else { return Quat::IDENTITY };
+    let (mut p, mut r, mut n) = (0.0, 0.0, 0.0);
+    for i in -6..=6 {
+        if let Some(x) = car.state_at(t + i as f32 * 0.05) {
+            let w = 1.0 - (i as f32).abs() / 7.0;
+            p += x.rot[0] * w;
+            r += x.rot[2] * w;
+            n += w;
+        }
+    }
+    if n == 0.0 {
+        return Quat::IDENTITY;
+    }
+    let dp = (s.rot[0] - p / n).clamp(-0.05, 0.05);
+    let dr = (s.rot[2] - r / n).clamp(-0.05, 0.05);
+    // same axes as rot_to_bevy: pitch about -X, roll about Z
+    Quat::from_rotation_x(-dp) * Quat::from_rotation_z(dr)
 }
 
 /// Direction of least spread of a set of points (a wheel's axle).
@@ -79,6 +104,11 @@ pub struct Rig {
     pub blur_rims: Vec<Entity>,
     pub sharp_names: Vec<String>,
     pub blur_names: Vec<String>,
+    /// Game cars: the driver's helmet (hidden in the cockpit view), the
+    /// detailed interior (only needed onboard) and the low-detail one.
+    pub helmet: Vec<Entity>,
+    pub cockpit_in: Vec<Entity>,
+    pub cockpit_out: Vec<Entity>,
 }
 
 /// Distance driven by each car at each sample (metres), for wheel rotation.
@@ -165,6 +195,15 @@ pub fn rig_models(
                 .ok()
                 .and_then(|x| serde_json::from_str::<serde_json::Value>(&x.value).ok())
             {
+                if let Some(inst) = x.get("lmu_instance").and_then(|v| v.as_str()) {
+                    let slot = inst.rsplit('/').next().unwrap_or("").to_uppercase();
+                    match slot.as_str() {
+                        "HELMET" => rig.helmet.push(e),
+                        "COCKPIT" => rig.cockpit_in.push(e),
+                        "COCKPIT_OUT" => rig.cockpit_out.push(e),
+                        _ => {}
+                    }
+                }
                 // steering wheel: lmu_instance ".../WHEEL" (the steering column slot)
                 if x.get("lmu_instance").and_then(|v| v.as_str()).is_some_and(|s| s.ends_with("/WHEEL")) {
                     tagged.insert(e);
@@ -343,6 +382,7 @@ pub fn rig_models(
                 base: *base,
                 pivot,
                 rel,
+                car_pos,
                 axis: match part {
                     Part::Wheel { .. } => thin_axis(&axle_pts, Vec3::X).unwrap_or(Vec3::X),
                     Part::SteeringWheel => thin_axis(&axle_pts, Vec3::Z).unwrap_or(Vec3::Z),
@@ -454,6 +494,7 @@ pub fn motion(car: &vcr::CarTrack, odo: &Odometers, t: f32) -> (f32, f32) {
 /// should show their motion-blurred version.
 pub fn pose(rig: &Rig, car: &vcr::CarTrack, odo: &Odometers, t: f32) -> (Vec<Transform>, bool) {
     let (v, yaw_rate) = motion(car, odo, t);
+    let bounce = if std::env::var("LMU_NO_SUSPENSION").is_ok() { Quat::IDENTITY } else { body_bounce(car, t) };
     let roll = odo.at(car, t) / WHEEL_RADIUS;
     let steer = if v.abs() > 2.0 {
         (WHEELBASE * yaw_rate / v).atan().clamp(-0.45, 0.45)
@@ -474,7 +515,17 @@ pub fn pose(rig: &Rig, car: &vcr::CarTrack, odo: &Odometers, t: f32) -> (Vec<Tra
                 Part::SteeringWheel => Quat::from_axis_angle(n.axis, -steer * STEER_RATIO),
             };
             let local = n.rel.inverse() * car_rot * n.rel;
-            let m = n.base.compute_matrix()
+            // Suspension: the body moves on its springs but the wheels stay on
+            // the road, so push each wheel back by how far the body's quick
+            // pitch / roll moved that corner (limited to the travel a car has).
+            let mut lift = Vec3::ZERO;
+            if let Part::Wheel { .. } = n.part {
+                let moved = bounce * n.car_pos - n.car_pos;
+                let parent = n.rel * n.base.rotation.inverse();
+                lift = parent.inverse() * Vec3::new(0.0, (-moved.y).clamp(-0.05, 0.05), 0.0);
+            }
+            let m = Mat4::from_translation(lift)
+                * n.base.compute_matrix()
                 * Mat4::from_translation(n.pivot)
                 * Mat4::from_quat(local)
                 * Mat4::from_translation(-n.pivot);

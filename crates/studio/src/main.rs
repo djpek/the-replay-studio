@@ -10,6 +10,7 @@
 mod anim;
 mod browser;
 mod cams;
+mod dash;
 mod export;
 mod ground;
 mod path;
@@ -83,6 +84,7 @@ fn parse_args() -> Args {
                     "free" => Some(CamMode::Free),
                     "chase" => Some(CamMode::Chase),
                     "orbit" => Some(CamMode::Orbit),
+                    "onboard" => Some(CamMode::Onboard),
                     "tv" => Some(CamMode::Tv),
                     "path" => Some(CamMode::Path),
                     _ => None,
@@ -185,6 +187,8 @@ fn main() {
         )
         .add_systems(EguiContextPass, (ui, browser::browser_ui))
         .init_resource::<browser::Browser>()
+        .init_resource::<dash::DashState>()
+        .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
         .add_systems(
             Update,
             (
