@@ -11,6 +11,7 @@ mod anim;
 mod browser;
 mod cams;
 mod dash;
+mod mips;
 mod export;
 mod ground;
 mod path;
@@ -189,6 +190,7 @@ fn main() {
         .init_resource::<browser::Browser>()
         .init_resource::<dash::DashState>()
         .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
+        .add_systems(PostUpdate, mips::generate_mips)
         .add_systems(
             Update,
             (
