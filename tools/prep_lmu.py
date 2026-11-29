@@ -34,7 +34,7 @@ TRK = os.path.join(LMU, "mas_extractor", "test_results", "car_mas", "run_008", "
 REPLAYS = os.path.expanduser("~/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/Replays")
 VCRDUMP = os.path.join(REPO, "target", "release", "vcrdump")
 LITE_VERSION = 4  # bump to rebuild all live-view copies
-TEX_MAX = 1024
+TEX_MAX = 512  # livery textures for the live view (VRAM: a full grid froze the PC at 1024)
 ROLES = ("base_color", "normal", "metal_rough", "ao", "emissive")
 
 

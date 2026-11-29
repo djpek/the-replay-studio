@@ -1516,9 +1516,14 @@ fn advance_time(time: Res<Time>, mut playback: ResMut<Playback>, loaded: Option<
 fn place_cars(
     playback: Res<Playback>,
     loaded: Option<Res<Loaded>>,
-    mut cars: Query<(&CarVis, &mut Transform, &mut Visibility)>,
+    mut cars: Query<(&CarVis, &mut Transform, &mut Visibility), Without<MainCam>>,
+    cam_q: Query<&Transform, With<MainCam>>,
 ) {
     let Some(l) = loaded else { return };
+    // Cars far from the camera aren't drawn (a 44-car grid of detailed models
+    // pinned the GPU at 99%). LMU_CAR_DRAW_DIST to change, metres.
+    let cam_pos = cam_q.single().map(|t| t.translation).ok();
+    let draw = std::env::var("LMU_CAR_DRAW_DIST").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(400.0);
     for (cv, mut tf, mut vis) in &mut cars {
         match l
             .replay
@@ -1530,7 +1535,8 @@ fn place_cars(
                 tf.translation = to_bevy(s.pos);
                 tf.rotation =
                     rot_to_bevy(s.rot) * anim::body_tilt(&l.replay.cars[&cv.0], &l.odo, playback.t);
-                *vis = Visibility::Visible;
+                let near = cam_pos.is_none_or(|c| c.distance(tf.translation) < draw);
+                *vis = if near { Visibility::Visible } else { Visibility::Hidden };
             }
             None => *vis = Visibility::Hidden,
         }
@@ -1676,7 +1682,8 @@ fn camera_control(
                 if let Some((p, r, f)) = cams::onboard(&l.replay, &l.odo, &l.onboards, car, cam.onboard_view, playback.t) {
                     tf.translation = p;
                     tf.rotation = r;
-                    fov = f.to_radians();
+                    // the FOV slider overrides the camera's own FOV once moved
+                    fov = if cam.fov > 1.0 { cam.fov } else { f }.to_radians();
                 }
             }
         }

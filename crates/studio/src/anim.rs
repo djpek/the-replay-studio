@@ -38,6 +38,38 @@ pub struct RigNode {
     pub pivot: Vec3,
     /// Node rotation relative to the car root, to turn car-space rotations into local ones.
     pub rel: Quat,
+    /// Wheels: the real axle direction in car space (camber/toe baked into
+    /// the mesh tilt it off the car's X axis; spinning about X made the
+    /// wheel wobble).
+    pub axis: Vec3,
+}
+
+/// Direction of least spread of a set of points (a wheel's axle).
+fn thin_axis(pts: &[Vec3], prefer: Vec3) -> Option<Vec3> {
+    if pts.len() < 12 {
+        return None;
+    }
+    let c = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
+    let mut m = Mat3::ZERO;
+    for p in pts {
+        let d = *p - c;
+        m += Mat3::from_cols(d * d.x, d * d.y, d * d.z);
+    }
+    m *= 1.0 / pts.len() as f32;
+    // power iteration on (trace*I - C): its largest eigenvector is C's smallest
+    let tr = m.x_axis.x + m.y_axis.y + m.z_axis.z;
+    let a = Mat3::from_diagonal(Vec3::splat(tr)) - m;
+    let mut v = prefer;
+    for _ in 0..40 {
+        v = (a * v).normalize_or_zero();
+        if v == Vec3::ZERO {
+            return None;
+        }
+    }
+    let v = if v.dot(prefer) < 0.0 { -v } else { v };
+    // only accept an axis close to the expected one (a few degrees of camber /
+    // toe for wheels, the column rake for steering wheels)
+    (v.dot(prefer) > 0.75).then_some(v)
 }
 
 #[derive(Component, Default)]
@@ -133,6 +165,12 @@ pub fn rig_models(
                 .ok()
                 .and_then(|x| serde_json::from_str::<serde_json::Value>(&x.value).ok())
             {
+                // steering wheel: lmu_instance ".../WHEEL" (the steering column slot)
+                if x.get("lmu_instance").and_then(|v| v.as_str()).is_some_and(|s| s.ends_with("/WHEEL")) {
+                    tagged.insert(e);
+                    cands.push((e, raw, Some(Part::SteeringWheel), None));
+                    continue;
+                }
                 if let Some(wheel) = x.get("lmu_wheel").and_then(|v| v.as_str()) {
                     // brake calipers stay put (they steer but don't spin): leave them
                     if n.contains("_CAL_") || n.contains("CALIPER") {
@@ -240,6 +278,7 @@ pub fn rig_models(
             // Pivot: average centre of the meshes under this node, in node space.
             let (mut sum, mut n) = (Vec3::ZERO, 0.0);
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            let mut axle_pts: Vec<Vec3> = Vec::new();
             for d in std::iter::once(e).chain(children.iter_descendants(e)) {
                 let Some(aabb) = mesh3d
                     .get(d)
@@ -261,6 +300,16 @@ pub fn rig_models(
                     }
                 }
                 let ctr = m.transform_point3(Vec3::from(aabb.center));
+                if let Some(bevy::render::mesh::VertexAttributeValues::Float32x3(ps)) = mesh3d
+                    .get(d)
+                    .ok()
+                    .and_then(|mm| meshes.get(&mm.0))
+                    .and_then(|mm| mm.attribute(Mesh::ATTRIBUTE_POSITION))
+                {
+                    let to_car = up * base.compute_matrix() * m;
+                    let step = (ps.len() / 400).max(1);
+                    axle_pts.extend(ps.iter().step_by(step).map(|p| to_car.transform_point3(Vec3::from_array(*p))));
+                }
                 sum += ctr;
                 n += 1.0;
                 let car_pt = (up * base.compute_matrix()).transform_point3(ctr);
@@ -294,6 +343,11 @@ pub fn rig_models(
                 base: *base,
                 pivot,
                 rel,
+                axis: match part {
+                    Part::Wheel { .. } => thin_axis(&axle_pts, Vec3::X).unwrap_or(Vec3::X),
+                    Part::SteeringWheel => thin_axis(&axle_pts, Vec3::Z).unwrap_or(Vec3::Z),
+                    _ => Vec3::X,
+                },
             });
         }
         let _ = car_tf;
@@ -413,11 +467,11 @@ pub fn pose(rig: &Rig, car: &vcr::CarTrack, odo: &Odometers, t: f32) -> (Vec<Tra
             // Rotation wanted in car space (nose +Z, left +X, up +Y).
             let car_rot = match n.part {
                 Part::Wheel { front: true } => {
-                    Quat::from_rotation_y(steer) * Quat::from_rotation_x(roll)
+                    Quat::from_rotation_y(steer) * Quat::from_axis_angle(n.axis, roll)
                 }
-                Part::Wheel { front: false } => Quat::from_rotation_x(roll),
+                Part::Wheel { front: false } => Quat::from_axis_angle(n.axis, roll),
                 Part::Upright => Quat::from_rotation_y(steer),
-                Part::SteeringWheel => Quat::from_rotation_z(-steer * STEER_RATIO),
+                Part::SteeringWheel => Quat::from_axis_angle(n.axis, -steer * STEER_RATIO),
             };
             let local = n.rel.inverse() * car_rot * n.rel;
             let m = n.base.compute_matrix()
