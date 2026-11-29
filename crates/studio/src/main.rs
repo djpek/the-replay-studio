@@ -2084,7 +2084,7 @@ fn ui(
 fn render_paused_overlay(ctx: &egui::Context, state: &export::JobState, job: &export::RenderJob) {
     let screen = ctx.screen_rect();
     ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
+        egui::Order::Middle,
         egui::Id::new("render_pause_dim"),
     ))
     .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(225));
@@ -2110,7 +2110,12 @@ fn render_paused_overlay(ctx: &egui::Context, state: &export::JobState, job: &ex
                     let sz = t.size_vec2();
                     let h = (w * sz.y / sz.x).min(screen.height() * 0.62);
                     ui.add(egui::Image::new((t.id(), egui::vec2(h * sz.x / sz.y, h))));
-                    ui.label(egui::RichText::new("last finished frame").small().weak());
+                    let what = if state.preview.as_ref().is_some_and(|p| p.ends_with("preview.png")) {
+                        "quick preview (8 samples)"
+                    } else {
+                        "last finished frame"
+                    };
+                    ui.label(egui::RichText::new(what).small().weak());
                 } else {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| ui.label(egui::RichText::new("preview appears when the first frame is done").weak()));

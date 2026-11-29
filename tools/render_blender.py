@@ -1461,6 +1461,22 @@ def fit_to_vram(scene, shot):
                        f"{budget / 2**30:.1f} GB free) - close other GPU apps or use EEVEE")
 
 
+_LAST_STATS = [0.0]
+
+
+def _render_stats(stats):
+    """Blender's live render status ("... | Sample 64/185"): print it (at most
+    twice a second) so the studio can show sample progress."""
+    now = time.time()
+    if now - _LAST_STATS[0] > 0.5 and ("Sample" in stats or "samples" in stats):
+        _LAST_STATS[0] = now
+        print(stats, flush=True)
+
+
+if _render_stats not in bpy.app.handlers.render_stats:
+    bpy.app.handlers.render_stats.append(_render_stats)
+
+
 def render_safely(**kw):
     """Render; if the GPU runs out of memory, retry with smaller textures/tiles."""
     scene = bpy.context.scene
@@ -1524,13 +1540,32 @@ def main():
     say("STAGE", "rendering")
     t0 = time.time()
 
+    previewing = [False]
+
     def on_write(sc, *_):
-        say("FRAME", f"{sc.frame_current} {n} {time.time() - t0:.1f}")
+        if not previewing[0] and not shot.get("still_frame"):
+            say("FRAME", f"{sc.frame_current} {n} {time.time() - t0:.1f}")
 
     bpy.app.handlers.render_write.append(on_write)
     if shot.get("still_frame"):
         scene.frame_set(shot["still_frame"])
         photo = os.path.join(out, "photo.png")
+        # quick low-res preview first, so the studio has something to show
+        # while the full photo renders (Cycles keeps the scene loaded)
+        if scene.render.engine == "CYCLES" and not os.environ.get("LMU_NO_PREVIEW"):
+            try:
+                pct, smp = scene.render.resolution_percentage, scene.cycles.samples
+                scene.render.resolution_percentage = 25
+                scene.cycles.samples = 8
+                scene.render.filepath = os.path.join(out, "preview.png")
+                say("STAGE", "quick preview")
+                previewing[0] = True
+                bpy.ops.render.render(write_still=True)
+                previewing[0] = False
+                scene.render.resolution_percentage, scene.cycles.samples = pct, smp
+                say("STAGE", "rendering")
+            except Exception as e:  # noqa: BLE001
+                print(f"preview failed: {e}", flush=True)
         scene.render.filepath = photo
         render_safely(write_still=True)
         say("FRAME", f"1 1 {time.time() - t0:.1f}")

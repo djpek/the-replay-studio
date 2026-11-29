@@ -534,6 +534,8 @@ fn launch_blender(
                 std::env::var("LMU_BLENDER_MEM").unwrap_or_else(|_| "26G".into())
             ))
             .args(["nice", "-n", "10"])
+            // line-buffered stdout, so the "Sample n/m" progress reaches the log live
+            .args(if std::path::Path::new("/usr/bin/stdbuf").exists() { vec!["stdbuf", "-oL"] } else { vec![] })
             .arg(&blender);
         c
     } else {
@@ -619,7 +621,10 @@ fn launch_blender(
             }
             // live progress: samples in the current frame + newest image
             let sample = last_sample(&stdout_log);
-            let preview = newest_png(&frames_dir).or_else(|| photo_png.exists().then(|| photo_png.clone()));
+            let quick = frames_dir.with_file_name("preview.png");
+            let preview = newest_png(&frames_dir)
+                .or_else(|| photo_png.exists().then(|| photo_png.clone()))
+                .or_else(|| quick.exists().then_some(quick));
             {
                 let mut s = state.lock().unwrap();
                 if sample.is_some() {
