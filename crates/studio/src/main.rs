@@ -184,7 +184,15 @@ fn main() {
         )
         .add_systems(EguiContextPass, (ui, browser::browser_ui))
         .init_resource::<browser::Browser>()
-        .add_systems(Update, (fps_log, track_no_shadow, idle_while_rendering, free_gpu_for_render))
+        .add_systems(
+            Update,
+            (
+                fps_log,
+                track_no_shadow,
+                idle_while_rendering,
+                free_gpu_for_render,
+            ),
+        )
         .run();
 }
 
@@ -336,10 +344,20 @@ struct TrackModels(Vec<(String, String, Transform)>, Vec<String>);
 
 impl TrackModels {
     /// Loaded on first use (old fallback tracks, only for replays with no game track).
-    fn find(&self, info: &vcr::TrackInfo, assets: &AssetServer) -> Option<(Handle<Scene>, Transform)> {
+    fn find(
+        &self,
+        info: &vcr::TrackInfo,
+        assets: &AssetServer,
+    ) -> Option<(Handle<Scene>, Transform)> {
         let key = format!("{} {}", info.scene, info.location).to_uppercase();
-        let (_, file, t) = self.0.iter().find(|(pat, _, _)| key.contains(pat.as_str()))?;
-        Some((assets.load(GltfAssetLabel::Scene(0).from_asset(file.clone())), *t))
+        let (_, file, t) = self
+            .0
+            .iter()
+            .find(|(pat, _, _)| key.contains(pat.as_str()))?;
+        Some((
+            assets.load(GltfAssetLabel::Scene(0).from_asset(file.clone())),
+            *t,
+        ))
     }
 
     fn find_file(&self, info: &vcr::TrackInfo) -> Option<(String, Transform)> {
@@ -536,12 +554,21 @@ impl LmuAssets {
         let path = models_dir().join("lmu/index.json");
         match std::fs::read_to_string(&path).map(|t| serde_json::from_str::<Idx>(&t)) {
             Ok(Ok(i)) => {
-                info!("LMU assets: {} tracks, {} liveries", i.tracks.len(), i.vehicles.len());
+                info!(
+                    "LMU assets: {} tracks, {} liveries",
+                    i.tracks.len(),
+                    i.vehicles.len()
+                );
                 let ride = std::fs::read_to_string(models_dir().join("lmu/ride_height.json"))
                     .ok()
                     .and_then(|t| serde_json::from_str(&t).ok())
                     .unwrap_or_default();
-                Self { tracks: i.tracks, vehicles: i.vehicles, scenes: default(), ride }
+                Self {
+                    tracks: i.tracks,
+                    vehicles: i.vehicles,
+                    scenes: default(),
+                    ride,
+                }
             }
             Ok(Err(e)) => {
                 warn!("{}: {e}", path.display());
@@ -574,19 +601,27 @@ impl LmuAssets {
     /// liveries, picked by driver name (stable, and varied across the grid).
     pub fn livery_key(&self, vehicle: &str, driver: &str) -> String {
         let key = vehicle.to_uppercase();
-        let Some(v) = self.vehicles.get(&key) else { return key };
+        let Some(v) = self.vehicles.get(&key) else {
+            return key;
+        };
         if !key.starts_with("397") {
             return key;
         }
         let ready: Vec<&String> = v
             .team_liveries
             .iter()
-            .filter(|k| models_dir().join(format!("lmu/liveries/{k}/livery.json")).exists())
+            .filter(|k| {
+                models_dir()
+                    .join(format!("lmu/liveries/{k}/livery.json"))
+                    .exists()
+            })
             .collect();
         if ready.is_empty() {
             return key;
         }
-        let h = driver.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+        let h = driver
+            .bytes()
+            .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
         ready[h as usize % ready.len()].clone()
     }
 
@@ -984,7 +1019,13 @@ fn load_pending(
                 s.load_meshes = bevy::asset::RenderAssetUsages::RENDER_WORLD;
             },
         );
-        commands.spawn((SceneRoot(scene.clone()), Transform::default(), SceneEntity, TrackRoot, NativeTrack));
+        commands.spawn((
+            SceneRoot(scene.clone()),
+            Transform::default(),
+            SceneEntity,
+            TrackRoot,
+            NativeTrack,
+        ));
         // already in replay coordinates: nothing to snap
         ground_state.done = true;
         Some((scene, Transform::default()))
@@ -1097,7 +1138,15 @@ fn load_pending(
         }
     }
 
-    spawn_cars(&mut commands, &mut meshes, &mut mats, &models, &mut lmu, &assets, &replay);
+    spawn_cars(
+        &mut commands,
+        &mut meshes,
+        &mut mats,
+        &models,
+        &mut lmu,
+        &assets,
+        &replay,
+    );
 
     playback.t = capture.at.unwrap_or_else(|| interesting_start(&replay));
     playback.playing = capture.path.is_none();
@@ -1235,7 +1284,10 @@ fn spawn_cars(
     for id in replay.cars.keys() {
         let team = replay.driver(*id).map(|d| d.team.as_str()).unwrap_or("?");
         let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
-        let game = lmu.vehicle(vehicle).cloned().map(|v| (lmu.scene(assets, &v), lmu.model_tf(&v)));
+        let game = lmu
+            .vehicle(vehicle)
+            .cloned()
+            .map(|v| (lmu.scene(assets, &v), lmu.model_tf(&v)));
         let driver_name = replay.driver(*id).map(|d| d.name.as_str()).unwrap_or("");
         let livery = game
             .as_ref()
@@ -1618,6 +1670,33 @@ fn ui(
     mut export_req: ResMut<export::ExportRequest>,
 ) {
     let ctx = contexts.ctx_mut();
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = egui::Color32::from_rgb(20, 24, 31);
+    visuals.window_fill = egui::Color32::from_rgb(25, 30, 38);
+    visuals.faint_bg_color = egui::Color32::from_rgb(34, 40, 50);
+    visuals.extreme_bg_color = egui::Color32::from_rgb(15, 19, 25);
+    visuals.code_bg_color = egui::Color32::from_rgb(28, 33, 42);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(83, 190, 239);
+    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(112, 208, 255));
+    visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(28, 33, 42);
+    visuals.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 83, 94));
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(43, 49, 60);
+    visuals.widgets.inactive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(82, 91, 103));
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(54, 65, 78);
+    visuals.widgets.hovered.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(92, 193, 239));
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(41, 126, 169);
+    visuals.widgets.active.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(119, 214, 255));
+    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(10);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(10);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(10);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(10);
+    ctx.set_visuals(visuals);
     flags.egui_pointer = ctx.wants_pointer_input() || ctx.is_pointer_over_area();
     flags.egui_keyboard = ctx.wants_keyboard_input();
     let clean = capture.clean; // --clean: hide panels for cinematic shots
@@ -1626,16 +1705,29 @@ fn ui(
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                ui.centered_and_justified(|ui| {
-                    let msg = flags
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "Pick a replay, or drop a .Vcr here".into());
-                    ui.heading(msg);
-                });
+                if job.0.lock().unwrap().running {
+                    ui.centered_and_justified(|ui| ui.label(""));
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        let msg = flags
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "Pick a replay, or drop a .Vcr here".into());
+                        ui.heading(msg);
+                    });
+                }
             });
+        let state = job.0.lock().unwrap().clone();
+        if state.running {
+            render_paused_overlay(ctx, &state, &job);
+        }
         return;
     };
+
+    let render_state = job.0.lock().unwrap().clone();
+    if render_state.running {
+        render_paused_overlay(ctx, &render_state, &job);
+    }
 
     // Keyboard: K = keyframe at current camera, P = preview path, Delete = remove selected.
     if !flags.egui_keyboard && !clean {
@@ -1809,6 +1901,57 @@ fn ui(
     }
 }
 
+fn render_paused_overlay(ctx: &egui::Context, state: &export::JobState, job: &export::RenderJob) {
+    let screen = ctx.screen_rect();
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("render_pause_dim"),
+    ))
+    .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(205));
+    egui::Area::new(egui::Id::new("render_paused_card"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(370.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("◉  VIEWPORT PAUSED WHILE RENDERING")
+                            .strong()
+                            .color(egui::Color32::from_rgb(102, 207, 250)),
+                    );
+                    ui.add_space(8.0);
+                    ui.heading("Your render is in progress");
+                    ui.label(egui::RichText::new(state.stage.as_str()).weak());
+                });
+                ui.add_space(12.0);
+                let fraction = if state.total > 0 {
+                    state.done as f32 / state.total as f32
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(370.0)
+                        .text(format!("{}/{} frames", state.done, state.total)),
+                );
+                ui.horizontal(|ui| {
+                    if let Some(started) = state.started {
+                        ui.label(format!(
+                            "Elapsed {}",
+                            fmt_dur(started.elapsed().as_secs_f32())
+                        ));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("⏹ Cancel render").clicked() {
+                            job.0.lock().unwrap().cancel = true;
+                        }
+                    });
+                });
+            });
+        });
+}
+
 fn toggle_preview(cam: &mut CamState, playback: &mut Playback, path: &path::CamPath) {
     if cam.mode == CamMode::Path {
         cam.mode = CamMode::Free;
@@ -1848,7 +1991,14 @@ fn path_panel(
     job: &export::RenderJob,
     export_req: &mut export::ExportRequest,
 ) {
-    egui::SidePanel::right("path_panel").default_width(300.0).resizable(true).show(ctx, |ui| {
+    egui::SidePanel::right("path_panel").default_width(360.0).resizable(true).show(ctx, |ui| {
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(25, 30, 38))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(82, 91, 103)))
+            .inner_margin(egui::Margin::same(12))
+            .corner_radius(egui::CornerRadius::same(16))
+            .show(ui, |ui| {
+        ui.add_space(2.0);
         ui.heading("🎥 Camera path");
         ui.label(egui::RichText::new("Fly the free camera (1), pause where you want a shot, press K. Repeat, then P to preview.").small().weak());
         ui.add_space(4.0);
@@ -1923,6 +2073,20 @@ fn path_panel(
         if let Some(i) = del {
             cam_path.remove(i);
         }
+        if let Some(i) = cam_path.selected.filter(|&i| i < cam_path.keys.len()) {
+            ui.horizontal(|ui| {
+                ui.label("Selected FOV");
+                let mut fov = cam_path.keys[i].fov;
+                if ui.add(egui::Slider::new(&mut fov, 5.0..=100.0).suffix("°")).changed() {
+                    cam_path.keys[i].fov = fov;
+                    cam_path.save();
+                }
+                if ui.small_button("↺").on_hover_text("reset selected FOV to 50°").clicked() {
+                    cam_path.keys[i].fov = 50.0;
+                    cam_path.save();
+                }
+            });
+        }
         if retime {
             cam_path.sort();
             cam_path.save();
@@ -1935,8 +2099,16 @@ fn path_panel(
             cam_path.selected = None;
             cam_path.save();
         }
+            });
 
         ui.add_space(8.0);
+        ui.add_space(2.0);
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(25, 30, 38))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(82, 91, 103)))
+            .inner_margin(egui::Margin::same(12))
+            .corner_radius(egui::CornerRadius::same(16))
+            .show(ui, |ui| {
         ui.heading("🎬 Render (Blender)");
         egui::Grid::new("export_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label("Resolution");
@@ -1982,6 +2154,27 @@ fn path_panel(
             }
             ui.label("Motion blur");
             ui.checkbox(&mut settings.motion_blur, "");
+            ui.end_row();
+            ui.label("Aperture");
+            ui.horizontal(|ui| {
+                ui.label(format!("f/{:.1}", settings.aperture_fstop));
+                ui.add(egui::Slider::new(&mut settings.aperture_fstop, 0.7..=22.0).logarithmic(true));
+                if ui.small_button("↺").on_hover_text("reset aperture to f/4").clicked() {
+                    settings.aperture_fstop = 4.0;
+                }
+            });
+            ui.end_row();
+            ui.label("Focus");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.autofocus, "Auto").on_hover_text("track the nearest car near the center of frame");
+                if !settings.autofocus {
+                    ui.add(egui::Slider::new(&mut settings.focus_distance, 1.0..=500.0).suffix(" m"));
+                }
+                if ui.small_button("↺").on_hover_text("reset focus mode and distance").clicked() {
+                    settings.autofocus = true;
+                    settings.focus_distance = 30.0;
+                }
+            });
             ui.end_row();
             ui.label("Cars within");
             ui.add(egui::Slider::new(&mut settings.car_radius, 100.0..=3000.0).suffix(" m"));
@@ -2050,6 +2243,7 @@ fn path_panel(
                 }
             });
         }
+            });
     });
 }
 
@@ -2107,11 +2301,19 @@ fn run_export(
             .unwrap_or("");
         if let Some(v) = lmu.vehicle(vehicle) {
             // full-detail base model for Blender (its .blend has the lights) + livery
-            let file = v.base_blend.clone().filter(|b| std::path::Path::new(b).exists()).unwrap_or(v.base_glb.clone());
+            let file = v
+                .base_blend
+                .clone()
+                .filter(|b| std::path::Path::new(b).exists())
+                .unwrap_or(v.base_glb.clone());
             models.insert(*id, (file, lmu.model_tf(v)));
             let drv = l.replay.driver(*id).map(|d| d.name.as_str()).unwrap_or("");
             let key = lmu.livery_key(vehicle, drv);
-            let lj = lmu.vehicles.get(&key).map(|x| x.livery_json.clone()).unwrap_or(v.livery_json.clone());
+            let lj = lmu
+                .vehicles
+                .get(&key)
+                .map(|x| x.livery_json.clone())
+                .unwrap_or(v.livery_json.clone());
             liveries.insert(*id, (lj, v.default_livery_json.clone()));
         } else if let Some(m) = car_models.find_file(vehicle) {
             models.insert(*id, m);
@@ -2126,7 +2328,11 @@ fn run_export(
         track_model: lmu
             .track(&l.replay.track)
             .map(|t| {
-                let f = t.blend.clone().filter(|b| std::path::Path::new(b).exists()).unwrap_or(t.glb.clone());
+                let f = t
+                    .blend
+                    .clone()
+                    .filter(|b| std::path::Path::new(b).exists())
+                    .unwrap_or(t.glb.clone());
                 (f, Transform::default())
             })
             .or_else(|| track_models.find_file(&l.replay.track)),
@@ -2210,21 +2416,32 @@ fn apply_liveries(
     names: Query<&Name>,
     extras: Query<&bevy::gltf::GltfExtras>,
     mut vis: Query<&mut Visibility>,
-    mesh_mats: Query<(&MeshMaterial3d<StandardMaterial>, Option<&bevy::gltf::GltfMaterialName>)>,
+    mesh_mats: Query<(
+        &MeshMaterial3d<StandardMaterial>,
+        Option<&bevy::gltf::GltfMaterialName>,
+    )>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     assets: Res<AssetServer>,
     mut tex_cache: ResMut<LiveryTextures>,
 ) {
-    use bevy::image::{ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor, ImageAddressMode};
+    use bevy::image::{
+        ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor,
+    };
     for (car, pending) in &cars {
         // wait until the base scene has spawned its meshes
-        if !children.iter_descendants(car).any(|e| mesh_mats.contains(e)) {
+        if !children
+            .iter_descendants(car)
+            .any(|e| mesh_mats.contains(e))
+        {
             continue;
         }
         let liv = &pending.livery;
         let show: std::collections::HashSet<&str> = liv.show.iter().map(|s| s.as_str()).collect();
         let hide: std::collections::HashSet<&str> = liv.hide.iter().map(|s| s.as_str()).collect();
-        let mut copies: std::collections::HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>> = default();
+        let mut copies: std::collections::HashMap<
+            AssetId<StandardMaterial>,
+            Handle<StandardMaterial>,
+        > = default();
         for e in children.iter_descendants(car).collect::<Vec<_>>() {
             if let Ok(name) = names.get(e) {
                 let n = name.as_str();
@@ -2243,21 +2460,32 @@ fn apply_liveries(
                     .and_then(|v| v.as_str())
                     .is_some_and(|v| v != "sharp");
                 if x.is_some() || show.contains(n) || hide.contains(n) {
-                    let visible = (default_visible || show.contains(n)) && !hide.contains(n) && !rim_alt;
+                    let visible =
+                        (default_visible || show.contains(n)) && !hide.contains(n) && !rim_alt;
                     if let Ok(mut v) = vis.get_mut(e) {
-                        *v = if visible { Visibility::Inherited } else { Visibility::Hidden };
+                        *v = if visible {
+                            Visibility::Inherited
+                        } else {
+                            Visibility::Hidden
+                        };
                     } else if !visible {
                         commands.entity(e).insert(Visibility::Hidden);
                     }
                 }
             }
-            let Ok((mm, mname)) = mesh_mats.get(e) else { continue };
-            let Some(swaps) = mname.and_then(|m| liv.materials.get(m.0.as_str())) else { continue };
+            let Ok((mm, mname)) = mesh_mats.get(e) else {
+                continue;
+            };
+            let Some(swaps) = mname.and_then(|m| liv.materials.get(m.0.as_str())) else {
+                continue;
+            };
             let id = mm.0.id();
             let handle = if let Some(h) = copies.get(&id) {
                 h.clone()
             } else {
-                let Some(base) = mats.get(id).cloned() else { continue };
+                let Some(base) = mats.get(id).cloned() else {
+                    continue;
+                };
                 let mut m = base;
                 for (role, file) in swaps {
                     let path = format!("{}/{}", pending.dir, file);
@@ -2393,8 +2621,12 @@ fn idle_while_rendering(
         *was = running;
         *winit = if running {
             bevy::winit::WinitSettings {
-                focused_mode: bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_secs(1)),
-                unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_secs(2)),
+                focused_mode: bevy::winit::UpdateMode::reactive_low_power(
+                    std::time::Duration::from_secs(1),
+                ),
+                unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(
+                    std::time::Duration::from_secs(2),
+                ),
             }
         } else {
             bevy::winit::WinitSettings::game()
@@ -2412,7 +2644,11 @@ fn fps_log(time: Res<Time>, mut acc: Local<(f32, u32, f32)>) {
     acc.1 += 1;
     acc.2 = acc.2.max(dt);
     if acc.0 >= 2.0 {
-        info!("fps {:.1}  worst frame {:.0} ms", acc.1 as f32 / acc.0, acc.2 * 1000.0);
+        info!(
+            "fps {:.1}  worst frame {:.0} ms",
+            acc.1 as f32 / acc.0,
+            acc.2 * 1000.0
+        );
         *acc = (0.0, 0, 0.0);
     }
 }
@@ -2459,7 +2695,9 @@ fn capture(
                 } else {
                     path.clone()
                 };
-                commands.spawn(Screenshot::primary_window()).observe(save_rgb(out));
+                commands
+                    .spawn(Screenshot::primary_window())
+                    .observe(save_rgb(out));
             }
         } else if cap.frames >= 600 + 4 * n + 40 {
             exit.write(AppExit::Success);

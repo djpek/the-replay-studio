@@ -37,6 +37,10 @@ pub struct ExportSettings {
     /// Cycles: OpenImageDenoise on the GPU
     pub denoise: bool,
     pub motion_blur: bool,
+    /// Camera depth of field controls. Focus distance is in metres.
+    pub aperture_fstop: f32,
+    pub autofocus: bool,
+    pub focus_distance: f32,
     /// Only cars that come within this distance of the camera are exported.
     pub car_radius: f32,
     /// Hide the generated track / track model (cars only, e.g. for testing).
@@ -58,6 +62,9 @@ impl Default for ExportSettings {
             cycles_samples: 185,
             denoise: false,
             motion_blur: true,
+            aperture_fstop: 4.0,
+            autofocus: true,
+            focus_distance: 30.0,
             car_radius: 250.0,
             preview_frames: false,
         }
@@ -151,6 +158,9 @@ struct Shot<'a> {
     samples: u32,
     denoise: bool,
     motion_blur: bool,
+    aperture_fstop: f32,
+    autofocus: bool,
+    focus_distance: f32,
     preview: bool,
     out_dir: String,
     frame_count: usize,
@@ -286,13 +296,19 @@ pub fn export_and_render(
             .collect();
         let engine: Vec<[f32; 3]> = times
             .iter()
-            .map(|&t| match (car.state_at(t), car.state_at(t - 0.05), car.state_at(t + 0.05)) {
-                (Some(s), Some(a), Some(b)) => {
-                    let v = to_bevy(a.pos).distance(to_bevy(b.pos)) / 0.1;
-                    [s.rpm, s.throttle, if v < 150.0 { v } else { 0.0 }]
+            .map(|&t| {
+                match (
+                    car.state_at(t),
+                    car.state_at(t - 0.05),
+                    car.state_at(t + 0.05),
+                ) {
+                    (Some(s), Some(a), Some(b)) => {
+                        let v = to_bevy(a.pos).distance(to_bevy(b.pos)) / 0.1;
+                        [s.rpm, s.throttle, if v < 150.0 { v } else { 0.0 }]
+                    }
+                    (Some(s), _, _) => [s.rpm, s.throttle, 0.0],
+                    _ => [0.0, 0.0, 0.0],
                 }
-                (Some(s), _, _) => [s.rpm, s.throttle, 0.0],
-                _ => [0.0, 0.0, 0.0],
             })
             .collect();
         let team = drv.map(|d| d.team.clone()).unwrap_or_default();
@@ -360,6 +376,9 @@ pub fn export_and_render(
         },
         denoise: settings.denoise,
         motion_blur: settings.motion_blur,
+        aperture_fstop: settings.aperture_fstop,
+        autofocus: settings.autofocus,
+        focus_distance: settings.focus_distance,
         preview: settings.preview_frames,
         out_dir: out_dir.to_string_lossy().into_owned(),
         frame_count: n,
@@ -384,7 +403,13 @@ pub fn export_and_render(
         shot_path.display()
     );
 
-    launch_blender(&input.repo, &shot_path, &out_dir, if photo { 1 } else { n as u32 }, job)?;
+    launch_blender(
+        &input.repo,
+        &shot_path,
+        &out_dir,
+        if photo { 1 } else { n as u32 },
+        job,
+    )?;
     Ok(out_dir)
 }
 
@@ -422,7 +447,8 @@ fn launch_blender(
         c.env("XDG_RUNTIME_DIR", &rt)
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
-                std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_else(|_| format!("unix:path={rt}/bus")),
+                std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                    .unwrap_or_else(|_| format!("unix:path={rt}/bus")),
             )
             .args(["--user", "--scope", "--quiet", "-p"])
             .arg(format!(
@@ -539,7 +565,11 @@ fn find_blender() -> String {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let ver = name.strip_prefix("blender-")?.split('-').next()?.to_string();
+            let ver = name
+                .strip_prefix("blender-")?
+                .split('-')
+                .next()?
+                .to_string();
             let v: Vec<u32> = ver.split('.').filter_map(|x| x.parse().ok()).collect();
             let bin = e.path().join("blender");
             bin.exists().then_some((v, bin))

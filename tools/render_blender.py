@@ -1135,26 +1135,29 @@ def build(shot):
     animate(cam, "rotation_quaternion", [[q[k] for q in cr] for k in range(4)], frames)
     animate(cam_data, "lens", [lens], frames)
 
-    # Depth of field: focus on the car nearest the middle of the frame.
-    focus, cur = [], None
-    for i in range(len(cl)):
-        fwd = cr[i] @ Vector((0, 0, -1))
-        best = None
-        for path in car_paths:
-            if i >= len(path):
-                continue
-            v = path[i] - cl[i]
-            dist = v.length
-            if dist < 1.0 or dist > 250.0:
-                continue
-            ang = fwd.angle(v, math.pi)
-            if ang < math.radians(20) and (best is None or ang < best[0]):
-                best = (ang, dist)
-        target = best[1] if best else (cur or 30.0)
-        cur = target if cur is None else cur + (target - cur) * 0.25
-        focus.append(cur)
+    # Depth of field can track the nearest car in frame or use a fixed focus.
     cam_data.dof.use_dof = True
-    cam_data.dof.aperture_fstop = 4.0
+    cam_data.dof.aperture_fstop = max(0.1, float(shot.get("aperture_fstop", 4.0)))
+    if shot.get("autofocus", True):
+        focus, cur = [], None
+        for i in range(len(cl)):
+            fwd = cr[i] @ Vector((0, 0, -1))
+            best = None
+            for path in car_paths:
+                if i >= len(path):
+                    continue
+                v = path[i] - cl[i]
+                dist = v.length
+                if dist < 1.0 or dist > 250.0:
+                    continue
+                ang = fwd.angle(v, math.pi)
+                if ang < math.radians(20) and (best is None or ang < best[0]):
+                    best = (ang, dist)
+            target = best[1] if best else (cur or float(shot.get("focus_distance", 30.0)))
+            cur = target if cur is None else cur + (target - cur) * 0.25
+            focus.append(cur)
+    else:
+        focus = [max(0.1, float(shot.get("focus_distance", 30.0)))] * len(cl)
     animate(cam_data, "dof.focus_distance", [focus], frames)
 
     # Sun + sky.
