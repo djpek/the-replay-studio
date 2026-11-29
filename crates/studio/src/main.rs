@@ -12,6 +12,7 @@ mod browser;
 mod cams;
 mod dash;
 mod mips;
+mod liveries;
 mod export;
 mod ground;
 mod path;
@@ -86,6 +87,7 @@ fn parse_args() -> Args {
                     "chase" => Some(CamMode::Chase),
                     "orbit" => Some(CamMode::Orbit),
                     "onboard" => Some(CamMode::Onboard),
+                    "relative" => Some(CamMode::Relative),
                     "tv" => Some(CamMode::Tv),
                     "path" => Some(CamMode::Path),
                     _ => None,
@@ -186,7 +188,10 @@ fn main() {
             )
                 .chain(),
         )
-        .add_systems(EguiContextPass, (ui, browser::browser_ui))
+        .add_systems(EguiContextPass, (ui, browser::browser_ui, liveries::liveries_ui, onboard_tuner_ui))
+        .insert_resource(CamTweaks { t: cams::load_tweaks(), saved: true })
+        .init_resource::<liveries::Liveries>()
+        .add_systems(Update, (liveries::livery_jobs, liveries::livery_respawn).chain().after(load_pending).before(place_cars))
         .init_resource::<browser::Browser>()
         .init_resource::<dash::DashState>()
         .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
@@ -250,6 +255,8 @@ enum CamMode {
     Tv,
     /// Fixed to the car (cockpit, T-cam, bonnet, ...).
     Onboard,
+    /// Locked to the car wherever you put it (BeamNG's relative camera).
+    Relative,
     /// Follow the keyframed camera path.
     Path,
 }
@@ -270,6 +277,32 @@ struct CamState {
     /// Record cuts: while playing, every camera / car / view change adds a keyframe.
     recording: bool,
     rec_last: Option<(CamMode, Option<u8>, u8)>,
+    /// Relative camera: position in the car frame and rotation (yaw, pitch, roll).
+    rel_pos: Vec3,
+    rel_rot: Vec3,
+    rel_speed: f32,
+    /// set up for this entry into the relative mode
+    rel_ready: bool,
+    /// onboard camera tuner window
+    tuner: bool,
+}
+
+impl CamState {
+    fn rel_quat(&self) -> Quat {
+        Quat::from_euler(EulerRot::YXZ, self.rel_rot.x, self.rel_rot.y, self.rel_rot.z)
+    }
+    fn rel_default(&mut self) {
+        // behind and above, looking at the car's nose
+        self.rel_pos = Vec3::new(0.0, 1.6, -6.5);
+        self.rel_rot = Vec3::new(std::f32::consts::PI, -0.12, 0.0);
+    }
+}
+
+/// Saved onboard camera tuning (models/lmu/cam_tweaks.json).
+#[derive(Resource)]
+struct CamTweaks {
+    t: cams::Tweaks,
+    saved: bool,
 }
 
 /// Keyframe for the camera that's on screen: live cameras (chase, orbit, TV,
@@ -282,6 +315,11 @@ fn key_for(cam: &CamState, t: f32, tf: &Transform, fov: f32) -> path::Key {
             CamMode::Orbit => path::KeyCam::Orbit { car, yaw: cam.yaw, pitch: cam.pitch, dist: cam.orbit_dist },
             CamMode::Tv => path::KeyCam::Tv { car },
             CamMode::Onboard => path::KeyCam::Onboard { car, view: cam.onboard_view },
+            CamMode::Relative => path::KeyCam::Relative {
+                car,
+                pos: cam.rel_pos.to_array(),
+                rot: cam.rel_quat().to_array(),
+            },
             CamMode::Free | CamMode::Path => path::KeyCam::Free,
         };
     }
@@ -526,6 +564,8 @@ pub struct LmuAssets {
     pub cams: std::collections::HashMap<String, cams::CarCams>,
     /// car model -> lowest tyre point below the model origin (models/lmu/wheel_bottom.json)
     pub wheel_bottom: std::collections::HashMap<String, f32>,
+    /// driver name -> livery key picked in the Liveries window (models/lmu/custom/assign.json)
+    pub custom_assign: std::collections::HashMap<String, String>,
 }
 
 #[derive(serde::Deserialize, Clone)]
@@ -614,6 +654,10 @@ impl LmuAssets {
                         .ok()
                         .and_then(|t| serde_json::from_str(&t).ok())
                         .unwrap_or_default(),
+                    custom_assign: std::fs::read_to_string(models_dir().join("lmu/custom/assign.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok())
+                        .unwrap_or_default(),
                 }
             }
             Ok(Err(e)) => {
@@ -645,7 +689,22 @@ impl LmuAssets {
     /// Livery to show for a replay vehicle. Player-livery cars (397_..) have
     /// no paint in the game files: give them one of the same car's team
     /// liveries, picked by driver name (stable, and varied across the grid).
-    pub fn livery_key(&self, vehicle: &str, driver: &str) -> String {
+    /// Picked in the Liveries window first, then the player's own custom
+    /// paint (extracted from the game's livery cache, keyed by the replay's
+    /// livery id).
+    pub fn livery_key(&self, vehicle: &str, driver: &str, uid: &str) -> String {
+        if let Some(k) = self.custom_assign.get(driver).filter(|k| !k.is_empty()) {
+            if models_dir().join(format!("lmu/liveries/{k}/livery.json")).exists() {
+                return k.clone();
+            }
+        }
+        if uid.len() == 24
+            && models_dir()
+                .join(format!("lmu/liveries/CUSTOM_{uid}/livery.json"))
+                .exists()
+        {
+            return format!("CUSTOM_{uid}");
+        }
         let key = vehicle.to_uppercase();
         let Some(v) = self.vehicles.get(&key) else {
             return key;
@@ -1030,6 +1089,7 @@ fn load_pending(
     mut lmu: ResMut<LmuAssets>,
     mut cam_path: ResMut<path::CamPath>,
     mut ground_state: ResMut<ground::GroundState>,
+    tweaks: Res<CamTweaks>,
 ) {
     let Some(path) = pending.0.take() else { return };
     *ground_state = ground::GroundState::default();
@@ -1218,13 +1278,16 @@ fn load_pending(
     let mut onboards = cams::Onboards::new();
     for id in replay.cars.keys() {
         let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
-        if let Some(v) = lmu.vehicle(vehicle) {
-            if let Some(c) = lmu.cams.get(&v.car) {
-                let ride = -lmu.model_tf(v).translation.y;
-                onboards.insert(*id, cams::convert(c, ride));
-            }
-        }
+        let views = match lmu.vehicle(vehicle) {
+            Some(v) => match lmu.cams.get(&v.car) {
+                Some(c) => cams::convert(c, -lmu.model_tf(v).translation.y, &v.car),
+                None => cams::generic_views(&v.car),
+            },
+            None => cams::generic_views("generic"),
+        };
+        onboards.insert(*id, views);
     }
+    cams::apply_tweaks(&mut onboards, &tweaks.t);
     commands.insert_resource(Loaded {
         name,
         path: path.clone(),
@@ -1350,9 +1413,10 @@ fn spawn_cars(
             .cloned()
             .map(|v| (lmu.scene(assets, &v), lmu.model_tf(&v)));
         let driver_name = replay.driver(*id).map(|d| d.name.as_str()).unwrap_or("");
+        let uid = replay.driver(*id).map(|d| d.vehicle_uid.as_str()).unwrap_or("");
         let livery = game
             .as_ref()
-            .and_then(|_| LmuAssets::live_livery(&lmu.livery_key(vehicle, driver_name)));
+            .and_then(|_| LmuAssets::live_livery(&lmu.livery_key(vehicle, driver_name, uid)));
         if let Some((scene, model_tf)) = game.or_else(|| models.find(vehicle, assets)) {
             // Real model: nose +Z, wheels on y = 0, metres, same as the block car.
             commands
@@ -1479,6 +1543,7 @@ fn keyboard(
         (KeyCode::Digit3, CamMode::Orbit),
         (KeyCode::Digit4, CamMode::Tv),
         (KeyCode::Digit5, CamMode::Onboard),
+        (KeyCode::Digit6, CamMode::Relative),
     ] {
         if keys.just_pressed(k) {
             cam.mode = m;
@@ -1613,6 +1678,9 @@ fn camera_control(
         cam.fly_speed = 40.0;
         cam.orbit_dist = 12.0;
     }
+    if cam.mode != CamMode::Relative {
+        cam.rel_ready = false;
+    }
 
     match cam.mode {
         CamMode::Free => {
@@ -1693,6 +1761,65 @@ fn camera_control(
             }
         }
         CamMode::Path => {}
+        CamMode::Relative => {
+            if let (Some(car), Some(l)) = (cam.car, loaded.as_ref()) {
+                if let Some((p, r)) = cams::car_pose(&l.replay, &l.odo, car, playback.t) {
+                    if !cam.rel_ready {
+                        // lock the camera to the car right where it is now
+                        cam.rel_ready = true;
+                        if cam.rel_speed == 0.0 {
+                            cam.rel_speed = 3.0;
+                        }
+                        let local = r.inverse() * (tf.translation - p);
+                        if local.length() < 40.0 {
+                            cam.rel_pos = local;
+                            let (y, x, z) = (r.inverse() * tf.rotation).to_euler(EulerRot::YXZ);
+                            cam.rel_rot = Vec3::new(y, x, z);
+                        } else {
+                            cam.rel_default();
+                        }
+                    }
+                    if looking {
+                        cam.rel_rot.x -= mouse.x * 0.003;
+                        cam.rel_rot.y = (cam.rel_rot.y - mouse.y * 0.003).clamp(-1.55, 1.55);
+                    }
+                    cam.rel_speed = (cam.rel_speed * (1.0 + wheel * 0.1)).clamp(0.2, 60.0);
+                    let q = cam.rel_quat();
+                    let mut v = Vec3::ZERO;
+                    if !flags.egui_keyboard {
+                        for (k, d) in [
+                            (KeyCode::KeyW, Vec3::NEG_Z),
+                            (KeyCode::KeyS, Vec3::Z),
+                            (KeyCode::KeyA, Vec3::NEG_X),
+                            (KeyCode::KeyD, Vec3::X),
+                        ] {
+                            if keys.pressed(k) {
+                                v += q * d;
+                            }
+                        }
+                        // up / down along the car's own up
+                        if keys.pressed(KeyCode::KeyE) {
+                            v += Vec3::Y;
+                        }
+                        if keys.pressed(KeyCode::KeyQ) {
+                            v -= Vec3::Y;
+                        }
+                        // roll
+                        if keys.pressed(KeyCode::KeyZ) {
+                            cam.rel_rot.z += 0.8 * dt;
+                        }
+                        if keys.pressed(KeyCode::KeyC) {
+                            cam.rel_rot.z -= 0.8 * dt;
+                        }
+                    }
+                    let boost = if keys.pressed(KeyCode::ShiftLeft) { 4.0 } else { 1.0 };
+                    let speed = cam.rel_speed * boost;
+                    cam.rel_pos += v.normalize_or_zero() * speed * dt;
+                    tf.translation = p + r * cam.rel_pos;
+                    tf.rotation = (r * cam.rel_quat()).normalize();
+                }
+            }
+        }
         CamMode::Onboard => {
             if let (Some(car), Some(l)) = (cam.car, loaded.as_ref()) {
                 if let Some((p, r, f)) = cams::onboard(&l.replay, &l.odo, &l.onboards, car, cam.onboard_view, playback.t) {
@@ -2002,9 +2129,18 @@ fn ui(
                     (CamMode::Orbit, "3 Orbit"),
                     (CamMode::Tv, "4 TV"),
                     (CamMode::Onboard, "5 Onboard"),
+                    (CamMode::Relative, "6 Relative"),
                     (CamMode::Path, "P Path"),
                 ] {
                     ui.selectable_value(&mut cam.mode, m, label);
+                }
+                if cam.mode == CamMode::Relative {
+                    ui.label(egui::RichText::new("RMB look · WASD/QE move · Z/C roll · wheel speed").weak().small())
+                        .on_hover_text("The camera stays locked to the car wherever you put it. Keyframes keep it locked.");
+                    if ui.small_button("Reset").clicked() {
+                        cam.rel_default();
+                        cam.rel_ready = true;
+                    }
                 }
                 if cam.mode == CamMode::Onboard {
                     let names = cams::view_names(&l.onboards, cam.car);
@@ -2018,6 +2154,8 @@ fn ui(
                         })
                         .response
                         .on_hover_text("V cycles the onboard views");
+                    ui.toggle_value(&mut cam.tuner, "🔧 Tune")
+                        .on_hover_text("Adjust where this onboard camera sits (saved per car model)");
                 }
                 ui.separator();
                 let label = |id: u8| {
@@ -2402,6 +2540,14 @@ fn go_to_key(
             cam.car = Some(car);
             cam.onboard_view = view;
         }
+        path::KeyCam::Relative { car, pos, rot } => {
+            cam.mode = CamMode::Relative;
+            cam.car = Some(car);
+            cam.rel_pos = Vec3::from_array(pos);
+            let (y, x, z) = Quat::from_array(rot).to_euler(EulerRot::YXZ);
+            cam.rel_rot = Vec3::new(y, x, z);
+            cam.rel_ready = true;
+        }
     }
     cam.fov = k.fov;
     playback.t = k.t;
@@ -2510,7 +2656,11 @@ fn path_panel(
                         c => c.label().to_string(),
                     };
                     let car_no = match k.cam {
-                        path::KeyCam::Chase { car } | path::KeyCam::Tv { car } | path::KeyCam::Orbit { car, .. } | path::KeyCam::Onboard { car, .. } => {
+                        path::KeyCam::Chase { car }
+                        | path::KeyCam::Tv { car }
+                        | path::KeyCam::Orbit { car, .. }
+                        | path::KeyCam::Onboard { car, .. }
+                        | path::KeyCam::Relative { car, .. } => {
                             l.replay.driver(car).map(|d| format!(" #{}", d.number)).unwrap_or_default()
                         }
                         path::KeyCam::Free => String::new(),
@@ -2912,12 +3062,19 @@ fn run_export(
                 .unwrap_or(v.base_glb.clone());
             models.insert(*id, (file, lmu.model_tf(v)));
             let drv = l.replay.driver(*id).map(|d| d.name.as_str()).unwrap_or("");
-            let key = lmu.livery_key(vehicle, drv);
-            let lj = lmu
-                .vehicles
-                .get(&key)
-                .map(|x| x.livery_json.clone())
-                .unwrap_or(v.livery_json.clone());
+            let uid = l.replay.driver(*id).map(|d| d.vehicle_uid.as_str()).unwrap_or("");
+            let key = lmu.livery_key(vehicle, drv, uid);
+            let lj = if let Some(c) = key.strip_prefix("CUSTOM_") {
+                models_dir()
+                    .join(format!("lmu/custom/{c}/livery.json"))
+                    .to_string_lossy()
+                    .to_string()
+            } else {
+                lmu.vehicles
+                    .get(&key)
+                    .map(|x| x.livery_json.clone())
+                    .unwrap_or(v.livery_json.clone())
+            };
             liveries.insert(*id, (lj, v.default_livery_json.clone()));
         } else if let Some(m) = car_models.find_file(vehicle) {
             models.insert(*id, m);
@@ -3308,6 +3465,115 @@ fn capture(
             }
         } else if cap.frames >= 600 + 4 * n + 40 {
             exit.write(AppExit::Success);
+        }
+    }
+}
+
+/// Onboard camera tuner: nudge the current onboard view (position, angle,
+/// FOV); applies to every car of the same model and is saved to
+/// models/lmu/cam_tweaks.json, so Blender renders use it too.
+fn onboard_tuner_ui(
+    mut contexts: EguiContexts,
+    mut cam: ResMut<CamState>,
+    loaded: Option<ResMut<Loaded>>,
+    mut store: ResMut<CamTweaks>,
+) {
+    if !cam.tuner {
+        return;
+    }
+    let Some(mut l) = loaded else { return };
+    let ctx = contexts.ctx_mut();
+    let mut open = true;
+    let mut close_save = false;
+    egui::Window::new("🔧 Onboard camera tuner")
+        .open(&mut open)
+        .default_width(330.0)
+        .resizable(false)
+        .show(ctx, |ui| {
+            let Some(car) = cam.car else {
+                ui.label("Pick a car first.");
+                return;
+            };
+            if cam.mode != CamMode::Onboard {
+                ui.label("Switch to an onboard camera (5 / V) to tune it.");
+                return;
+            }
+            let Some(views) = l.onboards.get(&car) else {
+                ui.label("This car has no onboard views.");
+                return;
+            };
+            if views.is_empty() {
+                return;
+            }
+            let v = &views[cam.onboard_view as usize % views.len()];
+            let (model, name, base) = (v.model.clone(), v.name.clone(), v.base);
+            ui.label(egui::RichText::new(format!("{name}  —  {}", if model.is_empty() { "generic" } else { &model })).strong());
+            ui.label(
+                egui::RichText::new("Applies to every car of this model. Drag the numbers (Shift = fine), or type a value.")
+                    .weak()
+                    .small(),
+            );
+            let mut tw = store.t.get(&model).and_then(|m| m.get(&name)).copied().unwrap_or_default();
+            let before = tw;
+            egui::Grid::new("tuner").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                for (i, label) in ["← Left (m)", "↑ Up (m)", "→ Forward (m)"].iter().enumerate() {
+                    ui.label(*label);
+                    ui.add(egui::DragValue::new(&mut tw.pos[i]).speed(0.002).range(-3.0..=3.0).fixed_decimals(3));
+                    ui.end_row();
+                }
+                for (i, label) in ["Pitch down (°)", "Yaw left (°)", "Roll (°)"].iter().enumerate() {
+                    ui.label(*label);
+                    ui.add(egui::DragValue::new(&mut tw.rot[i]).speed(0.1).range(-180.0..=180.0).fixed_decimals(1));
+                    ui.end_row();
+                }
+                ui.label("FOV (°)");
+                ui.horizontal(|ui| {
+                    let mut own = tw.fov.is_some();
+                    let mut f = tw.fov.unwrap_or(base.2);
+                    ui.checkbox(&mut own, "override");
+                    ui.add_enabled(own, egui::DragValue::new(&mut f).speed(0.2).range(15.0..=120.0).fixed_decimals(1));
+                    tw.fov = own.then_some(f);
+                });
+                ui.end_row();
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "game spot: left {:.3}  up {:.3}  fwd {:.3}  ·  FOV {:.0}°",
+                    base.0.x, base.0.y, base.0.z, base.2
+                ))
+                .weak()
+                .small(),
+            );
+            if cam.fov > 1.0 && tw.fov.is_some() {
+                ui.label(egui::RichText::new("(the main FOV slider still overrides this in the viewport)").weak().small());
+            }
+            ui.horizontal(|ui| {
+                if ui.button("↺ Reset view").clicked() {
+                    tw = cams::Tweak::default();
+                }
+                if ui.add_enabled(!store.saved, egui::Button::new("💾 Save")).clicked() {
+                    match cams::save_tweaks(&store.t) {
+                        Ok(()) => store.saved = true,
+                        Err(e) => warn!("cam tweaks: {e}"),
+                    }
+                }
+                ui.label(if store.saved { "saved ✓" } else { "unsaved" });
+            });
+            if tw != before {
+                store.t.entry(model.clone()).or_default().insert(name.clone(), tw);
+                store.saved = false;
+                for views in l.onboards.values_mut() {
+                    for v in views.iter_mut().filter(|v| v.model == model && v.name == name) {
+                        v.apply(Some(&tw));
+                    }
+                }
+            }
+            close_save = true;
+        });
+    if !open {
+        cam.tuner = false;
+        if close_save && !store.saved && cams::save_tweaks(&store.t).is_ok() {
+            store.saved = true;
         }
     }
 }

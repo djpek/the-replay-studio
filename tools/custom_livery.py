@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Custom (player) liveries for the studio.
+
+  tools/custom_livery.py cache <VEH> <UID> [<VEH> <UID> ...]
+      Replay cars: extract UserData/CustomLiveryCache/<UID>.mas (if present) and
+      build CUSTOM_<UID>.
+  tools/custom_livery.py import <file.mas|.dds|.png|.jpg> <VEH> [name]
+      Import a livery file for a car (VEH = any of that car's veh ids, e.g.
+      397_24_BMW). Prints the new livery key.
+  tools/custom_livery.py list
+      JSON list of custom liveries.
+
+Each livery lands in models/lmu/custom/<uid>/:
+  livery.json   game-format livery for Blender (the car's player livery with the
+                painted materials swapped for the custom textures)
+  meta.json     {veh, uid, name, source}
+  *.png         full-size textures (2048 px max)
+and a live-view copy in models/lmu/liveries/CUSTOM_<uid>/ (prep_lmu make_livery).
+The cache .mas files are only read.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from PIL import Image
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import prep_lmu  # noqa: E402
+
+CUSTOM = os.path.join(prep_lmu.OUT, "custom")
+CACHE = os.path.expanduser(os.environ.get(
+    "LMU_LIVERY_CACHE",
+    "~/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/CustomLiveryCache"))
+MAS = os.path.join(prep_lmu.LMU, "mas_extractor")
+FULL_MAX = 2048
+
+
+def extract_mas(path, out):
+    """Unpack a livery .mas into out. Wrapped archives go through
+    mas_extract_protected.py; the cache's plain LMU100 archives through the
+    64-bit index reader (the protected reader rejects them)."""
+    for script in ("mas_extract_protected.py", "mas_extract_inner64.py"):
+        shutil.rmtree(out, ignore_errors=True)
+        r = subprocess.run([sys.executable, os.path.join(MAS, script), path, "--out", out],
+                           cwd=MAS, capture_output=True, text=True)
+        files = [f for f in os.listdir(out)] if os.path.isdir(out) else []
+        if r.returncode == 0 and any(f.lower().endswith((".dds", ".json")) for f in files):
+            return out
+    raise RuntimeError(f"could not extract {path}")
+
+
+def find_ci(d, name):
+    low = name.lower()
+    for f in os.listdir(d):
+        if f.lower() == low:
+            return os.path.join(d, f)
+    return None
+
+
+def save_tex(src, dst_dir, stem):
+    im = Image.open(src)
+    im.load()
+    if max(im.size) > FULL_MAX:
+        k = FULL_MAX / max(im.size)
+        im = im.resize((int(im.width * k), int(im.height * k)), Image.LANCZOS)
+    dst = os.path.join(dst_dir, stem + ".png")
+    im.convert("RGB").save(dst, "PNG")
+    return dst
+
+
+def build(uid, veh, name, source, textures):
+    """textures: material (e.g. WCCARBODY) -> image path."""
+    idx = json.load(open(os.path.join(prep_lmu.OUT, "index.json")))
+    e = idx["vehicles"].get(veh.upper())
+    if not e:
+        raise RuntimeError(f"unknown vehicle {veh}")
+    d = os.path.join(CUSTOM, uid)
+    os.makedirs(d, exist_ok=True)
+    game = json.load(open(e["livery_json"]))
+    ldir = os.path.dirname(e["livery_json"])
+    mats = game.setdefault("materials", {})
+    for m in mats.values():  # absolute paths: the json now lives elsewhere
+        for t in (m.get("textures") or {}).values():
+            if t.get("file"):
+                t["file"] = os.path.join(ldir, t["file"])
+    for mat, img in textures.items():
+        png = save_tex(img, d, mat.lower())
+        key = next((k for k in mats if k.upper() == mat.upper()), mat.upper())
+        tex = mats.setdefault(key, {}).setdefault("textures", {})
+        tex["base_color"] = {"file": png, "same_as_base": False}
+    lj = os.path.join(d, "livery.json")
+    json.dump(game, open(lj, "w"), indent=1)
+    json.dump({"veh": veh.upper(), "uid": uid, "name": name, "source": source},
+              open(os.path.join(d, "meta.json"), "w"), indent=1)
+    prep_lmu.make_livery("CUSTOM_" + uid, {"livery_json": lj, "base": e["base"]})
+    return "CUSTOM_" + uid
+
+
+def from_mas(path, uid, veh, name):
+    with tempfile.TemporaryDirectory() as tmp:
+        out = extract_mas(path, os.path.join(tmp, "x"))
+        cj = find_ci(out, "content.json")
+        lm = (json.load(open(cj)).get("LiveryMaterials") if cj else None) or {"WCCARBODY": "custom_paint.dds"}
+        tex = {}
+        for mat, f in lm.items():
+            p = find_ci(out, f)
+            if p:
+                tex[mat] = p
+        if not tex:
+            raise RuntimeError(f"{path}: no livery textures inside")
+        return build(uid, veh, name, os.path.abspath(path), tex)
+
+
+def done(uid):
+    return os.path.exists(os.path.join(prep_lmu.OUT, "liveries", "CUSTOM_" + uid, "livery.json"))
+
+
+def cmd_cache(pairs):
+    out = {}
+    for veh, uid in zip(pairs[0::2], pairs[1::2]):
+        if not re.fullmatch(r"[0-9a-f]{24}", uid):
+            continue
+        if done(uid):
+            out[uid] = "CUSTOM_" + uid
+            continue
+        mas = os.path.join(CACHE, uid + ".mas")
+        if not os.path.exists(mas):
+            print(f"  {veh} {uid}: not in the livery cache", flush=True)
+            continue
+        try:
+            out[uid] = from_mas(mas, uid, veh, uid[-6:])
+            print(f"  {veh} {uid}: extracted", flush=True)
+        except Exception as ex:  # noqa: BLE001
+            print(f"  {veh} {uid}: {ex}", flush=True)
+    print(json.dumps(out))
+
+
+def cmd_import(path, veh, name=None):
+    name = name or os.path.splitext(os.path.basename(path))[0]
+    uid = "imp_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:40]
+    if path.lower().endswith(".mas"):
+        key = from_mas(path, uid, veh, name)
+    else:
+        key = build(uid, veh, name, os.path.abspath(path), {"WCCARBODY": path})
+    print(key)
+
+
+def cmd_list():
+    out = []
+    if os.path.isdir(CUSTOM):
+        for uid in sorted(os.listdir(CUSTOM)):
+            m = os.path.join(CUSTOM, uid, "meta.json")
+            if os.path.exists(m):
+                out.append(json.load(open(m)))
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["cache"]:
+        cmd_cache(a[1:])
+    elif a[:1] == ["import"] and len(a) >= 3:
+        cmd_import(*a[1:4])
+    elif a[:1] == ["list"]:
+        cmd_list()
+    else:
+        print(__doc__)
+        sys.exit(1)

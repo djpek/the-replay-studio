@@ -42,6 +42,68 @@ pub struct OnboardView {
     pub eye: Vec3,
     pub look: Quat,
     pub fov: f32,
+    /// the camera as the game (or the generic set) has it, before tuning
+    pub base: (Vec3, Quat, f32),
+    /// car model the view belongs to: tweaks are saved per model
+    pub model: String,
+}
+
+/// Hand tuning of an onboard view (the camera tuner, models/lmu/cam_tweaks.json):
+/// offset in the car frame (m: left, up, forward), extra rotation (degrees:
+/// pitch, yaw, roll) and an optional FOV.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+pub struct Tweak {
+    #[serde(default)]
+    pub pos: [f32; 3],
+    #[serde(default)]
+    pub rot: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fov: Option<f32>,
+}
+
+/// car model -> view name -> tweak
+pub type Tweaks = std::collections::HashMap<String, std::collections::HashMap<String, Tweak>>;
+
+pub fn tweaks_path() -> std::path::PathBuf {
+    crate::models_dir().join("lmu/cam_tweaks.json")
+}
+
+pub fn load_tweaks() -> Tweaks {
+    std::fs::read_to_string(tweaks_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_tweaks(t: &Tweaks) -> std::io::Result<()> {
+    // drop untouched entries so the file stays readable
+    let mut t = t.clone();
+    for m in t.values_mut() {
+        m.retain(|_, w| *w != Tweak::default());
+    }
+    t.retain(|_, m| !m.is_empty());
+    std::fs::write(tweaks_path(), serde_json::to_string_pretty(&t).unwrap_or_default())
+}
+
+impl OnboardView {
+    pub fn apply(&mut self, tw: Option<&Tweak>) {
+        let w = tw.copied().unwrap_or_default();
+        let (eye, look, fov) = self.base;
+        self.eye = eye + Vec3::from_array(w.pos);
+        let [p, y, r] = w.rot.map(f32::to_radians);
+        self.look = look * Quat::from_euler(EulerRot::YXZ, y, p, r);
+        self.fov = w.fov.unwrap_or(fov);
+    }
+}
+
+/// Re-apply the saved tweaks to every car's views.
+pub fn apply_tweaks(onb: &mut Onboards, tweaks: &Tweaks) {
+    for views in onb.values_mut() {
+        for v in views.iter_mut() {
+            let tw = tweaks.get(&v.model).and_then(|m| m.get(&v.name));
+            v.apply(tw);
+        }
+    }
 }
 
 /// Per car id: its onboard cameras.
@@ -50,7 +112,7 @@ pub type Onboards = std::collections::HashMap<u8, Vec<OnboardView>>;
 /// The game's cameras in our frame. rFactor's car frame is x = left, y = up,
 /// z = backwards, camera offsets relative to the driver's eyepoint, which is
 /// measured from the road; our cars sit `ride` above the road.
-pub fn convert(c: &CarCams, ride: f32) -> Vec<OnboardView> {
+pub fn convert(c: &CarCams, ride: f32, model: &str) -> Vec<OnboardView> {
     let mut v: Vec<&CamView> = c.views.iter().filter(|v| v.id != "TVCOCKPIT").collect();
     v.sort_by_key(|v| match v.id.as_str() {
         "COCKPIT" => 0,
@@ -71,27 +133,28 @@ pub fn convert(c: &CarCams, ride: f32) -> Vec<OnboardView> {
                     n
                 }
             };
-            OnboardView {
-                name,
-                eye: Vec3::new(rf.x, rf.y - ride, -rf.z),
-                look: Quat::from_rotation_y(-cv.ori[1]) * Quat::from_rotation_x(-cv.ori[0]) * Quat::from_rotation_z(cv.ori[2]),
-                fov: cv.fov.clamp(20.0, 90.0),
-            }
+            let eye = Vec3::new(rf.x, rf.y - ride, -rf.z);
+            let look = Quat::from_rotation_y(-cv.ori[1]) * Quat::from_rotation_x(-cv.ori[0]) * Quat::from_rotation_z(cv.ori[2]);
+            let fov = cv.fov.clamp(20.0, 90.0);
+            OnboardView { name, eye, look, fov, base: (eye, look, fov), model: model.to_string() }
         })
         .collect()
 }
 
 /// Generic views for cars without camera data.
-pub fn generic_views() -> Vec<OnboardView> {
+pub fn generic_views(model: &str) -> Vec<OnboardView> {
     ONBOARD
         .iter()
         .map(|(n, eye, look, fov)| {
             let d = Vec3::from_array(*look).normalize();
+            let (eye, look) = (Vec3::from_array(*eye), Quat::from_rotation_arc(Vec3::Z, d));
             OnboardView {
                 name: n.to_string(),
-                eye: Vec3::from_array(*eye),
-                look: Quat::from_rotation_arc(Vec3::Z, d),
+                eye,
+                look,
                 fov: *fov,
+                base: (eye, look, *fov),
+                model: model.to_string(),
             }
         })
         .collect()
@@ -110,6 +173,19 @@ pub fn car_pose(replay: &vcr::Replay, odo: &anim::Odometers, id: u8, t: f32) -> 
     let car = replay.cars.get(&id)?;
     let s = car.state_at(t)?;
     Some((to_bevy(s.pos), rot_to_bevy(s.rot) * anim::body_tilt(car, odo, t)))
+}
+
+/// Locked to the car (BeamNG's relative camera): `pos` / `rot` in the car frame.
+pub fn relative(
+    replay: &vcr::Replay,
+    odo: &anim::Odometers,
+    id: u8,
+    pos: Vec3,
+    rot: Quat,
+    t: f32,
+) -> Option<(Vec3, Quat)> {
+    let (p, r) = car_pose(replay, odo, id, t)?;
+    Some((p + r * pos, (r * rot).normalize()))
 }
 
 /// Behind the car, heading and height averaged over the last ~0.5 s.
@@ -168,7 +244,7 @@ pub fn onboard(
     let views = match onb.get(&id) {
         Some(v) if !v.is_empty() => v,
         _ => {
-            generic = generic_views();
+            generic = generic_views("");
             &generic
         }
     };
@@ -240,6 +316,9 @@ pub fn live(
         KeyCam::Tv { car } => tv(replay, odo, spots, car, t, start).map(|(p, r, f)| (p, r, Some(f))),
         // onboard keys keep the FOV they were keyed with (slider or the camera's own)
         KeyCam::Onboard { car, view } => onboard(replay, odo, onb, car, view, t).map(|(p, r, _)| (p, r, None)),
+        KeyCam::Relative { car, pos, rot } => {
+            relative(replay, odo, car, Vec3::from_array(pos), Quat::from_array(rot), t).map(|(p, r)| (p, r, None))
+        }
     }
 }
 

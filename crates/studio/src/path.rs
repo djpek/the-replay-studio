@@ -16,6 +16,9 @@ pub enum KeyCam {
     Orbit { car: u8, yaw: f32, pitch: f32, dist: f32 },
     Tv { car: u8 },
     Onboard { car: u8, view: u8 },
+    /// Locked to the car like BeamNG's relative camera: position and
+    /// rotation (x y z w) in the car's frame.
+    Relative { car: u8, pos: [f32; 3], rot: [f32; 4] },
 }
 
 impl KeyCam {
@@ -29,6 +32,7 @@ impl KeyCam {
             KeyCam::Orbit { .. } => "orbit",
             KeyCam::Tv { .. } => "TV",
             KeyCam::Onboard { .. } => "onboard",
+            KeyCam::Relative { .. } => "relative",
         }
     }
 }
