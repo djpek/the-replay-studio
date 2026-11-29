@@ -219,6 +219,21 @@ struct ShotCar {
     /// Per frame: hide the driver's helmet (camera is in this car's cockpit).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hide_helmet: Vec<bool>,
+    /// The driver's hands follow the steering wheel (see hands.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hands: Option<ShotHands>,
+}
+
+#[derive(Serialize)]
+struct ShotHands {
+    /// driver mesh node names
+    driver: Vec<String>,
+    /// steering hub and column axis, car space (Bevy)
+    hub: [f32; 3],
+    axis: [f32; 3],
+    rim: f32,
+    /// per frame: wheel angle (radians about the axis)
+    steer: Vec<f32>,
 }
 
 #[derive(Serialize)]
@@ -428,6 +443,16 @@ pub fn export_and_render(
                     .collect();
                 if h.iter().any(|x| *x) { h } else { Vec::new() }
             },
+            hands: rig.filter(|r| !r.driver_names.is_empty()).and_then(|r| {
+                let w = r.nodes.iter().find(|n| matches!(n.part, crate::anim::Part::SteeringWheel))?;
+                Some(ShotHands {
+                    driver: r.driver_names.clone(),
+                    hub: w.car_pos.to_array(),
+                    axis: w.axis.normalize_or(Vec3::Z).to_array(),
+                    rim: 0.16,
+                    steer: times.iter().map(|&t| crate::anim::steer_wheel_angle(car, input.odo, t)).collect(),
+                })
+            }),
         });
     }
 

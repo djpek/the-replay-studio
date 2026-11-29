@@ -111,6 +111,7 @@ pub struct Rig {
     pub cockpit_out: Vec<Entity>,
     /// the driver's body mesh (arms + hands deformed with the steering)
     pub driver: Vec<Entity>,
+    pub driver_names: Vec<String>,
 }
 
 /// Steering-wheel angle (radians about its column) at time `t`, from the
@@ -228,7 +229,10 @@ pub fn rig_models(
                         "HELMET" => rig.helmet.push(e),
                         "COCKPIT" => rig.cockpit_in.push(e),
                         "COCKPIT_OUT" => rig.cockpit_out.push(e),
-                        "DRIVER" if n.contains("DRIVER") => rig.driver.push(e),
+                        "DRIVER" if n.contains("DRIVER") => {
+                            rig.driver.push(e);
+                            rig.driver_names.push(raw.clone());
+                        }
                         _ => {}
                     }
                 }

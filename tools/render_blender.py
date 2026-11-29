@@ -63,6 +63,78 @@ def cam_q(q):
     return QC @ Quaternion((q[3], q[0], q[1], q[2]))
 
 
+def _smooth(a, b, x):
+    t = min(1.0, max(0.0, (x - a) / (b - a)))
+    return t * t * (3 - 2 * t)
+
+
+def hand_weight(p, hub, axis, rim):
+    """Same rules as the studio (crates/studio/src/hands.rs)."""
+    d = p - hub
+    along = d.dot(axis)
+    radial = (d - axis * along).length
+    if along > 0.10 or along < -0.55:
+        return 0.0
+    back = max(0.0, -along - 0.06)
+    w_along = 1.0 - _smooth(0.12, 0.40, back)
+    lim = rim + 0.07 + 0.45 * back
+    w_rad = 1.0 - _smooth(lim - 0.05, lim + 0.06, radial)
+    return max(0.0, min(1.0, w_along * w_rad))
+
+
+def rig_hands(scene, root, mapping, hands, frames):
+    """The driver's arms follow the steering wheel: an armature with one bone
+    on the steering column, keyframed with the wheel angle, deforming the
+    driver mesh by per-vertex weights."""
+    drivers = [mapping.get(n) for n in hands.get("driver", [])]
+    drivers = [o for o in drivers if o is not None and o.type == "MESH"]
+    if not drivers:
+        return
+    bpy.context.view_layer.update()
+    hub = cv(hands["hub"])
+    axis = cv(hands["axis"]).normalized()
+    rim = float(hands.get("rim", 0.16))
+    arm = bpy.data.armatures.new("lmu_hands")
+    ao = bpy.data.objects.new("lmu_hands", arm)
+    for c in root.users_collection:
+        c.objects.link(ao)
+    ao.parent = root
+    ao.matrix_parent_inverse.identity()
+    bpy.context.view_layer.objects.active = ao
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    ao.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    b = arm.edit_bones.new("hands")
+    b.head = hub
+    b.tail = hub + axis * 0.15
+    r = arm.edit_bones.new("rest")
+    r.head = hub + Vector((0, 0, -0.5))
+    r.tail = hub + Vector((0, 0, -0.35))
+    bpy.ops.object.mode_set(mode="OBJECT")
+    root_inv = root.matrix_world.inverted()
+    moved = 0
+    for o in drivers:
+        rel = root_inv @ o.matrix_world
+        vg_h = o.vertex_groups.get("hands") or o.vertex_groups.new(name="hands")
+        vg_r = o.vertex_groups.get("rest") or o.vertex_groups.new(name="rest")
+        for v in o.data.vertices:
+            w = hand_weight(rel @ v.co, hub, axis, rim)
+            if w > 0.001:
+                vg_h.add([v.index], w, "REPLACE")
+                moved += 1
+            vg_r.add([v.index], 1.0 - w, "REPLACE")
+        m = o.modifiers.new("lmu_hands", "ARMATURE")
+        m.object = ao
+        m.use_vertex_groups = True
+    pb = ao.pose.bones["hands"]
+    pb.rotation_mode = "XYZ"
+    steer = hands.get("steer") or []
+    # the bone's Y axis is the column: turning about it turns the hands with the wheel
+    animate(ao, 'pose.bones["hands"].rotation_euler', [[0.0] * len(steer), list(steer), [0.0] * len(steer)], frames)
+    print(f"hands: {moved} driver vertices follow the wheel", flush=True)
+
+
 def base_name(name):
     return re.sub(r"\.\d{3}$", "", name)
 
@@ -933,6 +1005,8 @@ def build(shot):
     n = shot["frame_count"]
     frames = np.arange(1, n + 1, dtype=np.float32)
     scene.frame_start, scene.frame_end = 1, n
+    # LMU_FRAME_STEP=k: render every k-th frame only (quick checks)
+    scene.frame_step = max(1, int(os.environ.get("LMU_FRAME_STEP", "1")))
     scene.render.fps = shot["fps"]
     scene.render.resolution_x = shot["width"]
     scene.render.resolution_y = shot["height"]
@@ -1106,6 +1180,12 @@ def build(shot):
             animate(obj, "location", [[v[k] for v in node_loc[i]] for k in range(3)], frames)
             animate(obj, "rotation_quaternion", [[q[k] for q in nr] for k in range(4)], frames)
             animate(obj, "scale", [[v[k] for v in node_scl[i]] for k in range(3)], frames)
+
+        if car.get("hands"):
+            try:
+                rig_hands(scene, root, mapping, car["hands"], frames)
+            except Exception as e:  # never let the hands break a render
+                print(f"hands failed: {e}", flush=True)
 
         for o in cars_coll.objects:
             if o.type == "MESH" and hasattr(o, "cycles") and o.parent and descends(o, root):
