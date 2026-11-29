@@ -524,6 +524,8 @@ pub struct LmuAssets {
     pub ride: std::collections::HashMap<String, f32>,
     /// car model -> the game's onboard cameras (models/lmu/cams.json)
     pub cams: std::collections::HashMap<String, cams::CarCams>,
+    /// car model -> lowest tyre point below the model origin (models/lmu/wheel_bottom.json)
+    pub wheel_bottom: std::collections::HashMap<String, f32>,
 }
 
 #[derive(serde::Deserialize, Clone)]
@@ -604,6 +606,10 @@ impl LmuAssets {
                     vehicles: i.vehicles,
                     scenes: default(),
                     ride,
+                    wheel_bottom: std::fs::read_to_string(models_dir().join("lmu/wheel_bottom.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok())
+                        .unwrap_or_default(),
                     cams: std::fs::read_to_string(models_dir().join("lmu/cams.json"))
                         .ok()
                         .and_then(|t| serde_json::from_str(&t).ok())
@@ -675,7 +681,11 @@ impl LmuAssets {
     /// Game car models sit with their wheels on y = 0, but the replay gives
     /// the position of a point inside the body: lower the model by that much.
     pub fn model_tf(&self, v: &LmuVeh) -> Transform {
-        Transform::from_xyz(0.0, -self.ride.get(&v.car).copied().unwrap_or(0.35), 0.0)
+        // Tyres modelled more than ~3 cm below the origin (static squash)
+        // sank into the road: lift those cars by the difference.
+        let ride = self.ride.get(&v.car).copied().unwrap_or(0.35);
+        let lift = self.wheel_bottom.get(&v.car).map_or(0.0, |b| (-(b + 0.03)).clamp(0.0, 0.12));
+        Transform::from_xyz(0.0, -ride + lift, 0.0)
     }
 
     pub fn car_lite(v: &LmuVeh) -> String {
@@ -1210,7 +1220,7 @@ fn load_pending(
         let vehicle = replay.driver(*id).map(|d| d.vehicle.as_str()).unwrap_or("");
         if let Some(v) = lmu.vehicle(vehicle) {
             if let Some(c) = lmu.cams.get(&v.car) {
-                let ride = lmu.ride.get(&v.car).copied().unwrap_or(0.35);
+                let ride = -lmu.model_tf(v).translation.y;
                 onboards.insert(*id, cams::convert(c, ride));
             }
         }

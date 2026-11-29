@@ -228,6 +228,15 @@ pub fn rig_models(
                     if n.contains("_CAL_") || n.contains("CALIPER") {
                         continue;
                     }
+                    // spindles / uprights steer (front) but don't spin: spinning
+                    // the Alpine's off-centre spindle made its wheels a mess
+                    if n.contains("SPINDLE") || n.contains("UPRIGHT") {
+                        if wheel.ends_with('F') {
+                            tagged.insert(e);
+                            cands.push((e, raw, Some(Part::Upright), Some(true)));
+                        }
+                        continue;
+                    }
                     tagged.insert(e);
                     let variant = x.get("lmu_rim_variant").and_then(|v| v.as_str()).unwrap_or("");
                     match variant {
