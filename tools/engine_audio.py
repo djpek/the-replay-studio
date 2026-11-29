@@ -122,7 +122,17 @@ def engine_loops(node, out, gate=None):
                 g.append(n["volume"])
             evs = n.get("events", [])
             if kind == "crossfade" and n.get("bankKey", "").startswith("terrain"):
-                evs = evs[:1]  # road surface only (no grass / gravel / wet)
+                # One branch per surface, in a different order per bank: play the
+                # "road" branch always, the rumble (kerb) branches only on kerbs.
+                def nm(e):
+                    x = next(iter(e.values()), None) if isinstance(e, dict) else None
+                    return (x.get("name", "") if isinstance(x, dict) else "").lower()
+                road = [e for e in evs if nm(e) == "road"] or evs[-1:]
+                engine_loops(road, out, g)
+                for e in evs:
+                    if nm(e).startswith("rumble"):
+                        engine_loops(e, out, g + [{"key": "kerb", "value": [[0, 0, 0], [1, 1, 0]]}])
+                return
             engine_loops(evs, out, g)
             return
     if "loop" in node:
@@ -373,9 +383,31 @@ def estimate_rpm(speed, redline=7500.0):
     return rpm
 
 
+KERB_KEYS = ("rmbl", "curb", "kerb", "rumbl")
+
+
+def kerb_points(shot):
+    """Kerb surface points of the shot's track (lite game track, glTF space)."""
+    model = (shot.get("track") or {}).get("model") or ""
+    loc = os.path.basename(os.path.dirname(model))
+    lite = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "tracks", loc + ".lite.glb")
+    if not loc or not os.path.exists(lite):
+        return None
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from align_track2 import road_samples
+        from scipy.spatial import cKDTree
+        pts = road_samples(lite, KERB_KEYS, step=0.4)
+        return cKDTree(pts) if len(pts) else None
+    except Exception as e:  # noqa: BLE001
+        print(f"  kerbs: {e}")
+        return None
+
+
 def main():
     shot_path, out_path = sys.argv[1], sys.argv[2]
     shot = json.load(open(shot_path))
+    kerbs = kerb_points(shot)
     fps = shot["fps"]
     nf = shot["frame_count"]
     n = int(nf / fps * SR)
@@ -443,6 +475,13 @@ def main():
         lat = np.interp(t_emit, tf, lat_f)
         brk_f = np.array(car.get("brake") or [0.0] * nf, dtype=np.float64)
         brk = np.interp(t_emit, tf, brk_f)
+        # on a kerb: car centre within ~1.2 m of a kerb surface (a wheel is on it)
+        kerb_ff = np.zeros(nf)
+        if kerbs is not None:
+            d, _ = kerbs.query(np.where(present[:, None], pos, 1e6), distance_upper_bound=3.0)
+            kerb_ff = np.clip((1.6 - d) / 0.5, 0, 1)
+            kerb_ff = np.convolve(kerb_ff, np.ones(3) / 3, mode="same")
+        kerb_f_emit = np.interp(t_emit, tf, kerb_ff)
         slip = np.clip((np.abs(lat) - 9.0) * 2.0, 0, 40) + np.clip(brk * spd * 0.25, 0, 20)
         env = {
             "engineRPM": rpm, "filteredThrottle": thr, "throttle": thr,
@@ -451,6 +490,7 @@ def main():
             "slipSpeedAvg": slip,
             "availForceAvg": 6000.0 + spd ** 2 * 1.2,
             "suspensionMax": np.full(n, 0.3),
+            "kerb": kerb_f_emit,
             "dirtAvg": np.zeros(n), "waterDepthAvg": np.zeros(n),
             "tractionControlCut": np.zeros(n), "pitLimiterCut": np.zeros(n),
         }
