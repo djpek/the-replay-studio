@@ -3292,7 +3292,8 @@ fn capture(
         let phase = (cap.frames - 600) % 4;
         if k < n {
             if phase == 0 && cap.seq > 0 {
-                playback.t = cap.at.unwrap_or(playback.t) + k as f32 / 30.0;
+                let fps = std::env::var("LMU_SEQ_FPS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(30.0);
+                playback.t = cap.at.unwrap_or(playback.t) + k as f32 / fps;
             }
             if phase == 2 {
                 let out = if cap.seq > 0 {

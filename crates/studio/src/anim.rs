@@ -16,7 +16,7 @@ use crate::track::{rot_to_bevy, to_bevy};
 #[derive(Component)]
 pub struct HasModel;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Part {
     /// Rolls and (front only) steers.
     Wheel { front: bool },
@@ -292,9 +292,16 @@ pub fn rig_models(
                 }
             } else if n.starts_with("SUSP_") {
                 Some(Part::Upright)
-            } else if n == "WHEEL" || n == "STEERING" {
-                // game cars: the steering-column slot group (its children are
-                // tagged); matching it as a road wheel hid the steering wheel
+            } else if n == "WHEEL"
+                || n == "STEERING"
+                || (n.len() <= 10 && (n.ends_with("TIRE") || n.ends_with("SPINDLE"))
+                    && ["LF", "RF", "LR", "RR"].iter().any(|c| n.starts_with(c)))
+            {
+                // Slot group nodes (LFTIRE, RRSPINDLE...): their children are
+                // the tagged parts. Spinning the whole group about the average of
+                // its meshes (decals, spindle included) made wheels wobble.
+                // (the steering-column slot group too: matching it as a road
+                // wheel hid the steering wheel)
                 None
             } else if is_wheel_name(&n) {
                 Some(Part::Wheel { front: false })
@@ -401,6 +408,9 @@ pub fn rig_models(
                     continue;
                 }
             }
+            if std::env::var("LMU_DEBUG_RIG").is_ok() {
+                info!("rig part {raw} {part:?} pivot {pivot:?} car_pos {car_pos:?} axis {:?} pts {}", thin_axis(&axle_pts, Vec3::X), axle_pts.len());
+            }
             rig.nodes.push(RigNode {
                 entity: e,
                 name: raw,
@@ -417,6 +427,25 @@ pub fn rig_models(
             });
         }
         let _ = car_tf;
+        // One spin axis per wheel: the tyre's (a big symmetric ring). Small
+        // parts like rim decals gave tilted axes of their own and wobbled.
+        let refs: Vec<(Vec3, Vec3)> = rig
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.part, Part::Wheel { .. }))
+            .filter(|n| {
+                let u = n.name.to_uppercase();
+                u.contains("TIRE") || u.contains("TYRE")
+            })
+            .map(|n| (n.car_pos, n.axis))
+            .collect();
+        for n in rig.nodes.iter_mut() {
+            if let Part::Wheel { .. } = n.part {
+                if let Some((_, ax)) = refs.iter().find(|(p, _)| p.distance(n.car_pos) < 0.15) {
+                    n.axis = *ax;
+                }
+            }
+        }
         // Scene not spawned yet: try again next frame.
         if rig.nodes.is_empty() {
             continue;
