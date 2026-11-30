@@ -1312,6 +1312,71 @@ def standin_materials(objs):
         print(f"standins: {n_std} materials, AO baked into {n_ao}", flush=True)
 
 
+
+def render_dash_frames(dash, out_dir, car_id):
+    """Draw the per-frame dash values with tools/dash_frames.py (system Python:
+    Blender's own Python has no PIL)."""
+    d = os.path.join(out_dir, f"dash_{car_id}")
+    src = os.path.join(out_dir, f"dash_{car_id}.json")
+    json.dump(dash, open(src, "w"))
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash_frames.py")
+    r = subprocess.run(["python3", tool, src, d], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip()[-400:])
+    return d
+
+
+def apply_dash(objs, car, out_dir, frames_n):
+    """Live dash screen in renders: an image sequence on the screen material,
+    emissive like an LCD (bright enough to read in daylight)."""
+    dash = car.get("dash")
+    if not dash or not dash.get("frames"):
+        return
+    try:
+        d = render_dash_frames(dash, out_dir, car["id"])
+    except Exception as e:
+        print(f"dash frames failed: {e}", flush=True)
+        return
+    img = bpy.data.images.load(os.path.join(d, "0001.png"))
+    img.source = "SEQUENCE"
+    done = 0
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or base_name(m.name) != dash["key"] or not m.use_nodes:
+                continue
+            if not m.name.startswith("DASHLIVE_"):
+                m = m.copy()
+                m.name = "DASHLIVE_" + m.name
+                slot.material = m
+            nt = m.node_tree
+            bs = principled(m)
+            if bs is None:
+                continue
+            tex = nt.nodes.new("ShaderNodeTexImage")
+            tex.image = img
+            tex.interpolation = "Linear"
+            u = tex.image_user
+            u.frame_duration = frames_n
+            u.frame_start = 1
+            u.frame_offset = 0
+            u.use_auto_refresh = True
+            uv = nt.nodes.new("ShaderNodeUVMap")
+            uv.uv_map = "UV0"
+            nt.links.new(uv.outputs["UV"], tex.inputs["Vector"])
+            for inp in ("Base Color", "Emission Color"):
+                for lk in list(bs.inputs[inp].links):
+                    nt.links.remove(lk)
+            # an LCD is light, not paint: black diffuse, glossy glass, emissive image
+            bs.inputs["Base Color"].default_value = (0.004, 0.004, 0.005, 1.0)
+            nt.links.new(tex.outputs["Color"], bs.inputs["Emission Color"])
+            bs.inputs["Emission Strength"].default_value = 6.0 + 34.0 * DAYLIGHT
+            bs.inputs["Roughness"].default_value = 0.12
+            bs.inputs["Metallic"].default_value = 0.0
+            done += 1
+    print(f"dash: {dash['key']} live on {done} slot(s), {frames_n} frames", flush=True)
+
+
 def apply_plate(objs, plate):
     """Player liveries: swap the placeholder "397" number plate for the entry's number."""
     img = None
@@ -1615,6 +1680,8 @@ def build(shot):
             apply_livery(copied, car)
             if car.get("plate"):
                 apply_plate(copied, car["plate"])
+            if car.get("dash"):
+                apply_dash(copied, car, shot["out_dir"], n)
             bake_car_lights(copied, light_series(car, n, shot["fps"]), frames)
 
         # Sharp vs motion-blurred rims.
@@ -1679,6 +1746,10 @@ def build(shot):
             focus.append(cur)
     else:
         focus = [max(0.1, float(shot.get("focus_distance", 30.0)))] * len(cl)
+    if onboard:
+        # hyperfocal distance (f^2 / (N c), c = 0.03 mm): dash to horizon in focus
+        N = cam_data.dof.aperture_fstop
+        focus = [max(0.5, (L * L) / (N * 0.03) / 1000.0) for L in lens]
     animate(cam_data, "dof.focus_distance", [focus], frames)
 
     # Sun + sky.

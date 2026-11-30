@@ -3104,6 +3104,7 @@ fn run_export(
     playback: Res<Playback>,
     cam_q: Query<(&Transform, &Projection), With<MainCam>>,
     cond: Res<conditions::Conditions>,
+    hud: Res<dash_hud::Hud>,
 ) {
     let photo = req.1.take();
     if !req.0 && photo.is_none() {
@@ -3177,6 +3178,7 @@ fn run_export(
             .or_else(|| track_models.find_file(&l.replay.track)),
         car_models: models,
         liveries,
+        dash: Some((&hud.stats, &hud.car_keys)),
         rigs: rigs.iter().map(|(c, r)| (c.0, r)).collect(),
         weather: {
             let t = playback.t - l.replay.start_time;

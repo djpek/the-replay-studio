@@ -238,10 +238,16 @@ fn tyre_col(c: f32) -> [u8; 3] {
     }
 }
 
-pub fn values(l: &crate::Loaded, stats: &HashMap<u8, CarStats>, car: u8, t: f32) -> Option<Values> {
-    let track = l.replay.cars.get(&car)?;
+pub fn values(
+    replay: &vcr::Replay,
+    odo: &crate::anim::Odometers,
+    stats: &HashMap<u8, CarStats>,
+    car: u8,
+    t: f32,
+) -> Option<Values> {
+    let track = replay.cars.get(&car)?;
     let s = track.state_at(t)?;
-    let (v, yaw_rate) = crate::anim::motion(track, &l.odo, t);
+    let (v, yaw_rate) = crate::anim::motion(track, odo, t);
     let st = stats.get(&car);
     let white = [242, 242, 242];
     let mut m: HashMap<&'static str, (String, [u8; 3])> = HashMap::new();
@@ -440,6 +446,9 @@ pub struct Hud {
     pending: Option<(Vec<Entity>, String, Handle<Image>)>,
     last: f32,
     searched: f32,
+    /// car id -> its dash layout (screen material), for renders
+    pub car_keys: HashMap<u8, String>,
+    scanned: f32,
 }
 
 impl Hud {
@@ -479,6 +488,7 @@ pub fn hud_system(
         let (center, lap) = l.track.as_ref().map_or((vec![], 100.0), |t| (t.center.clone(), t.lap_time));
         hud.stats = build_stats(&l.replay, &l.odo, &center, lap);
         hud.target = None;
+        hud.car_keys.clear();
         info!("dash: lap/gear stats for {} cars", hud.stats.len());
         let mut ids: Vec<_> = hud.stats.keys().copied().collect();
         ids.sort();
@@ -487,6 +497,25 @@ pub fn hud_system(
             let laps: Vec<String> = st.crossings.windows(2).map(|w| format!("{:.1}", w[1] - w[0])).take(6).collect();
             info!("dash: car {id}: {} gears (+{}) {:?}, laps {:?}, stops {}", st.gears.len(), st.gear_offset,
                 st.gears.iter().map(|g| (g * 1000.0).round() / 1000.0).collect::<Vec<_>>(), laps, st.stops.len());
+        }
+    }
+    // which cars carry a laid-out dash screen (for renders); models stream in, so rescan
+    let now0 = time.elapsed_secs();
+    if now0 - hud.scanned > 3.0 {
+        hud.scanned = now0;
+        for (root, cv) in &cars {
+            if hud.car_keys.contains_key(&cv.0) {
+                continue;
+            }
+            for e in children.iter_descendants(root) {
+                if let Ok((_, name)) = named.get(e) {
+                    let key = base(&name.0);
+                    if hud.layouts.contains_key(key) {
+                        hud.car_keys.insert(cv.0, key.to_string());
+                        break;
+                    }
+                }
+            }
         }
     }
     let want = (cam.mode == crate::CamMode::Onboard).then_some(cam.car).flatten();
@@ -572,7 +601,7 @@ pub fn hud_system(
         return;
     }
     hud.last = now;
-    let Some(vals) = values(&l, &hud.stats, car, playback.t) else { return };
+    let Some(vals) = values(&l.replay, &l.odo, &hud.stats, car, playback.t) else { return };
     let Some(tg) = hud.target.as_ref() else { return };
     let Some(layout) = hud.layouts.get(&tg.layout) else { return };
     let mut px = tg.bg.clone();
