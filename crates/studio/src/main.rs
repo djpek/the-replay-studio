@@ -18,6 +18,7 @@ mod plates;
 mod live_audio;
 mod conditions;
 mod standins;
+mod dash_hud;
 mod export;
 mod ground;
 mod path;
@@ -204,6 +205,8 @@ fn main() {
         .init_resource::<live_audio::LiveAudio>()
         .init_resource::<conditions::Conditions>()
         .insert_resource(standins::Standins::load())
+        .insert_resource(dash_hud::Hud::load())
+        .add_systems(Update, dash_hud::hud_system)
         .add_systems(PostUpdate, standins::apply_standins)
         .add_systems(Update, conditions::apply_conditions.after(load_pending))
         .add_systems(EguiContextPass, conditions::conditions_ui)

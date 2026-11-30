@@ -1,0 +1,167 @@
+{
+ "_doc": "Per-car dash layouts. Key = the screen material name in the car model. Coordinates are pixels in that material's own texture (centre of the text, h = text height). k = field: gear rpm speed map tc abs plac pred delta last laps water oil tyre_fl tyre_fr tyre_rl tyre_rr fuel ve ve_last; a = l/c/r; c = hex colour.",
+ "720EVO_HUD": {
+  "fields": [
+   {
+    "k": "map",
+    "x": 158,
+    "y": 50,
+    "h": 15,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "tc",
+    "x": 223,
+    "y": 50,
+    "h": 15,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "abs",
+    "x": 288,
+    "y": 50,
+    "h": 15,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "plac",
+    "x": 352,
+    "y": 50,
+    "h": 15,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "rpm",
+    "x": 259,
+    "y": 95,
+    "h": 22,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "gear",
+    "x": 259,
+    "y": 170,
+    "h": 112,
+    "a": "c",
+    "c": "ffffff"
+   },
+   {
+    "k": "speed",
+    "x": 259,
+    "y": 236,
+    "h": 30,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "pred",
+    "x": 91,
+    "y": 104,
+    "h": 22,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "delta",
+    "x": 95,
+    "y": 152,
+    "h": 20,
+    "a": "c",
+    "c": "delta"
+   },
+   {
+    "k": "last",
+    "x": 66,
+    "y": 194,
+    "h": 17,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "laps",
+    "x": 154,
+    "y": 194,
+    "h": 17,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "water",
+    "x": 58,
+    "y": 253,
+    "h": 17,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "oil",
+    "x": 140,
+    "y": 253,
+    "h": 17,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "tyre_fl",
+    "x": 376,
+    "y": 112,
+    "h": 20,
+    "a": "c",
+    "c": "tyre"
+   },
+   {
+    "k": "tyre_fr",
+    "x": 438,
+    "y": 112,
+    "h": 20,
+    "a": "c",
+    "c": "tyre"
+   },
+   {
+    "k": "tyre_rl",
+    "x": 376,
+    "y": 146,
+    "h": 20,
+    "a": "c",
+    "c": "tyre"
+   },
+   {
+    "k": "tyre_rr",
+    "x": 438,
+    "y": 146,
+    "h": 20,
+    "a": "c",
+    "c": "tyre"
+   },
+   {
+    "k": "fuel",
+    "x": 364,
+    "y": 222,
+    "h": 15,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "ve",
+    "x": 450,
+    "y": 222,
+    "h": 15,
+    "a": "c",
+    "c": "f2f2f2"
+   },
+   {
+    "k": "ve_last",
+    "x": 408,
+    "y": 258,
+    "h": 15,
+    "a": "c",
+    "c": "f2f2f2"
+   }
+  ]
+ }
+}
