@@ -1210,6 +1210,108 @@ def apply_livery(objs, car):
             apply_finish(c, img)
 
 
+
+_STANDINS = None
+_STANDIN_DONE = set()
+
+
+def _standin_table():
+    global _STANDINS
+    if _STANDINS is None:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "standins.json")
+        try:
+            _STANDINS = json.load(open(p))
+        except Exception:
+            _STANDINS = {}
+    return _STANDINS
+
+
+def _standin_image(kind, part):
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "standin",
+                     f"{kind}_{part}.png")
+    name = f"standin_{kind}_{part}"
+    img = bpy.data.images.get(name)
+    if img is None and os.path.exists(p):
+        img = bpy.data.images.load(p)
+        img.name = name
+        if part == "nrm":
+            img.colorspace_settings.name = "Non-Color"
+    return img
+
+
+def _ao_socket(nt):
+    """The material's baked AO (glTF Occlusion input, red channel), if any."""
+    for n in nt.nodes:
+        if n.type == "GROUP" and n.inputs.get("Occlusion") is not None and n.inputs["Occlusion"].is_linked:
+            return n.inputs["Occlusion"].links[0].from_socket
+    return None
+
+
+def standin_materials(objs):
+    """Interior / driver parts whose shared textures are in LMU's encrypted
+    Core archives: give them a believable material (tools/standins.py) and
+    bake each car material's AO into its base colour (EEVEE ignores glTF AO)."""
+    table = _standin_table()
+    n_std = n_ao = 0
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            mat = slot.material
+            if not mat or not mat.use_nodes or mat.name in _STANDIN_DONE:
+                continue
+            _STANDIN_DONE.add(mat.name)
+            nt = mat.node_tree
+            bs = principled(mat)
+            if bs is None:
+                continue
+            ao = _ao_socket(nt)
+            st = table.get(base_name(mat.name))
+            bc = bs.inputs["Base Color"]
+            if st and not bc.is_linked:
+                uv = nt.nodes.new("ShaderNodeUVMap")
+                uv.uv_map = "UV0"
+                mp = nt.nodes.new("ShaderNodeMapping")
+                t = float(st.get("tile", 1.0))
+                mp.inputs["Scale"].default_value = (t, t, t)
+                nt.links.new(uv.outputs["UV"], mp.inputs["Vector"])
+                alb_img, nrm_img = _standin_image(st["kind"], "alb"), _standin_image(st["kind"], "nrm")
+                col = list(st["color"]) + [1.0]
+                if alb_img:
+                    ta = nt.nodes.new("ShaderNodeTexImage"); ta.image = alb_img
+                    nt.links.new(mp.outputs["Vector"], ta.inputs["Vector"])
+                    _m, a_in, b_in, m_out = mix_rgb(nt, "MULTIPLY", 1.0)
+                    nt.links.new(ta.outputs["Color"], a_in)
+                    b_in.default_value = col
+                    nt.links.new(m_out, bc)
+                else:
+                    bc.default_value = col
+                if nrm_img and not bs.inputs["Normal"].is_linked:
+                    tn = nt.nodes.new("ShaderNodeTexImage"); tn.image = nrm_img
+                    nt.links.new(mp.outputs["Vector"], tn.inputs["Vector"])
+                    nm = nt.nodes.new("ShaderNodeNormalMap"); nm.uv_map = "UV0"
+                    nm.inputs["Strength"].default_value = 0.6
+                    nt.links.new(tn.outputs["Color"], nm.inputs["Color"])
+                    nt.links.new(nm.outputs["Normal"], bs.inputs["Normal"])
+                if not bs.inputs["Roughness"].is_linked:
+                    bs.inputs["Roughness"].default_value = st["rough"]
+                if not bs.inputs["Metallic"].is_linked:
+                    bs.inputs["Metallic"].default_value = st["metal"]
+                if st.get("coat"):
+                    bs.inputs["Coat Weight"].default_value = st["coat"]
+                    bs.inputs["Coat Roughness"].default_value = 0.05
+                n_std += 1
+            if ao is not None and bc.is_linked:
+                sep = nt.nodes.new("ShaderNodeSeparateColor")
+                nt.links.new(ao, sep.inputs["Color"])
+                src = bc.links[0].from_socket
+                _m, a_in, b_in, m_out = mix_rgb(nt, "MULTIPLY", 0.85)
+                nt.links.new(src, a_in)
+                nt.links.new(sep.outputs["Red"], b_in)
+                nt.links.new(m_out, bc)
+                n_ao += 1
+    if n_std or n_ao:
+        print(f"standins: {n_std} materials, AO baked into {n_ao}", flush=True)
+
+
 def apply_plate(objs, plate):
     """Player liveries: swap the placeholder "397" number plate for the entry's number."""
     img = None
@@ -1506,6 +1608,10 @@ def build(shot):
         if car.get("model") and car["model"].endswith(".blend"):
             copied = [o for o in cars_coll.objects if o.parent and descends(o, root)]
             solid_rims(copied)
+            try:
+                standin_materials(copied)
+            except Exception as e:  # never let materials break a render
+                print(f"standins failed: {e}", flush=True)
             apply_livery(copied, car)
             if car.get("plate"):
                 apply_plate(copied, car["plate"])
@@ -1544,6 +1650,15 @@ def build(shot):
     # Depth of field can track the nearest car in frame or use a fixed focus.
     cam_data.dof.use_dof = True
     cam_data.dof.aperture_fstop = max(0.1, float(shot.get("aperture_fstop", 4.0)))
+    # onboard: camera sits inside a car -> game-like deep focus (cockpit and road sharp)
+    inside = 0
+    for i in range(0, len(cl), max(1, len(cl) // 20)):
+        if any(i < len(pth) and (pth[i] - cl[i]).length < 3.0 for pth in car_paths):
+            inside += 1
+    onboard = inside >= max(1, len(range(0, len(cl), max(1, len(cl) // 20))) // 2)
+    if onboard:
+        cam_data.dof.aperture_fstop = max(cam_data.dof.aperture_fstop, 16.0)
+        print("onboard camera: deep focus", flush=True)
     if shot.get("autofocus", True):
         focus, cur = [], None
         for i in range(len(cl)):
@@ -1554,7 +1669,7 @@ def build(shot):
                     continue
                 v = path[i] - cl[i]
                 dist = v.length
-                if dist < 1.0 or dist > 250.0:
+                if dist < 3.0 or dist > 250.0:  # < 3 m: the car we're sitting in
                     continue
                 ang = fwd.angle(v, math.pi)
                 if ang < math.radians(20) and (best is None or ang < best[0]):

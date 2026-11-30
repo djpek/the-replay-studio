@@ -17,6 +17,7 @@ mod hands;
 mod plates;
 mod live_audio;
 mod conditions;
+mod standins;
 mod export;
 mod ground;
 mod path;
@@ -202,6 +203,8 @@ fn main() {
         .add_systems(Update, hands::animate_hands.after(animate_parts))
         .init_resource::<live_audio::LiveAudio>()
         .init_resource::<conditions::Conditions>()
+        .insert_resource(standins::Standins::load())
+        .add_systems(PostUpdate, standins::apply_standins)
         .add_systems(Update, conditions::apply_conditions.after(load_pending))
         .add_systems(EguiContextPass, conditions::conditions_ui)
         .add_systems(Update, live_audio::live_audio.after(camera_control))
