@@ -15,6 +15,7 @@ mod mips;
 mod liveries;
 mod hands;
 mod plates;
+mod live_audio;
 mod export;
 mod ground;
 mod path;
@@ -198,6 +199,8 @@ fn main() {
         .init_resource::<dash::DashState>()
         .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
         .add_systems(Update, hands::animate_hands.after(animate_parts))
+        .init_resource::<live_audio::LiveAudio>()
+        .add_systems(Update, live_audio::live_audio.after(camera_control))
         .add_systems(PostUpdate, mips::generate_mips)
         .add_systems(
             Update,
@@ -1936,6 +1939,7 @@ fn ui(
     job: Res<export::RenderJob>,
     mut export_req: ResMut<export::ExportRequest>,
     proj_q: Query<&Projection, With<MainCam>>,
+    mut sound: ResMut<live_audio::LiveAudio>,
 ) {
     let cur_fov = match proj_q.single() {
         Ok(Projection::Perspective(pp)) => pp.fov.to_degrees(),
@@ -2179,6 +2183,14 @@ fn ui(
                         cam.rel_default();
                         cam.rel_ready = true;
                     }
+                }
+                ui.separator();
+                ui.toggle_value(&mut sound.enabled, "🔊 Sound")
+                    .on_hover_text("Live sound preview: engines of the nearby cars + wind (M). Renders get the full mix.");
+                if sound.enabled {
+                    ui.add(egui::Slider::new(&mut sound.volume, 0.0..=1.5).show_value(false))
+                        .on_hover_text("volume");
+                    ui.checkbox(&mut sound.wind, "wind");
                 }
                 if matches!(cam.mode, CamMode::Onboard | CamMode::Relative | CamMode::Path) {
                     ui.toggle_value(&mut cam.shake_win, "📳 Shake")
