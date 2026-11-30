@@ -383,7 +383,7 @@ fn repo_dir() -> PathBuf {
 }
 
 /// Where car models live: $LMU_STUDIO_MODELS, ./models, or <repo>/models next to the binary.
-fn models_dir() -> PathBuf {
+pub(crate) fn models_dir() -> PathBuf {
     if let Ok(p) = std::env::var("LMU_STUDIO_MODELS") {
         return PathBuf::from(p);
     }
@@ -1303,7 +1303,9 @@ fn load_pending(
     );
 
     playback.t = capture.at.unwrap_or_else(|| interesting_start(&replay));
-    playback.playing = capture.path.is_none();
+    // a time given on the command line is held (paused there), so --photo /
+    // --screenshot capture exactly that moment instead of ~12 s later
+    playback.playing = capture.path.is_none() && capture.at.is_none();
     if cam.car.is_none() || !replay.cars.contains_key(&cam.car.unwrap()) {
         cam.car = replay
             .cars
@@ -2885,8 +2887,18 @@ fn path_panel(
                 ui.selectable_value(&mut settings.look, 0, "Clean");
                 ui.selectable_value(&mut settings.look, 1, "GoPro");
                 ui.selectable_value(&mut settings.look, 2, "TV onboard");
+                ui.selectable_value(&mut settings.look, 3, "Custom")
+                    .on_hover_text("tune every part of the look yourself (saved automatically)");
             });
             ui.end_row();
+            if settings.look == 3 {
+                ui.label("");
+                let changed = custom_look_ui(ui, &mut settings.custom_look);
+                if changed {
+                    settings.custom_look.save();
+                }
+                ui.end_row();
+            }
             if settings.engine == export::Engine::Cycles {
                 ui.label("Denoiser");
                 ui.checkbox(&mut settings.denoise, "OpenImageDenoise (GPU)");
@@ -3766,4 +3778,102 @@ fn shake_ui(
     if !open {
         cam.shake_win = false;
     }
+}
+
+
+/// The custom camera look's knobs. Returns true when something changed.
+fn custom_look_ui(ui: &mut egui::Ui, c: &mut export::CustomLook) -> bool {
+    let before = c.clone();
+    egui::CollapsingHeader::new("Custom look").default_open(true).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Start from");
+            if ui.small_button("GoPro").clicked() {
+                *c = export::CustomLook::preset(1);
+            }
+            if ui.small_button("TV onboard").clicked() {
+                *c = export::CustomLook::preset(2);
+            }
+            if ui.small_button("Clean").clicked() {
+                *c = export::CustomLook::preset(0);
+            }
+        });
+        egui::Grid::new("custom_look").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
+            ui.strong("Exposure");
+            ui.end_row();
+            ui.label("Night").on_hover_text("extra stops at night: real onboards meter for the cockpit, so the outside blows out");
+            ui.add(egui::Slider::new(&mut c.exposure_night, -2.0..=7.0).step_by(0.1).suffix(" EV"));
+            ui.end_row();
+            ui.label("Day");
+            ui.add(egui::Slider::new(&mut c.exposure_day, -3.0..=4.0).step_by(0.1).suffix(" EV"));
+            ui.end_row();
+            ui.label("Tone mapping").on_hover_text("Standard clips highlights like a camera sensor; AgX / Filmic roll them off like a film");
+            ui.horizontal(|ui| {
+                for t in ["Standard", "AgX", "Filmic"] {
+                    if ui.selectable_label(c.tonemap == t, t).clicked() {
+                        c.tonemap = t.to_string();
+                    }
+                }
+            });
+            ui.end_row();
+            ui.strong("Lens");
+            ui.end_row();
+            ui.label("Distortion").on_hover_text("barrel / fisheye bend (GoPro ≈ 0.16)");
+            ui.add(egui::Slider::new(&mut c.distortion, -0.1..=0.4).step_by(0.005));
+            ui.end_row();
+            ui.label("Colour fringing");
+            ui.add(egui::Slider::new(&mut c.dispersion, 0.0..=0.05).step_by(0.001));
+            ui.end_row();
+            ui.label("Vignette").on_hover_text("dark corners (0 = off)");
+            ui.add(egui::Slider::new(&mut c.vignette_deg, 0.0..=70.0).step_by(0.5).suffix("°"));
+            ui.end_row();
+            ui.strong("Colour");
+            ui.end_row();
+            ui.label("Saturation");
+            ui.add(egui::Slider::new(&mut c.saturation, 0.0..=2.0).step_by(0.01));
+            ui.end_row();
+            ui.label("Contrast");
+            ui.add(egui::Slider::new(&mut c.contrast, -30.0..=40.0).step_by(0.5));
+            ui.end_row();
+            ui.label("Black level").on_hover_text("lifts what counts as black: crushes shadows like a cheap sensor");
+            ui.add(egui::Slider::new(&mut c.black, 0.0..=0.05).step_by(0.001));
+            ui.end_row();
+            ui.label("Night tint").on_hover_text("blue night white balance (0 = neutral)");
+            ui.add(egui::Slider::new(&mut c.night_tint, 0.0..=2.0).step_by(0.05));
+            ui.end_row();
+            ui.strong("Sensor");
+            ui.end_row();
+            ui.label("Grain");
+            ui.add(egui::Slider::new(&mut c.grain, 0..=30));
+            ui.end_row();
+            ui.label("Sharpening");
+            ui.add(egui::Slider::new(&mut c.sharpen, 0.0..=2.0).step_by(0.05));
+            ui.end_row();
+            ui.strong("Compression");
+            ui.end_row();
+            ui.label("Bitrate").on_hover_text("fixed bitrate in Mbit/s; 0 = constant quality (CRF). Real TV onboards are ~4-8 Mbit/s");
+            ui.add(egui::Slider::new(&mut c.bitrate_mbps, 0.0..=80.0).step_by(0.5).suffix(" Mbit/s"));
+            ui.end_row();
+            if c.bitrate_mbps < 0.05 {
+                ui.label("Quality (CRF)").on_hover_text("lower = better; 16-18 is visually lossless, 28+ shows blocking");
+                ui.add(egui::Slider::new(&mut c.crf, 0..=45));
+                ui.end_row();
+            }
+            ui.label("Encoder speed").on_hover_text("slower packs more quality into the same size");
+            egui::ComboBox::from_id_salt("x264_preset").selected_text(c.x264_preset.clone()).show_ui(ui, |ui| {
+                for p in ["ultrafast", "veryfast", "fast", "medium", "slow", "slower", "veryslow"] {
+                    ui.selectable_value(&mut c.x264_preset, p.to_string(), p);
+                }
+            });
+            ui.end_row();
+            ui.label("Chroma");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut c.pix_fmt, "yuv420p".to_string(), "4:2:0")
+                    .on_hover_text("normal video, plays everywhere");
+                ui.selectable_value(&mut c.pix_fmt, "yuv444p".to_string(), "4:4:4")
+                    .on_hover_text("no colour bleed on the dash text; some players can't play it");
+            });
+            ui.end_row();
+        });
+    });
+    *c != before
 }

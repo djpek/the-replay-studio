@@ -1025,17 +1025,44 @@ def _set_in(node, name, value):
     return False
 
 
-def apply_look(scene, look):
+def look_params(look, custom=None):
+    """The look's settings: a built-in preset, or the studio's custom profile
+    (export.rs CustomLook), translated to the preset table's keys."""
+    if look == "custom" and custom:
+        c = custom
+        deg = float(c.get("vignette_deg", 0.0))
+        return {
+            "exposure": float(c.get("exposure_night", 3.6)),
+            "day_exposure": float(c.get("exposure_day", 0.5)),
+            "distortion": float(c.get("distortion", 0.0)),
+            "dispersion": float(c.get("dispersion", 0.0)),
+            "saturation": float(c.get("saturation", 1.0)),
+            "contrast": float(c.get("contrast", 0.0)),
+            "black": float(c.get("black", 0.0)),
+            "night_tint": float(c.get("night_tint", 1.0)),
+            "tonemap": c.get("tonemap", "Standard"),
+            "noise": int(c.get("grain", 0)),
+            "vignette": f"{deg:.1f}*PI/180" if deg > 0.5 else None,
+            "sharpen": float(c.get("sharpen", 0.0)),
+            "crf": int(c.get("crf", 18)),
+            "bitrate_mbps": float(c.get("bitrate_mbps", 0.0)),
+            "preset": c.get("x264_preset", "slow"),
+            "pix_fmt": c.get("pix_fmt", "yuv420p"),
+        }
+    return LOOKS.get(look)
+
+
+def apply_look(scene, look, custom=None):
     """Real onboard camera: hard-clipping tone curve (low dynamic range),
     cockpit-metered exposure, lens distortion with a little colour fringing,
     crushed blacks, softer saturation and a blue night cast. Grain, vignette
     and compression are added when the video / photo is encoded (finish_look)."""
-    L = LOOKS.get(look)
+    L = look_params(look, custom)
     if not L:
         return
     vs = scene.view_settings
     try:
-        vs.view_transform = "Standard"
+        vs.view_transform = L.get("tonemap", "Standard")
         vs.look = "None"
     except Exception:  # noqa: BLE001
         pass
@@ -1072,9 +1099,10 @@ def apply_look(scene, look):
         _set_in(hs, "Saturation", L["saturation"])
         chain.append(hs)
         night = 1.0 - DAYLIGHT
-        if night > 0.3:
+        tint = night * L.get("night_tint", 1.0)
+        if night > 0.3 and tint > 0.01:
             # blue night cast (the UV-lit cockpit look): cooler white balance via the RGB curve's white point
-            _set_in(cv, "White Level", (1.0 + 0.10 * night, 1.0 + 0.07 * night, 1.0 - 0.10 * night, 1.0))
+            _set_in(cv, "White Level", (1.0 + 0.10 * tint, 1.0 + 0.07 * tint, 1.0 - 0.10 * tint, 1.0))
         prev = src
         for n in chain:
             img_in = n.inputs.get("Image") if n.type != "MIX_RGB" else n.inputs[1]
@@ -1086,12 +1114,28 @@ def apply_look(scene, look):
         print(f"camera look failed: {e}", flush=True)
 
 
-def finish_look(look):
-    """ffmpeg filters for grain + vignette (and the encode quality) of a look."""
-    L = LOOKS.get(look)
+def finish_look(look, custom=None):
+    """ffmpeg filters for grain + vignette + sharpening, and the encoder
+    arguments (quality / bitrate / speed / chroma) of a look."""
+    L = look_params(look, custom)
     if not L:
-        return None, None
-    return f"noise=alls={L['noise']}:allf=t,vignette={L['vignette']}", L["crf"]
+        return None, ["-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p"]
+    f = []
+    if L.get("sharpen", 0.0) > 0.01:
+        f.append(f"unsharp=5:5:{L['sharpen']:.2f}:5:5:0")
+    if L.get("noise", 0) > 0:
+        f.append(f"noise=alls={L['noise']}:allf=t")
+    if L.get("vignette"):
+        f.append(f"vignette={L['vignette']}")
+    enc = ["-preset", L.get("preset", "slow")]
+    br = float(L.get("bitrate_mbps", 0.0))
+    if br > 0.05:
+        # broadcast-style constant bitrate: low values give real compression blocking
+        enc += ["-b:v", f"{br:.2f}M", "-maxrate", f"{br:.2f}M", "-bufsize", f"{br * 2:.2f}M"]
+    else:
+        enc += ["-crf", str(L.get("crf", 18))]
+    enc += ["-pix_fmt", L.get("pix_fmt", "yuv420p")]
+    return (",".join(f) or None), enc
 
 
 WET_SKIP = ("grass", "grs", "sand", "gravel", "terrain", "ground", "dirt", "tree", "bush")
@@ -2162,7 +2206,7 @@ def build(shot):
     # night / heavy overcast: open up the exposure like a camera would
     scene.view_settings.exposure = float(shot.get("exposure", 0.0)) + 1.6 * (1.0 - day) + 0.15 * clouds * day
     add_glare(scene)
-    apply_look(scene, shot.get("look", "clean"))
+    apply_look(scene, shot.get("look", "clean"), shot.get("look_params"))
     if shot["engine"] == "CYCLES":
         r.engine = "CYCLES"
         cyc = scene.cycles
@@ -2531,7 +2575,7 @@ def main():
                 print(f"preview failed: {e}", flush=True)
         scene.render.filepath = photo
         render_safely(write_still=True)
-        vf, _ = finish_look(shot.get("look", "clean"))
+        vf, _ = finish_look(shot.get("look", "clean"), shot.get("look_params"))
         if vf and os.path.exists(photo):
             tmp = photo + ".look.png"
             if subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", photo, "-vf", vf.replace(":allf=t", ""),
@@ -2564,10 +2608,10 @@ def main():
     ]
     if os.path.exists(audio):
         cmd += ["-i", audio, "-c:a", "aac", "-b:a", "256k", "-shortest"]
-    vf, crf = finish_look(shot.get("look", "clean"))
+    vf, enc = finish_look(shot.get("look", "clean"), shot.get("look_params"))
     if vf:
         cmd += ["-vf", vf]
-    cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf or 16), "-pix_fmt", "yuv420p", video]
+    cmd += ["-c:v", "libx264"] + enc + [video]
     res = subprocess.run(cmd)
     if res.returncode == 0:
         say("VIDEO", video)

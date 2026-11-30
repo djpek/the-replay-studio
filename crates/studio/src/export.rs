@@ -8,7 +8,7 @@
 
 use bevy::prelude::*;
 use bevy::render::mesh::{Indices, VertexAttributeValues};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -53,12 +53,113 @@ pub struct ExportSettings {
     pub wind_level: f32,
     /// Hide the generated track / track model (cars only, e.g. for testing).
     pub preview_frames: bool,
-    /// camera look for renders: 0 clean, 1 GoPro (driver's eye), 2 TV onboard
+    /// camera look for renders: 0 clean, 1 GoPro (driver's eye), 2 TV onboard, 3 custom
     pub look: u8,
+    /// the knobs of the custom look (saved in models/lmu/custom_look.json)
+    pub custom_look: CustomLook,
     /// Photos keep their own settings, separate from videos.
     pub photo: PhotoSettings,
     /// Which tab the render panel shows (false = video, true = photo).
     pub photo_tab: bool,
+}
+
+/// A camera look tuned by hand (render panel → Camera look → Custom). The
+/// built-in GoPro / TV looks are presets of the same knobs; Blender reads it
+/// as `look_params` (tools/render_blender.py: look_params / finish_look).
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct CustomLook {
+    /// extra exposure (stops) at night, when the camera meters for the cockpit
+    pub exposure_night: f32,
+    /// extra exposure (stops) in daylight
+    pub exposure_day: f32,
+    /// lens barrel distortion (0 = rectilinear, 0.16 = GoPro fisheye-ish)
+    pub distortion: f32,
+    /// colour fringing at the edges
+    pub dispersion: f32,
+    pub saturation: f32,
+    /// Blender Bright/Contrast "Contrast" (0 = none)
+    pub contrast: f32,
+    /// crushed black level (0 = none)
+    pub black: f32,
+    /// blue night cast strength (0 = neutral white balance)
+    pub night_tint: f32,
+    /// Blender view transform: "Standard" clips like a real sensor, "AgX" / "Filmic" keep highlights
+    pub tonemap: String,
+    /// film grain / sensor noise (ffmpeg noise strength)
+    pub grain: u32,
+    /// vignette angle in degrees (0 = off; GoPro ~43, TV ~36)
+    pub vignette_deg: f32,
+    /// unsharp-mask amount (camera sharpening; 0 = off)
+    pub sharpen: f32,
+    /// x264 quality when no bitrate is set (lower = better; 18 ≈ visually lossless)
+    pub crf: u32,
+    /// fixed video bitrate in Mbit/s (0 = use CRF). Real broadcast onboards are ~4-8.
+    pub bitrate_mbps: f32,
+    /// x264 speed preset: slower packs more quality into the same bitrate
+    pub x264_preset: String,
+    /// chroma: "yuv420p" (normal, plays everywhere) or "yuv444p" (no colour bleed)
+    pub pix_fmt: String,
+}
+
+impl Default for CustomLook {
+    fn default() -> Self {
+        Self::preset(1)
+    }
+}
+
+impl CustomLook {
+    /// 1 GoPro, 2 TV onboard (same numbers as LOOKS in render_blender.py), else clean
+    pub fn preset(n: u8) -> Self {
+        let base = Self {
+            exposure_night: 0.0,
+            exposure_day: 0.0,
+            distortion: 0.0,
+            dispersion: 0.0,
+            saturation: 1.0,
+            contrast: 0.0,
+            black: 0.0,
+            night_tint: 0.0,
+            tonemap: "AgX".into(),
+            grain: 0,
+            vignette_deg: 0.0,
+            sharpen: 0.0,
+            crf: 16,
+            bitrate_mbps: 0.0,
+            x264_preset: "slow".into(),
+            pix_fmt: "yuv420p".into(),
+        };
+        match n {
+            1 => Self {
+                exposure_night: 3.6, exposure_day: 0.5, distortion: 0.16, dispersion: 0.012, saturation: 0.9,
+                contrast: 5.0, black: 0.004, night_tint: 1.0, tonemap: "Standard".into(), grain: 7,
+                vignette_deg: 42.9, crf: 21, ..base
+            },
+            2 => Self {
+                exposure_night: 4.4, exposure_day: 0.7, distortion: 0.07, dispersion: 0.006, saturation: 0.85,
+                contrast: 4.0, black: 0.003, night_tint: 1.0, tonemap: "Standard".into(), grain: 4,
+                vignette_deg: 36.0, crf: 27, ..base
+            },
+            _ => base,
+        }
+    }
+
+    pub fn path() -> PathBuf {
+        crate::models_dir().join("lmu/custom_look.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Err(e) = std::fs::write(Self::path(), serde_json::to_string_pretty(self).unwrap_or_default()) {
+            warn!("custom look not saved: {e}");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -142,8 +243,9 @@ impl Default for ExportSettings {
             preview_frames: false,
             look: std::env::var("LMU_CAMLOOK")
                 .ok()
-                .map(|v| match v.as_str() { "gopro" => 1, "tv" => 2, _ => 0 })
+                .map(|v| match v.as_str() { "gopro" => 1, "tv" => 2, "custom" => 3, _ => 0 })
                 .unwrap_or(0),
+            custom_look: CustomLook::load(),
             photo: PhotoSettings::default(),
             photo_tab: false,
         }
@@ -300,6 +402,9 @@ struct Shot<'a> {
     still_frame: Option<usize>,
     /// "clean" | "gopro" | "tv": lens, tone mapping and grade of a real onboard camera
     look: &'static str,
+    /// the custom look's knobs (only with look = "custom")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    look_params: Option<CustomLook>,
     /// cockpit track-map sticker for this track (trackmap.rs)
     #[serde(skip_serializing_if = "Option::is_none")]
     trackmap: Option<String>,
@@ -583,7 +688,8 @@ pub fn export_and_render(
         camera,
         cars: &cars,
         still_frame: photo.then_some(2),
-        look: match settings.look { 1 => "gopro", 2 => "tv", _ => "clean" },
+        look: match settings.look { 1 => "gopro", 2 => "tv", 3 => "custom", _ => "clean" },
+        look_params: (settings.look == 3).then(|| settings.custom_look.clone()),
         trackmap: {
             let p = input.repo.join("models/lmu/trackmaps").join(format!("{stem}.png"));
             p.exists().then(|| p.to_string_lossy().into_owned())
