@@ -36,6 +36,9 @@ pub struct CarCams {
     /// cockpitinfo CameraTarget: "base for all other views"
     #[serde(default)]
     pub target: Option<[f32; 3]>,
+    /// cockpitinfo CockpitVibrationMag
+    #[serde(default)]
+    pub vib: Option<f32>,
     pub views: Vec<CamView>,
 }
 
@@ -44,6 +47,9 @@ pub struct CarCams {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PlayerCam {
     pub fov: Option<f32>,
+    /// Cockpit Vibration Mult1 (position) / Mult2 (orientation), Head Physics
+    pub vib_mult: [f32; 2],
+    pub head_physics: f32,
     /// metres: forward (+) / back, up (+) / down
     pub seat_fwd: f32,
     pub seat_up: f32,
@@ -78,6 +84,11 @@ impl PlayerCam {
         let fov = find("Vertical FOV Degrees").filter(|f| *f > 10.0 && (*f - 9.0).abs() > 0.01);
         Self {
             fov,
+            vib_mult: [
+                find("Cockpit Vibration Mult1").unwrap_or(1.0),
+                find("Cockpit Vibration Mult2").unwrap_or(1.0),
+            ],
+            head_physics: find("Head Physics").unwrap_or(0.04),
             seat_fwd: find("Seat Adjustment Horizontal").unwrap_or(0.0),
             seat_up: find("Seat Adjustment Vertical").unwrap_or(0.0),
             pitch: find("Seat Pitch").unwrap_or(0.0),
@@ -105,6 +116,51 @@ pub struct OnboardView {
     pub base: (Vec3, Quat, f32),
     /// car model the view belongs to: tweaks are saved per model
     pub model: String,
+    /// cockpit vibration magnitude (cockpitinfo CockpitVibrationMag x the
+    /// player's Cockpit Vibration Mult): [position m, orientation rad]
+    pub vib: [f32; 2],
+    /// head physics fraction (cockpit view only; 0 for other cameras)
+    pub head: f32,
+}
+
+/// Camera shake settings (the 📳 Shake window), saved in models/lmu/shake.json.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Shake {
+    /// amplitude multiplier on the game's vibration (0 = off)
+    pub amp: f32,
+    /// main frequency (Hz)
+    pub freq: f32,
+    /// head movement with braking / cornering (cockpit), multiplier
+    pub head: f32,
+}
+
+impl Default for Shake {
+    fn default() -> Self {
+        Self { amp: 1.0, freq: 14.0, head: 1.0 }
+    }
+}
+
+static SHAKE: std::sync::RwLock<Option<Shake>> = std::sync::RwLock::new(None);
+
+fn shake_path() -> std::path::PathBuf {
+    crate::models_dir().join("lmu/shake.json")
+}
+
+pub fn shake() -> Shake {
+    if let Some(s) = *SHAKE.read().unwrap() {
+        return s;
+    }
+    let s: Shake = std::fs::read_to_string(shake_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    *SHAKE.write().unwrap() = Some(s);
+    s
+}
+
+pub fn set_shake(s: Shake) {
+    *SHAKE.write().unwrap() = Some(s);
+    let _ = std::fs::write(shake_path(), serde_json::to_string_pretty(&s).unwrap_or_default());
 }
 
 /// Hand tuning of an onboard view (the camera tuner, models/lmu/cam_tweaks.json):
@@ -218,7 +274,17 @@ pub fn convert(c: &CarCams, ride: f32, model: &str, player: &PlayerCam) -> Vec<O
                     fov = f.clamp(15.0, 100.0);
                 }
             }
-            OnboardView { name, eye, look, fov, base: (eye, look, fov), model: model.to_string() }
+            let mag = c.vib.unwrap_or(0.0015);
+            OnboardView {
+                name,
+                eye,
+                look,
+                fov,
+                base: (eye, look, fov),
+                model: model.to_string(),
+                vib: [mag * player.vib_mult[0], mag * player.vib_mult[1]],
+                head: if cockpit { player.head_physics } else { 0.0 },
+            }
         })
         .collect()
 }
@@ -237,6 +303,8 @@ pub fn generic_views(model: &str) -> Vec<OnboardView> {
                 fov: *fov,
                 base: (eye, look, *fov),
                 model: model.to_string(),
+                vib: [0.0015, 0.0015],
+                head: if *n == "Cockpit" { 0.04 } else { 0.0 },
             }
         })
         .collect()
@@ -267,7 +335,88 @@ pub fn relative(
     t: f32,
 ) -> Option<(Vec3, Quat)> {
     let (p, r) = car_pose(replay, odo, id, t)?;
-    Some((p + r * pos, (r * rot).normalize()))
+    let (sp, sr) = shake_offset(replay, id, t, "relative", [0.0015, 0.0015], 0.0);
+    Some((p + r * (pos + sp), (r * rot * sr).normalize()))
+}
+
+/// Camera shake for cameras fixed to a car, in the car frame (position) and
+/// camera frame (rotation). Like LMU: a vibration that grows with speed
+/// (aerodynamic buzz, magnitude per car from its cockpit file), plus, in the
+/// cockpit, the head moving with braking / acceleration / cornering. Worked
+/// out from replay time alone, so renders match the viewport.
+pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32; 2], head: f32) -> (Vec3, Quat) {
+    let set = shake();
+    let Some(car) = replay.cars.get(&id) else { return (Vec3::ZERO, Quat::IDENTITY) };
+    let vel = |t: f32| -> Option<Vec3> {
+        let (a, b) = (car.state_at(t - 0.05)?, car.state_at(t + 0.05)?);
+        Some((to_bevy(b.pos) - to_bevy(a.pos)) / 0.1)
+    };
+    let Some(v_now) = vel(t) else { return (Vec3::ZERO, Quat::IDENTITY) };
+    let speed = v_now.length();
+    if speed > 150.0 {
+        return (Vec3::ZERO, Quat::IDENTITY); // teleport
+    }
+    let mut pos = Vec3::ZERO;
+    let mut rot = Quat::IDENTITY;
+    // vibration
+    if set.amp > 0.0 {
+        let n = view.to_lowercase();
+        let k = if n == "cockpit" {
+            0.7
+        } else if n.contains("bumper") || n.contains("wing") || n.contains("splitter") {
+            2.0
+        } else {
+            1.2
+        };
+        let s = (speed / 55.0).powi(2).min(3.0) * k * set.amp;
+        let f = set.freq.max(0.5);
+        let w = |m: [f32; 3], ph: f32| -> f32 {
+            (t * f * m[0] * std::f32::consts::TAU + ph).sin() * 0.55
+                + (t * f * m[1] * std::f32::consts::TAU + ph * 1.7).sin() * 0.3
+                + (t * f * m[2] * std::f32::consts::TAU + ph * 2.3).sin() * 0.15
+        };
+        pos += Vec3::new(
+            w([0.83, 1.29, 1.71], 0.3) * 0.4,
+            w([1.0, 1.37, 0.71], 1.1),
+            w([0.77, 1.19, 1.53], 2.0) * 0.3,
+        ) * vib[0] * s;
+        rot *= Quat::from_euler(
+            EulerRot::YXZ,
+            w([0.91, 1.23, 0.67], 0.7) * vib[1] * s * 0.5,
+            w([1.11, 1.47, 0.79], 1.9) * vib[1] * s,
+            w([0.87, 1.31, 0.73], 2.9) * vib[1] * s * 0.7,
+        );
+    }
+    // head physics (cockpit): the head lags the car, so it moves against the
+    // acceleration (forward under braking, outwards in corners)
+    if head > 0.0 && set.head > 0.0 {
+        let mut acc = Vec3::ZERO;
+        let mut wsum = 0.0;
+        for i in 0..6 {
+            let ti = t - i as f32 * 0.05;
+            if let (Some(a), Some(b), Some(st)) = (vel(ti - 0.1), vel(ti + 0.1), car.state_at(ti)) {
+                let w = 1.0 - i as f32 / 6.0;
+                acc += rot_to_bevy(st.rot).inverse() * ((b - a) / 0.2) * w;
+                wsum += w;
+            }
+        }
+        if wsum > 0.0 {
+            let a = acc / wsum; // car frame: x left, y up, z forward (m/s^2)
+            let g = (head / 0.04) * set.head;
+            pos += Vec3::new(
+                (-a.x * 0.0012 * g).clamp(-0.03, 0.03),
+                (-a.y * 0.0008 * g).clamp(-0.015, 0.015),
+                (-a.z * 0.0012 * g).clamp(-0.03, 0.03),
+            );
+            rot *= Quat::from_euler(
+                EulerRot::YXZ,
+                0.0,
+                (-a.z * 0.0012 * g).clamp(-0.05, 0.05),
+                (a.x * 0.0018 * g).clamp(-0.06, 0.06),
+            );
+        }
+    }
+    (pos, rot)
 }
 
 /// Behind the car, heading and height averaged over the last ~0.5 s.
@@ -331,7 +480,7 @@ pub fn onboard(
         }
     };
     let v = &views[view as usize % views.len()];
-    let (shake_pos, shake_rot) = vibration(replay, id, t, &v.name);
+    let (shake_pos, shake_rot) = shake_offset(replay, id, t, &v.name, v.vib, v.head);
     let look = v.look * shake_rot;
     let dir = r * (look * Vec3::Z);
     let up = r * (look * Vec3::Y);
@@ -339,50 +488,6 @@ pub fn onboard(
     Some((tf.translation, tf.rotation, v.fov))
 }
 
-/// Small high-frequency camera vibration for onboard views (road and engine
-/// buzz), growing with speed. Worked out from time alone, so renders match
-/// the viewport. Cockpit is damped (the driver's head soaks it up), bumper /
-/// wing cams shake the most. LMU_NO_SHAKE turns it off.
-fn vibration(replay: &vcr::Replay, id: u8, t: f32, view: &str) -> (Vec3, Quat) {
-    if std::env::var("LMU_NO_SHAKE").is_ok() {
-        return (Vec3::ZERO, Quat::IDENTITY);
-    }
-    let Some(car) = replay.cars.get(&id) else { return (Vec3::ZERO, Quat::IDENTITY) };
-    let speed = match (car.state_at(t - 0.05), car.state_at(t + 0.05)) {
-        (Some(a), Some(b)) => to_bevy(a.pos).distance(to_bevy(b.pos)) / 0.1,
-        _ => 0.0,
-    };
-    if !(0.5..150.0).contains(&speed) {
-        return (Vec3::ZERO, Quat::IDENTITY);
-    }
-    let n = view.to_lowercase();
-    let k = if n == "cockpit" {
-        0.45
-    } else if n.contains("bumper") || n.contains("wing") || n.contains("splitter") {
-        1.6
-    } else {
-        1.0
-    };
-    let amp = k * (speed / 70.0).min(1.3);
-    // a few incommensurate sines per axis = noise without randomness
-    let w = |f: [f32; 3], ph: f32| -> f32 {
-        (t * f[0] * std::f32::consts::TAU + ph).sin() * 0.5
-            + (t * f[1] * std::f32::consts::TAU + ph * 1.7).sin() * 0.3
-            + (t * f[2] * std::f32::consts::TAU + ph * 2.3).sin() * 0.2
-    };
-    let pos = Vec3::new(
-        w([11.3, 17.9, 27.1], 0.3) * 0.0008,
-        w([13.7, 21.1, 31.3], 1.1) * 0.0022,
-        w([9.1, 15.3, 23.7], 2.0) * 0.0006,
-    ) * amp;
-    let rot = Quat::from_euler(
-        EulerRot::YXZ,
-        w([7.3, 12.9, 19.1], 0.7) * 0.0006 * amp,
-        w([12.1, 18.7, 29.3], 1.9) * 0.0014 * amp,
-        w([8.9, 14.3, 22.7], 2.9) * 0.0009 * amp,
-    );
-    (pos, rot)
-}
 
 fn nearest(spots: &[Vec3], p: Vec3) -> usize {
     spots

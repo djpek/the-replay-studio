@@ -54,9 +54,14 @@ def main():
             continue
         eye = [0.3, 0.8, 0.0]
         target = None
+        vib = None
         if info:
             for line in open(info[0], errors="ignore"):
                 l = line.strip().lower()
+                if l.startswith("cockpitvibrationmag"):
+                    v = vec(line.split("=", 1)[1].split("//")[0])
+                    if v:
+                        vib = v[0]
                 for key in ("eyepoint", "cameratarget"):
                     if l.startswith(key):
                         v = vec(line.split("=", 1)[1].split("//")[0])
@@ -69,7 +74,7 @@ def main():
         if views:
             # Eyepoint is for the cockpit view only; CameraTarget is "the base
             # for all other views" (onboard / bumper / roof cams)
-            res[car] = {"eye": eye, "target": target, "views": views}
+            res[car] = {"eye": eye, "target": target, "vib": vib, "views": views}
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     json.dump(res, open(OUT, "w"), indent=1)
     print(f"{len(res)} cars -> {OUT}")

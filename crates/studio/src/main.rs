@@ -189,7 +189,7 @@ fn main() {
             )
                 .chain(),
         )
-        .add_systems(EguiContextPass, (ui, browser::browser_ui, liveries::liveries_ui, onboard_tuner_ui))
+        .add_systems(EguiContextPass, (ui, browser::browser_ui, liveries::liveries_ui, onboard_tuner_ui, shake_ui))
         .insert_resource(CamTweaks { t: cams::load_tweaks(), saved: true })
         .init_resource::<liveries::Liveries>()
         .add_systems(Update, (liveries::livery_jobs, liveries::livery_respawn).chain().after(load_pending).before(place_cars))
@@ -287,6 +287,8 @@ struct CamState {
     rel_ready: bool,
     /// onboard camera tuner window
     tuner: bool,
+    /// camera shake window
+    shake_win: bool,
 }
 
 impl CamState {
@@ -1830,8 +1832,9 @@ fn camera_control(
                     let boost = if keys.pressed(KeyCode::ShiftLeft) { 4.0 } else { 1.0 };
                     let speed = cam.rel_speed * boost;
                     cam.rel_pos += v.normalize_or_zero() * speed * dt;
-                    tf.translation = p + r * cam.rel_pos;
-                    tf.rotation = (r * cam.rel_quat()).normalize();
+                    let (sp, sr) = cams::shake_offset(&l.replay, car, playback.t, "relative", [0.0015, 0.0015], 0.0);
+                    tf.translation = p + r * (cam.rel_pos + sp);
+                    tf.rotation = (r * cam.rel_quat() * sr).normalize();
                 }
             }
         }
@@ -2156,6 +2159,10 @@ fn ui(
                         cam.rel_default();
                         cam.rel_ready = true;
                     }
+                }
+                if matches!(cam.mode, CamMode::Onboard | CamMode::Relative | CamMode::Path) {
+                    ui.toggle_value(&mut cam.shake_win, "📳 Shake")
+                        .on_hover_text("Camera shake on cameras fixed to the car (amplitude, frequency, head movement)");
                 }
                 if cam.mode == CamMode::Onboard {
                     let names = cams::view_names(&l.onboards, cam.car);
@@ -3596,5 +3603,80 @@ fn onboard_tuner_ui(
         if close_save && !store.saved && cams::save_tweaks(&store.t).is_ok() {
             store.saved = true;
         }
+    }
+}
+
+/// Camera shake settings: amplitude and frequency of the vibration, and how
+/// much the driver's head moves in the cockpit. Used live and in renders.
+fn shake_ui(
+    mut contexts: EguiContexts,
+    mut cam: ResMut<CamState>,
+    export: Res<export::ExportSettings>,
+    mut first: Local<bool>,
+) {
+    if !*first {
+        *first = true;
+        cam.shake_win |= std::env::var("LMU_SHAKE_OPEN").is_ok();
+    }
+    if !cam.shake_win {
+        return;
+    }
+    let ctx = contexts.ctx_mut();
+    let mut open = true;
+    let mut s = cams::shake();
+    let before = s;
+    egui::Window::new("📳 Camera shake")
+        .open(&mut open)
+        .default_width(320.0)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Like LMU: a buzz that grows with speed (each car's own vibration from its cockpit file) \
+                     plus the head moving with braking and cornering in the cockpit view.",
+                )
+                .weak()
+                .small(),
+            );
+            egui::Grid::new("shake").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("Amplitude");
+                ui.add(egui::Slider::new(&mut s.amp, 0.0..=8.0).step_by(0.05).suffix("×"));
+                ui.end_row();
+                ui.label("Frequency");
+                ui.add(egui::Slider::new(&mut s.freq, 1.0..=40.0).step_by(0.5).suffix(" Hz"));
+                ui.end_row();
+                ui.label("Head movement");
+                ui.add(egui::Slider::new(&mut s.head, 0.0..=5.0).step_by(0.05).suffix("×"));
+                ui.end_row();
+            });
+            let fps = export.fps as f32;
+            if fps > 0.0 && s.freq * 1.5 > fps / 2.0 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "⚠ At {fps:.0} fps renders can only show shake up to ~{:.0} Hz: higher turns into a slow wobble.",
+                        fps / 3.0
+                    ))
+                    .color(egui::Color32::from_rgb(255, 190, 90))
+                    .small(),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui.button("↺ Defaults").clicked() {
+                    s = cams::Shake::default();
+                }
+                if ui.button("Off").clicked() {
+                    s.amp = 0.0;
+                    s.head = 0.0;
+                }
+                if ui.button("LMU-ish strong").on_hover_text("More like a rough onboard: 3× amplitude").clicked() {
+                    s = cams::Shake { amp: 3.0, freq: 14.0, head: 2.0 };
+                }
+            });
+        });
+    if s != before {
+        cams::set_shake(s);
+    }
+    if !open {
+        cam.shake_win = false;
     }
 }
