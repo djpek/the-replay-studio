@@ -331,10 +331,57 @@ pub fn onboard(
         }
     };
     let v = &views[view as usize % views.len()];
-    let dir = r * (v.look * Vec3::Z);
-    let up = r * (v.look * Vec3::Y);
-    let tf = Transform::from_translation(p + r * v.eye).looking_to(dir, up);
+    let (shake_pos, shake_rot) = vibration(replay, id, t, &v.name);
+    let look = v.look * shake_rot;
+    let dir = r * (look * Vec3::Z);
+    let up = r * (look * Vec3::Y);
+    let tf = Transform::from_translation(p + r * (v.eye + shake_pos)).looking_to(dir, up);
     Some((tf.translation, tf.rotation, v.fov))
+}
+
+/// Small high-frequency camera vibration for onboard views (road and engine
+/// buzz), growing with speed. Worked out from time alone, so renders match
+/// the viewport. Cockpit is damped (the driver's head soaks it up), bumper /
+/// wing cams shake the most. LMU_NO_SHAKE turns it off.
+fn vibration(replay: &vcr::Replay, id: u8, t: f32, view: &str) -> (Vec3, Quat) {
+    if std::env::var("LMU_NO_SHAKE").is_ok() {
+        return (Vec3::ZERO, Quat::IDENTITY);
+    }
+    let Some(car) = replay.cars.get(&id) else { return (Vec3::ZERO, Quat::IDENTITY) };
+    let speed = match (car.state_at(t - 0.05), car.state_at(t + 0.05)) {
+        (Some(a), Some(b)) => to_bevy(a.pos).distance(to_bevy(b.pos)) / 0.1,
+        _ => 0.0,
+    };
+    if !(0.5..150.0).contains(&speed) {
+        return (Vec3::ZERO, Quat::IDENTITY);
+    }
+    let n = view.to_lowercase();
+    let k = if n == "cockpit" {
+        0.45
+    } else if n.contains("bumper") || n.contains("wing") || n.contains("splitter") {
+        1.6
+    } else {
+        1.0
+    };
+    let amp = k * (speed / 70.0).min(1.3);
+    // a few incommensurate sines per axis = noise without randomness
+    let w = |f: [f32; 3], ph: f32| -> f32 {
+        (t * f[0] * std::f32::consts::TAU + ph).sin() * 0.5
+            + (t * f[1] * std::f32::consts::TAU + ph * 1.7).sin() * 0.3
+            + (t * f[2] * std::f32::consts::TAU + ph * 2.3).sin() * 0.2
+    };
+    let pos = Vec3::new(
+        w([11.3, 17.9, 27.1], 0.3) * 0.0008,
+        w([13.7, 21.1, 31.3], 1.1) * 0.0022,
+        w([9.1, 15.3, 23.7], 2.0) * 0.0006,
+    ) * amp;
+    let rot = Quat::from_euler(
+        EulerRot::YXZ,
+        w([7.3, 12.9, 19.1], 0.7) * 0.0006 * amp,
+        w([12.1, 18.7, 29.3], 1.9) * 0.0014 * amp,
+        w([8.9, 14.3, 22.7], 2.9) * 0.0009 * amp,
+    );
+    (pos, rot)
 }
 
 fn nearest(spots: &[Vec3], p: Vec3) -> usize {
