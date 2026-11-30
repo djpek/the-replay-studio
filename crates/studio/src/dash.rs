@@ -93,6 +93,7 @@ pub fn dash_system(
     mut images: ResMut<Assets<Image>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     time: Res<Time>,
+    hud: Res<crate::dash_hud::Hud>,
 ) {
     let want = (cam.mode == crate::CamMode::Onboard).then_some(cam.car).flatten();
     if want != st.car {
@@ -100,6 +101,9 @@ pub fn dash_system(
         st.car = want;
     }
     let (Some(car), Some(l)) = (want, loaded) else { return };
+    if hud.car_keys.contains_key(&car) {
+        return; // dash_hud draws this car's real screens
+    }
     let image = st
         .image
         .get_or_insert_with(|| {

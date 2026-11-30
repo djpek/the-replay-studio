@@ -80,8 +80,8 @@ impl Default for PhotoSettings {
             width: 2560,
             height: 1440,
             engine: Engine::Cycles,
-            eevee_samples: 128,
-            cycles_samples: 185,
+            eevee_samples: 15,
+            cycles_samples: 50,
             denoise: false,
             aperture_fstop: 2.8,
             autofocus: true,
@@ -125,8 +125,8 @@ impl Default for ExportSettings {
             height: 1080,
             engine: Engine::Eevee,
             samples: 64,
-            eevee_samples: 64,
-            cycles_samples: 185,
+            eevee_samples: 15,
+            cycles_samples: 50,
             denoise: false,
             motion_blur: true,
             aperture_fstop: 4.0,
@@ -232,8 +232,8 @@ struct ShotCar {
     #[serde(skip_serializing_if = "Option::is_none")]
     plate: Option<String>,
     /// live dash screen values (only for cars the camera rides in)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dash: Option<ShotDash>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dash: Vec<ShotDash>,
 }
 
 #[derive(Serialize)]
@@ -318,7 +318,7 @@ pub struct ExportInput<'a> {
     /// dash screens: per-car lap/gear stats and car id -> layout key
     pub dash: Option<(
         &'a std::collections::HashMap<u8, crate::dash_hud::CarStats>,
-        &'a std::collections::HashMap<u8, String>,
+        &'a std::collections::HashMap<u8, Vec<String>>,
     )>,
 }
 
@@ -477,29 +477,30 @@ pub fn export_and_render(
                     .collect();
                 if h.iter().any(|x| *x) { h } else { Vec::new() }
             },
-            dash: input.dash.and_then(|(stats, keys)| {
-                let key = keys.get(id)?;
-                // only when the camera sits inside this car at some point
-                let inside = times.iter().zip(camera.iter()).any(|(&t, c)| {
-                    car.state_at(t)
-                        .is_some_and(|s| to_bevy(s.pos).distance(Vec3::new(c[0], c[1], c[2])) < 3.0)
-                });
-                if !inside {
-                    return None;
-                }
-                let blank = std::collections::HashMap::new();
-                Some(ShotDash {
-                    key: key.clone(),
-                    frames: times
+            dash: input
+                .dash
+                .and_then(|(stats, keys)| {
+                    let keys = keys.get(id)?;
+                    // only when the camera sits inside this car at some point
+                    let inside = times.iter().zip(camera.iter()).any(|(&t, c)| {
+                        car.state_at(t)
+                            .is_some_and(|s| to_bevy(s.pos).distance(Vec3::new(c[0], c[1], c[2])) < 3.0)
+                    });
+                    if !inside {
+                        return None;
+                    }
+                    let blank = std::collections::HashMap::new();
+                    let frames: Vec<_> = times
                         .iter()
                         .map(|&t| {
                             crate::dash_hud::values(input.replay, input.odo, stats, *id, t)
                                 .map(|v| v.0)
                                 .unwrap_or_else(|| blank.clone())
                         })
-                        .collect(),
+                        .collect();
+                    Some(keys.iter().map(|k| ShotDash { key: k.clone(), frames: frames.clone() }).collect())
                 })
-            }),
+                .unwrap_or_default(),
             plate: drv
                 .and_then(|d| crate::plates::plate_file(&d.number))
                 .map(|p| p.to_string_lossy().to_string()),

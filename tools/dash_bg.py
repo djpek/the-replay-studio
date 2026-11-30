@@ -24,7 +24,10 @@ for f in sorted(glob.glob(os.path.join(ROOT, "models", "lmu", "bases", "*.lite.g
         im = g["images"][g["textures"][bt["index"]]["source"]]
         bv = g["bufferViews"][im["bufferView"]]
         o = binoff + bv.get("byteOffset", 0)
-        Image.open(io.BytesIO(b[o:o + bv["byteLength"]])).convert("RGBA").save(os.path.join(out, m["name"] + ".png"))
+        src = Image.open(io.BytesIO(b[o:o + bv["byteLength"]])).convert("RGBA")
+        flat = Image.new("RGBA", src.size, (0, 0, 0, 255))
+        flat.alpha_composite(src)
+        flat.convert("RGB").save(os.path.join(out, m["name"] + ".png"))
         done.add(m["name"])
         print(m["name"], "<-", os.path.basename(f))
 missing = lay - done

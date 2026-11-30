@@ -29,12 +29,38 @@ fn font() -> &'static FontRef<'static> {
     })
 }
 
-#[derive(serde::Deserialize, Clone)]
+#[derive(serde::Deserialize, Clone, Default)]
 pub struct Field {
+    /// value key, or "=TEXT" for a fixed label
+    #[serde(default)]
     pub k: String,
+    #[serde(default)]
     pub x: f32,
+    #[serde(default)]
     pub y: f32,
+    #[serde(default)]
     pub h: f32,
+    /// bar filled by a fraction ("rpm", "soc", "fuel", "ve", "thr", "brk") in `rect`
+    #[serde(default)]
+    pub bar: Option<String>,
+    /// darken the unfilled part of art already in the texture, by a fraction
+    #[serde(default)]
+    pub dim: Option<String>,
+    /// x0, y0, x1, y1
+    #[serde(default)]
+    pub rect: Option<[f32; 4]>,
+    /// "h" (fills left -> right, default) or "v" (bottom -> top)
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// shift-light segments, lit in order with rpm
+    #[serde(default)]
+    pub shift: Option<Vec<[f32; 4]>>,
+    /// shift segments: "light" paints them (default), "dim" darkens unlit art
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// only shown when: "pit" (in the pit lane); darkened otherwise
+    #[serde(default)]
+    pub when: Option<String>,
     #[serde(default = "centre")]
     pub a: String,
     #[serde(default)]
@@ -48,6 +74,10 @@ fn centre() -> String {
 #[derive(serde::Deserialize, Clone)]
 pub struct Layout {
     pub fields: Vec<Field>,
+    /// the live screen area; everything else in the texture (banners, LED
+    /// sprites) is drawn as an unlit black LCD
+    #[serde(default)]
+    pub screen: Option<[f32; 4]>,
     /// overlay screen materials on the same surface to switch off
     #[serde(default)]
     pub hide: Vec<String>,
@@ -84,6 +114,9 @@ pub struct CarStats {
     pub lap_ok: (f32, f32),
     /// gears below the lowest cluster that this track never used
     pub gear_offset: usize,
+    pub max_rpm: f32,
+    /// typical lap time here (for gaps)
+    pub ref_lap: f32,
 }
 
 pub fn build_stats(replay: &vcr::Replay, odo: &crate::anim::Odometers, center: &[Vec3], ref_lap: f32) -> HashMap<u8, CarStats> {
@@ -108,7 +141,8 @@ pub fn build_stats(replay: &vcr::Replay, odo: &crate::anim::Odometers, center: &
         if s.len() < 10 || o.len() != s.len() {
             continue;
         }
-        let mut st = CarStats { lap_ok: (ref_lap * 0.85, ref_lap * 1.6), ..default() };
+        let mut st = CarStats { lap_ok: (ref_lap * 0.85, ref_lap * 1.6), ref_lap, ..default() };
+        st.max_rpm = s.iter().map(|x| x.rpm).fold(1.0f32, f32::max);
         let mut idx = nearest_all(crate::track::to_bevy(s[0].pos));
         let mut laps = 0i32;
         let mut stopped_since: Option<f32> = None;
@@ -323,6 +357,71 @@ pub fn values(
         let seed = (done.len() as f32 * 12.9898).sin() * 43758.545;
         m.insert("ve_last", (format!("{:.1}%", 7.3 + (seed - seed.floor()) * 0.7), white));
     }
+    // ---- more readouts (fractions for bars go in as "#name")
+    let num = |m: &mut HashMap<&'static str, (String, [u8; 3])>, k: &'static str, v: f32| {
+        m.insert(k, (format!("{v:.4}"), [0, 0, 0]));
+    };
+    let carf = car as f32;
+    num(&mut m, "#thr", s.throttle);
+    num(&mut m, "#brk", s.brake);
+    num(&mut m, "#pit", if s.in_pit_lane() { 1.0 } else { 0.0 });
+    m.insert("bias", (format!("{:.1}", 53.0 + (carf * 0.37).fract() * 4.0), white));
+    if let Some(st) = st {
+        num(&mut m, "#rpm", (s.rpm / st.max_rpm).clamp(0.0, 1.0));
+        let prog = progress_at(st, t).unwrap_or(0.0);
+        let done: Vec<f32> = st.crossings.iter().copied().filter(|&c| c <= t).collect();
+        let valid: Vec<f32> = done
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|&x| x >= st.lap_ok.0 && x <= st.lap_ok.1)
+            .collect();
+        let best = valid.iter().copied().fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.min(x))));
+        m.insert("best", (best.map_or("-:--.---".into(), fmt_lap), white));
+        m.insert(
+            "cur",
+            (done.last().map_or("-:--.---".into(), |&c| fmt_lap((t - c).max(0.0))), white),
+        );
+        let since = st.stops.iter().rev().find(|&&x| x <= t).copied();
+        let base = since.and_then(|x| progress_at(st, x)).unwrap_or_else(|| st.progress.first().map_or(0.0, |p| p.1));
+        let run = (prog - base).max(0.0);
+        let frac = prog - prog.floor();
+        let fuel = (100.0 - 3.1 * run).max(1.5);
+        m.insert("stint", (format!("{}", run.floor() as i32), white));
+        m.insert("fuel_lap", ("3.1".into(), white));
+        m.insert("fuel_now", (format!("{:.1}", 3.1 * frac), white));
+        m.insert("fuel_used", (format!("{:.1}", 3.1 * run), white));
+        m.insert("fuel_pct", (format!("{:.0}", fuel), white));
+        m.insert("fuel_laps", (format!("{:.1}", fuel / 3.1), white));
+        num(&mut m, "#fuel", fuel / 100.0);
+        let ve = (100.0 - 7.6 * run).max(0.8);
+        m.insert("ve_n", (format!("{:.1}", ve), white));
+        m.insert("ve_now", (format!("{:.1}", 7.6 * frac), white));
+        num(&mut m, "#ve", ve / 100.0);
+        // hybrid state of charge: harvested under braking, spent on throttle
+        let soc = 52.0 + 22.0 * (frac * std::f32::consts::TAU * 3.0 + carf).sin() + 6.0 * (s.brake - s.throttle * 0.5);
+        m.insert("soc", (format!("{:.0}", soc.clamp(5.0, 98.0)), white));
+        num(&mut m, "#soc", soc.clamp(5.0, 98.0) / 100.0);
+        // gap to the car ahead on the road
+        let mut ahead: Option<f32> = None;
+        for (id, o) in stats {
+            if *id != car {
+                if let Some(p) = progress_at(o, t) {
+                    if p > prog {
+                        ahead = Some(ahead.map_or(p, |a: f32| a.min(p)));
+                    }
+                }
+            }
+        }
+        m.insert(
+            "gap",
+            (ahead.map_or("--".into(), |p| format!("{:+.1}", ((p - prog) * st.ref_lap).min(99.9))), white),
+        );
+    }
+    // brake temps (simulated): heat on braking, cool with speed
+    let bt = 320.0 + s.brake * 380.0 + (kmh / 300.0) * 60.0;
+    for (k, off) in [("bt_fl", 25.0), ("bt_fr", 30.0), ("bt_rl", -60.0), ("bt_rr", -55.0)] {
+        m.insert(k, (format!("{:.0}", bt + off), white));
+    }
     // temps (simulated)
     let water = 86.0 + 3.0 * (t / 97.0).sin() + 2.0 * s.throttle;
     let oil = 102.0 + 2.5 * (t / 131.0).sin() + 1.5 * s.throttle;
@@ -333,6 +432,12 @@ pub fn values(
     for (k, off) in [("tyre_fl", -side + 1.5), ("tyre_fr", side + 2.0), ("tyre_rl", -side * 0.6), ("tyre_rr", side * 0.6 + 0.5)] {
         let c = base + off;
         m.insert(k, (format!("{:.0}", c), tyre_col(c)));
+        // pressures follow temperature (hot ~1.85 bar)
+        let bar = 1.62 + (c - 70.0) * 0.011;
+        let tp: &'static str = match k { "tyre_fl" => "tp_fl", "tyre_fr" => "tp_fr", "tyre_rl" => "tp_rl", _ => "tp_rr" };
+        let tpk: &'static str = match k { "tyre_fl" => "tpk_fl", "tyre_fr" => "tpk_fr", "tyre_rl" => "tpk_rl", _ => "tpk_rr" };
+        m.insert(tp, (format!("{:.2}", bar), white));
+        m.insert(tpk, (format!("{:.0}", bar * 100.0), white));
     }
     Some(Values(m))
 }
@@ -395,11 +500,126 @@ pub fn text(px: &mut [u8], w: usize, h: usize, s: &str, x: f32, y: f32, size: f3
     }
 }
 
+fn frac_of(vals: &Values, key: &str) -> f32 {
+    vals.0
+        .get(format!("#{key}").as_str())
+        .and_then(|v| v.0.parse::<f32>().ok())
+        .unwrap_or(0.0)
+}
+
+fn fill(px: &mut [u8], w: usize, h: usize, r: [f32; 4], c: [u8; 3]) {
+    let (x0, y0) = (r[0].max(0.0) as usize, r[1].max(0.0) as usize);
+    let (x1, y1) = ((r[2] as usize).min(w), (r[3] as usize).min(h));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * w + x) * 4;
+            px[i..i + 3].copy_from_slice(&c);
+        }
+    }
+}
+
+fn darken(px: &mut [u8], w: usize, h: usize, r: [f32; 4], k: f32) {
+    let (x0, y0) = (r[0].max(0.0) as usize, r[1].max(0.0) as usize);
+    let (x1, y1) = ((r[2] as usize).min(w), (r[3] as usize).min(h));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * w + x) * 4;
+            for c in 0..3 {
+                px[i + c] = (px[i + c] as f32 * k) as u8;
+            }
+        }
+    }
+}
+
+/// part of `r` beyond fraction `f` (h: right part, v: top part)
+fn beyond(r: [f32; 4], f: f32, vertical: bool) -> ([f32; 4], [f32; 4]) {
+    let f = f.clamp(0.0, 1.0);
+    if vertical {
+        let y = r[3] - (r[3] - r[1]) * f;
+        ([r[0], y, r[2], r[3]], [r[0], r[1], r[2], y])
+    } else {
+        let x = r[0] + (r[2] - r[0]) * f;
+        ([r[0], r[1], x, r[3]], [x, r[1], r[2], r[3]])
+    }
+}
+
+fn shift_col(i: usize, n: usize) -> [u8; 3] {
+    let p = i as f32 / n.max(1) as f32;
+    if p < 0.4 {
+        [40, 220, 60]
+    } else if p < 0.75 {
+        [255, 200, 30]
+    } else {
+        [255, 40, 40]
+    }
+}
+
+/// Black out everything outside the live screen (done once on the background).
+pub fn blackout(px: &mut [u8], w: usize, h: usize, layout: &Layout) {
+    let Some(r) = layout.screen else { return };
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32, y as f32);
+            if fx < r[0] || fy < r[1] || fx >= r[2] || fy >= r[3] {
+                let i = (y * w + x) * 4;
+                px[i..i + 3].copy_from_slice(&[6, 7, 9]);
+            }
+        }
+    }
+}
+
 pub fn draw_layout(px: &mut [u8], w: usize, h: usize, layout: &Layout, vals: &Values) {
     for f in &layout.fields {
-        let Some((s, auto)) = vals.0.get(f.k.as_str()) else { continue };
-        let col = hex(&f.c).unwrap_or(*auto);
-        text(px, w, h, s, f.x, f.y, f.h, &f.a, col);
+        let vertical = f.dir.as_deref() == Some("v");
+        if let Some(segs) = &f.shift {
+            let rpm = frac_of(vals, "rpm");
+            let n = segs.len();
+            for (i, r) in segs.iter().enumerate() {
+                let thr = 0.6 + 0.36 * i as f32 / (n.max(2) - 1) as f32;
+                let lit = rpm >= thr;
+                if f.mode.as_deref() == Some("dim") {
+                    if !lit {
+                        darken(px, w, h, *r, 0.18);
+                    }
+                } else if lit {
+                    let c = if rpm > 0.97 { [40, 120, 255] } else { shift_col(i, n) };
+                    fill(px, w, h, *r, c);
+                }
+            }
+            continue;
+        }
+        if let (Some(key), Some(r)) = (&f.bar, f.rect) {
+            let c = hex(&f.c).unwrap_or(if key == "rpm" {
+                let v = frac_of(vals, key);
+                if v > 0.92 { [255, 50, 40] } else if v > 0.8 { [255, 200, 30] } else { [60, 220, 90] }
+            } else {
+                [235, 235, 235]
+            });
+            let (on, _) = beyond(r, frac_of(vals, key), vertical);
+            fill(px, w, h, on, c);
+            continue;
+        }
+        if let (Some(key), Some(r)) = (&f.dim, f.rect) {
+            let (_, off) = beyond(r, frac_of(vals, key), vertical);
+            darken(px, w, h, off, 0.22);
+            continue;
+        }
+        if let (Some(cond), Some(r)) = (&f.when, f.rect) {
+            if frac_of(vals, cond) < 0.5 {
+                darken(px, w, h, r, 0.15);
+            }
+            continue;
+        }
+        let (s, auto) = if let Some(lit) = f.k.strip_prefix('=') {
+            (lit.to_string(), [150, 150, 150])
+        } else {
+            match vals.0.get(f.k.as_str()) {
+                Some(v) => v.clone(),
+                None => continue,
+            }
+        };
+        let col = hex(&f.c).unwrap_or(auto);
+        text(px, w, h, &s, f.x, f.y, f.h, &f.a, col);
     }
 }
 
@@ -439,18 +659,28 @@ struct Target {
     size: (usize, usize),
 }
 
+/// A screen found on the car, waiting for its background image to load.
+#[derive(Clone)]
+struct Pending {
+    ents: Vec<Entity>,
+    key: String,
+    tex: Handle<Image>,
+}
+
 #[derive(Resource, Default)]
 pub struct Hud {
     layouts: HashMap<String, Layout>,
     stats_for: String,
     pub stats: HashMap<u8, CarStats>,
     car: Option<u8>,
-    target: Option<Target>,
-    pending: Option<(Vec<Entity>, String, Handle<Image>)>,
+    /// every laid-out screen of the car we ride in (some cars have two pages)
+    targets: Vec<Target>,
+    pending: Vec<Pending>,
+    searched_ok: bool,
     last: f32,
     searched: f32,
-    /// car id -> its dash layout (screen material), for renders
-    pub car_keys: HashMap<u8, String>,
+    /// car id -> its dash layouts (screen materials), for renders
+    pub car_keys: HashMap<u8, Vec<String>>,
     scanned: f32,
 }
 
@@ -490,95 +720,95 @@ pub fn hud_system(
         hud.stats_for = l.name.clone();
         let (center, lap) = l.track.as_ref().map_or((vec![], 100.0), |t| (t.center.clone(), t.lap_time));
         hud.stats = build_stats(&l.replay, &l.odo, &center, lap);
-        hud.target = None;
+        hud.targets.clear();
+        hud.pending.clear();
+        hud.searched_ok = false;
         hud.car_keys.clear();
         info!("dash: lap/gear stats for {} cars", hud.stats.len());
-        let mut ids: Vec<_> = hud.stats.keys().copied().collect();
-        ids.sort();
-        for id in ids.iter().take(6) {
-            let st = &hud.stats[id];
-            let laps: Vec<String> = st.crossings.windows(2).map(|w| format!("{:.1}", w[1] - w[0])).take(6).collect();
-            info!("dash: car {id}: {} gears (+{}) {:?}, laps {:?}, stops {}", st.gears.len(), st.gear_offset,
-                st.gears.iter().map(|g| (g * 1000.0).round() / 1000.0).collect::<Vec<_>>(), laps, st.stops.len());
-        }
     }
-    // which cars carry a laid-out dash screen (for renders); models stream in, so rescan
-    let now0 = time.elapsed_secs();
-    if now0 - hud.scanned > 3.0 {
-        hud.scanned = now0;
+    // which cars carry laid-out dash screens (for renders); models stream in, so rescan
+    let now = time.elapsed_secs();
+    if now - hud.scanned > 3.0 {
+        hud.scanned = now;
         for (root, cv) in &cars {
             if hud.car_keys.contains_key(&cv.0) {
                 continue;
             }
+            let mut keys: Vec<String> = Vec::new();
             for e in children.iter_descendants(root) {
                 if let Ok((_, name)) = named.get(e) {
                     let key = base(&name.0);
-                    if hud.layouts.contains_key(key) {
-                        hud.car_keys.insert(cv.0, key.to_string());
-                        break;
+                    if hud.layouts.contains_key(key) && !keys.iter().any(|k| k == key) {
+                        keys.push(key.to_string());
                     }
                 }
+            }
+            if !keys.is_empty() {
+                hud.car_keys.insert(cv.0, keys);
             }
         }
     }
     let want = (cam.mode == crate::CamMode::Onboard).then_some(cam.car).flatten();
     if want != hud.car {
         hud.car = want;
-        hud.target = None;
-        hud.pending = None;
+        hud.targets.clear();
+        hud.pending.clear();
+        hud.searched_ok = false;
     }
     let Some(car) = want else { return };
-    let now = time.elapsed_secs();
-    if hud.target.is_none() && hud.pending.is_none() && now - hud.searched > 0.5 {
+    if !hud.searched_ok && hud.pending.is_empty() && now - hud.searched > 0.5 {
         hud.searched = now;
         if let Some((root, _)) = cars.iter().find(|(_, c)| c.0 == car) {
-            let mut hit: Option<(Vec<Entity>, String, Handle<Image>)> = None;
+            let mut found: Vec<Pending> = Vec::new();
             for e in children.iter_descendants(root) {
-                let Ok((mm, name)) = named.get(e) else { continue };
+                let Ok((_, name)) = named.get(e) else { continue };
                 let key = base(&name.0);
                 if !hud.layouts.contains_key(key) {
                     continue;
                 }
-                let _ = mm;
-                match &mut hit {
-                    Some(h) if h.1 == key => h.0.push(e),
-                    None => {
-                        // glTF textures live only on the GPU: load the extracted
-                        // background (tools/dash_bg.py) with CPU access kept
-                        let tex = assets.load_with_settings(
-                            format!("lmu/dash/{key}.png"),
-                            |s: &mut bevy::image::ImageLoaderSettings| {
-                                s.asset_usage = RenderAssetUsages::all();
-                            },
-                        );
-                        hit = Some((vec![e], key.to_string(), tex))
-                    }
-                    _ => {}
+                if let Some(p) = found.iter_mut().find(|p| p.key == key) {
+                    p.ents.push(e);
+                } else {
+                    // glTF textures live only on the GPU: load the extracted
+                    // background (tools/dash_bg.py) with CPU access kept
+                    let tex = assets.load_with_settings(
+                        format!("lmu/dash/{key}.png"),
+                        |s: &mut bevy::image::ImageLoaderSettings| {
+                            s.asset_usage = RenderAssetUsages::all();
+                        },
+                    );
+                    found.push(Pending { ents: vec![e], key: key.to_string(), tex });
                 }
             }
-            if hit.is_none() && std::env::var("LMU_DASH_DEBUG").is_ok() {
-                let mut seen = Vec::new();
-                for e in children.iter_descendants(root) {
-                    if let Ok((mm, name)) = named.get(e) {
-                        if name.0.to_uppercase().contains("HUD") {
-                            seen.push(format!("{} tex={}", name.0, mats.get(&mm.0).map_or(false, |m| m.base_color_texture.is_some())));
-                        }
-                    }
-                }
+            if found.is_empty() && std::env::var("LMU_DASH_DEBUG").is_ok() {
+                let seen: Vec<String> = children
+                    .iter_descendants(root)
+                    .filter_map(|e| named.get(e).ok())
+                    .filter(|(_, n)| n.0.to_uppercase().contains("HUD"))
+                    .map(|(_, n)| n.0.clone())
+                    .collect();
                 info!("dash debug: car {car} hud materials: {:?}", seen);
             }
-            hud.pending = hit;
+            hud.searched_ok = !found.is_empty();
+            hud.pending = found;
         }
     }
-    if let Some((ents, key, tex)) = hud.pending.clone() {
-        let Some(src) = images.get(&tex) else { return };
-        let Some(conv) = src.convert(TextureFormat::Rgba8UnormSrgb) else {
-            hud.pending = None;
-            return;
+    // backgrounds that have loaded -> live screens
+    let pending = std::mem::take(&mut hud.pending);
+    for p in pending {
+        let Some(src) = images.get(&p.tex) else {
+            hud.pending.push(p);
+            continue;
         };
+        let Some(conv) = src.convert(TextureFormat::Rgba8UnormSrgb) else { continue };
         let (w, h) = (conv.width() as usize, conv.height() as usize);
-        let Some(mut bg) = conv.data.clone() else { return };
+        let Some(mut bg) = conv.data.clone() else {
+            hud.pending.push(p);
+            continue;
+        };
         bg.truncate(w * h * 4); // base level only (mips.rs may have added a chain)
+        let Some(lay) = hud.layouts.get(&p.key).cloned() else { continue };
+        blackout(&mut bg, w, h, &lay);
         let image = images.add(Image::new(
             Extent3d { width: w as u32, height: h as u32, depth_or_array_layers: 1 },
             TextureDimension::D2,
@@ -593,11 +823,11 @@ pub fn hud_system(
             cull_mode: None,
             ..default()
         });
-        for e in &ents {
+        for e in &p.ents {
             commands.entity(*e).insert(MeshMaterial3d(mat.clone()));
         }
-        // overlay layers (flags / bg) stacked on the screen: hide them
-        if let (Some(lay), Some((root, _))) = (hud.layouts.get(&key), cars.iter().find(|(_, c)| c.0 == car)) {
+        // data / overlay layers stacked on the screen: hide them (they clip)
+        if let Some((root, _)) = cars.iter().find(|(_, c)| c.0 == car) {
             for e in children.iter_descendants(root) {
                 if let Ok((_, name)) = named.get(e) {
                     if lay.hide.iter().any(|h| h == base(&name.0)) {
@@ -606,24 +836,24 @@ pub fn hud_system(
                 }
             }
         }
-        info!("dash: {} on {} mesh(es), {}x{}", key, ents.len(), w, h);
-        hud.target = Some(Target { image, layout: key, bg, size: (w, h) });
-        hud.pending = None;
+        info!("dash: {} on {} mesh(es), {}x{}", p.key, p.ents.len(), w, h);
+        hud.targets.push(Target { image, layout: p.key, bg, size: (w, h) });
     }
-    if now - hud.last < 0.05 {
+    if hud.targets.is_empty() || now - hud.last < 0.05 {
         return;
     }
     hud.last = now;
     let Some(vals) = values(&l.replay, &l.odo, &hud.stats, car, playback.t) else { return };
-    let Some(tg) = hud.target.as_ref() else { return };
-    let Some(layout) = hud.layouts.get(&tg.layout) else { return };
-    let mut px = tg.bg.clone();
-    draw_layout(&mut px, tg.size.0, tg.size.1, layout, &vals);
-    if let Some(img) = images.get_mut(&tg.image) {
-        let levels = img.texture_descriptor.mip_level_count;
-        if levels > 1 {
-            px = with_mips(px, tg.size.0, tg.size.1, levels);
+    for tg in &hud.targets {
+        let Some(layout) = hud.layouts.get(&tg.layout) else { continue };
+        let mut px = tg.bg.clone();
+        draw_layout(&mut px, tg.size.0, tg.size.1, layout, &vals);
+        if let Some(img) = images.get_mut(&tg.image) {
+            let levels = img.texture_descriptor.mip_level_count;
+            if levels > 1 {
+                px = with_mips(px, tg.size.0, tg.size.1, levels);
+            }
+            img.data = Some(px);
         }
-        img.data = Some(px);
     }
 }

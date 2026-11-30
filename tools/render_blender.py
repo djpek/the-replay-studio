@@ -1330,6 +1330,10 @@ def apply_dash(objs, car, out_dir, frames_n):
     """Live dash screen in renders: an image sequence on the screen material,
     emissive like an LCD (bright enough to read in daylight)."""
     dash = car.get("dash")
+    if isinstance(dash, list):  # several screens (e.g. two wheel pages)
+        for dd in dash:
+            apply_dash(objs, dict(car, dash=dd, id=f"{car['id']}_{dd['key']}"), out_dir, frames_n)
+        return
     if not dash or not dash.get("frames"):
         return
     try:
@@ -1394,6 +1398,78 @@ def apply_dash(objs, car, out_dir, frames_n):
             bs.inputs["Metallic"].default_value = 0.0
             done += 1
     print(f"dash: {dash['key']} live on {done} slot(s), {frames_n} frames", flush=True)
+
+
+_COCKPIT_LIGHTS = None
+
+
+def _cockpit_table():
+    global _COCKPIT_LIGHTS
+    if _COCKPIT_LIGHTS is None:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "cockpit_lights.json")
+        try:
+            _COCKPIT_LIGHTS = json.load(open(p))
+        except Exception:
+            _COCKPIT_LIGHTS = {}
+    return _COCKPIT_LIGHTS
+
+
+def cockpit_lights(scene, root, car):
+    """LMU's night cockpit glow: a small coloured point light per CockpitLight
+    block in the car's materials, fading in as daylight goes."""
+    night = 1.0 - DAYLIGHT
+    if night < 0.05:
+        return
+    m = re.search(r"Vehicles/([^/]+)/Base/([^/]+)/", (car.get("model") or "").replace("\\", "/"))
+    if not m:
+        return
+    lights = _cockpit_table().get(f"{m.group(1)}__{m.group(2)}") or []
+    for i, l in enumerate(lights[:3]):
+        ld = bpy.data.lights.new(f"cockpit_{car['id']}_{i}", "POINT")
+        ld.color = tuple(max(0.0, min(1.0, c)) for c in l["color"])
+        # game intensity ~12 for the main lamp -> a few watts in a cockpit
+        ld.energy = 0.16 * float(l["intensity"]) * night
+        ld.shadow_soft_size = 0.06
+        if hasattr(ld, "use_custom_distance"):
+            ld.use_custom_distance = True
+            ld.cutoff_distance = max(0.5, 3.0 * float(l["range"]))
+        ob = bpy.data.objects.new(ld.name, ld)
+        scene.collection.objects.link(ob)
+        ob.parent = root
+        # the game's light positions aren't in one consistent frame across cars;
+        # every cockpit light sits around the wheel, so anchor it above the hub
+        hub = cv(car["hands"]["hub"]) if car.get("hands") else Vector((0.0, -0.4, 0.75))
+        ob.location = hub + Vector((0.0, 0.0, 0.18 + 0.08 * i))
+    if lights:
+        print(f"car {car['id']}: {min(3, len(lights))} cockpit light(s), night {night:.2f}", flush=True)
+
+
+_GLOW_RE = re.compile(r"(_EM$|_EM_|_EM\.|PLASTEM|EMISSIVE|BACKLIGHT)", re.I)
+
+
+def button_glow(objs):
+    """Backlit wheel buttons / switch labels (LMU '_EM' materials): their own
+    texture becomes the glow, faded in as it gets dark."""
+    night = 1.0 - DAYLIGHT
+    done = set()
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or m.name in done or not _GLOW_RE.search(base_name(m.name)):
+                continue
+            done.add(m.name)
+            bs = principled(m)
+            if bs is None:
+                continue
+            bc = bs.inputs["Base Color"]
+            if bc.is_linked:
+                m.node_tree.links.new(bc.links[0].from_socket, bs.inputs["Emission Color"])
+            else:
+                bs.inputs["Emission Color"].default_value = bc.default_value
+            # readable but not blinding: ~a backlit button at night, a hint by day
+            bs.inputs["Emission Strength"].default_value = 0.4 + 5.0 * night
+    if done:
+        print(f"button glow: {len(done)} materials (night {night:.2f})", flush=True)
 
 
 def apply_plate(objs, plate):
@@ -1711,6 +1787,8 @@ def build(shot):
             solid_rims(copied)
             try:
                 standin_materials(copied)
+                button_glow(copied)
+                cockpit_lights(scene, root, car)
             except Exception as e:  # never let materials break a render
                 print(f"standins failed: {e}", flush=True)
             apply_livery(copied, car)

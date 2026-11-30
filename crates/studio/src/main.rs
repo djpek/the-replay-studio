@@ -2866,7 +2866,7 @@ fn path_panel(
             ui.end_row();
             ui.label("Samples");
             match settings.engine {
-                export::Engine::Eevee => ui.add(egui::Slider::new(&mut settings.eevee_samples, 8..=512).logarithmic(true)),
+                export::Engine::Eevee => ui.add(egui::Slider::new(&mut settings.eevee_samples, 4..=512).logarithmic(true)),
                 export::Engine::Cycles => ui.add(egui::Slider::new(&mut settings.cycles_samples, 8..=2048).logarithmic(true)),
             };
             ui.end_row();
@@ -3025,7 +3025,7 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
         ui.end_row();
         ui.label("Samples");
         match p.engine {
-            export::Engine::Eevee => ui.add(egui::Slider::new(&mut p.eevee_samples, 8..=1024).logarithmic(true)),
+            export::Engine::Eevee => ui.add(egui::Slider::new(&mut p.eevee_samples, 4..=1024).logarithmic(true)),
             export::Engine::Cycles => ui.add(egui::Slider::new(&mut p.cycles_samples, 8..=4096).logarithmic(true)),
         };
         if ui.small_button("↺").clicked() {
