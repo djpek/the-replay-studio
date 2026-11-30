@@ -222,6 +222,10 @@ struct ShotCar {
     /// The driver's hands follow the steering wheel (see hands.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     hands: Option<ShotHands>,
+    /// the entry's race number drawn on a plate texture (replaces the
+    /// placeholder "397" plate of player liveries)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plate: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -443,6 +447,9 @@ pub fn export_and_render(
                     .collect();
                 if h.iter().any(|x| *x) { h } else { Vec::new() }
             },
+            plate: drv
+                .and_then(|d| crate::plates::plate_file(&d.number))
+                .map(|p| p.to_string_lossy().to_string()),
             hands: rig.filter(|r| !r.driver_names.is_empty()).and_then(|r| {
                 let w = r.nodes.iter().find(|n| matches!(n.part, crate::anim::Part::SteeringWheel))?;
                 Some(ShotHands {

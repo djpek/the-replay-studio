@@ -14,6 +14,7 @@ mod dash;
 mod mips;
 mod liveries;
 mod hands;
+mod plates;
 mod export;
 mod ground;
 mod path;
@@ -743,7 +744,13 @@ impl LmuAssets {
 
     /// The live-view livery for a replay vehicle, if prepared.
     pub fn live_livery(vehicle: &str) -> Option<(String, LiveLivery)> {
-        let dir = format!("lmu/liveries/{}", vehicle.to_uppercase());
+        // team liveries are stored upper-case, custom ones (CUSTOM_<uid>) as named
+        let exact = format!("lmu/liveries/{vehicle}");
+        let dir = if models_dir().join(&exact).join("livery.json").exists() {
+            exact
+        } else {
+            format!("lmu/liveries/{}", vehicle.to_uppercase())
+        };
         let text = std::fs::read_to_string(models_dir().join(&dir).join("livery.json")).ok()?;
         Some((dir, serde_json::from_str(&text).ok()?))
     }
@@ -1431,9 +1438,22 @@ fn spawn_cars(
             .map(|v| (lmu.scene(assets, &v), lmu.model_tf(&v)));
         let driver_name = replay.driver(*id).map(|d| d.name.as_str()).unwrap_or("");
         let uid = replay.driver(*id).map(|d| d.vehicle_uid.as_str()).unwrap_or("");
-        let livery = game
+        let mut livery = game
             .as_ref()
             .and_then(|_| LmuAssets::live_livery(&lmu.livery_key(vehicle, driver_name, uid)));
+        // player liveries carry the placeholder "397" plate: draw the entry's number
+        if let (Some((_, liv)), Some(d)) = (livery.as_mut(), replay.driver(*id)) {
+            for roles in liv.materials.values_mut() {
+                if let Some(f) = roles.get_mut("base_color") {
+                    let u = f.to_uppercase();
+                    if u.contains("PLATE") && u.contains("397") {
+                        if let Some(a) = plates::plate_asset(&d.number) {
+                            *f = format!("@{a}");
+                        }
+                    }
+                }
+            }
+        }
         if let Some((scene, model_tf)) = game.or_else(|| models.find(vehicle, assets)) {
             // Real model: nose +Z, wheels on y = 0, metres, same as the block car.
             commands
@@ -3273,7 +3293,11 @@ fn apply_liveries(
                 };
                 let mut m = base;
                 for (role, file) in swaps {
-                    let path = format!("{}/{}", pending.dir, file);
+                    // "@path": an asset path of its own (e.g. a generated number plate)
+                    let path = match file.strip_prefix('@') {
+                        Some(p) => p.to_string(),
+                        None => format!("{}/{}", pending.dir, file),
+                    };
                     let srgb = matches!(role.as_str(), "base_color" | "emissive");
                     let h = tex_cache
                         .0

@@ -985,6 +985,32 @@ def apply_livery(objs, car):
             apply_finish(c, img)
 
 
+def apply_plate(objs, plate):
+    """Player liveries: swap the placeholder "397" number plate for the entry's number."""
+    img = None
+    done = {}
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or not m.use_nodes:
+                continue
+            hits = [n for n in m.node_tree.nodes if n.type == "TEX_IMAGE" and n.image
+                    and "PLATE" in n.image.name.upper() and "397" in n.image.name]
+            if not hits:
+                continue
+            if img is None:
+                img = bpy.data.images.load(plate, check_existing=True)
+            if m.name not in done:
+                c = m.copy() if slot.link != "OBJECT" else m
+                for n in c.node_tree.nodes:
+                    if n.type == "TEX_IMAGE" and n.image and "PLATE" in n.image.name.upper() and "397" in n.image.name:
+                        img.colorspace_settings.name = n.image.colorspace_settings.name
+                        n.image = img
+                done[m.name] = c
+            slot.link = "OBJECT"
+            slot.material = done[m.name]
+
+
 def solid_rims(objs):
     """Sharp rims / spokes are solid: some (McLaren front rims) carry other data
     in alpha, which made them see-through."""
@@ -1250,6 +1276,8 @@ def build(shot):
             copied = [o for o in cars_coll.objects if o.parent and descends(o, root)]
             solid_rims(copied)
             apply_livery(copied, car)
+            if car.get("plate"):
+                apply_plate(copied, car["plate"])
             bake_car_lights(copied, light_series(car, n, shot["fps"]), frames)
 
         # Sharp vs motion-blurred rims.

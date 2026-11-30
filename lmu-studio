@@ -7,6 +7,21 @@
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 bin="$here/target/release/lmu-replay-studio"
 
+# A Blender render needs the GPU's memory: opening the studio next to one
+# crashed the desktop. Refuse unless --force is given.
+force=0
+args=()
+for a in "$@"; do
+    if [ "$a" = "--force" ]; then force=1; else args+=("$a"); fi
+done
+set -- "${args[@]}"
+if [ $force = 0 ] && pgrep -f "blender.* -b .*render_blender.py" >/dev/null; then
+    echo "A Blender render is running: not opening the studio (it can run the GPU out of memory)."
+    echo "Wait for it to finish, or run ./lmu-studio --force ... to open anyway."
+    command -v notify-send >/dev/null && notify-send "LMU Replay Studio" "A Blender render is running - wait for it, or use --force." 2>/dev/null
+    exit 1
+fi
+
 others=$(pgrep -x lmu-replay-stud)
 if [ -n "$others" ]; then
     echo "closing open studio: $others"
