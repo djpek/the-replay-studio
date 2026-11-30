@@ -53,6 +53,8 @@ pub struct ExportSettings {
     pub wind_level: f32,
     /// Hide the generated track / track model (cars only, e.g. for testing).
     pub preview_frames: bool,
+    /// camera look for renders: 0 clean, 1 GoPro (driver's eye), 2 TV onboard
+    pub look: u8,
     /// Photos keep their own settings, separate from videos.
     pub photo: PhotoSettings,
     /// Which tab the render panel shows (false = video, true = photo).
@@ -138,6 +140,10 @@ impl Default for ExportSettings {
             wind_noise: false,
             wind_level: 1.0,
             preview_frames: false,
+            look: std::env::var("LMU_CAMLOOK")
+                .ok()
+                .map(|v| match v.as_str() { "gopro" => 1, "tv" => 2, _ => 0 })
+                .unwrap_or(0),
             photo: PhotoSettings::default(),
             photo_tab: false,
         }
@@ -292,6 +298,8 @@ struct Shot<'a> {
     cars: &'a [ShotCar],
     /// Photo mode: render only this frame (1-based) to photo.png.
     still_frame: Option<usize>,
+    /// "clean" | "gopro" | "tv": lens, tone mapping and grade of a real onboard camera
+    look: &'static str,
     /// cockpit track-map sticker for this track (trackmap.rs)
     #[serde(skip_serializing_if = "Option::is_none")]
     trackmap: Option<String>,
@@ -575,6 +583,7 @@ pub fn export_and_render(
         camera,
         cars: &cars,
         still_frame: photo.then_some(2),
+        look: match settings.look { 1 => "gopro", 2 => "tv", _ => "clean" },
         trackmap: {
             let p = input.repo.join("models/lmu/trackmaps").join(format!("{stem}.png"));
             p.exists().then(|| p.to_string_lossy().into_owned())

@@ -873,7 +873,7 @@ def light_scale(prop, is_lamp, mat=""):
     the glow). Lamps: real beams at night."""
     night = 1.0 - DAYLIGHT
     if is_lamp:
-        return 1.0 + 45.0 * night if prop == "headlights" else 1.0 + 3.0 * night
+        return 1.0 + 140.0 * night if prop == "headlights" else 1.0 + 3.0 * night
     glow_sprite = "GLO" in mat.upper()
     if glow_sprite:
         # the round "glow" cards in front of the lamps: these made the dots
@@ -923,6 +923,90 @@ def add_glare(scene):
         print(f"glare: bloom (night {night:.2f})", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"glare failed: {e}", flush=True)
+
+LOOKS = {
+    # exposure: real onboard cameras meter for the cockpit and let outside blow out
+    "gopro": {"exposure": 3.6, "distortion": 0.16, "dispersion": 0.012, "saturation": 0.9, "contrast": 5.0,
+              "black": 0.004, "noise": 7, "vignette": "PI/4.2", "crf": 21},
+    "tv": {"exposure": 4.4, "distortion": 0.07, "dispersion": 0.006, "saturation": 0.85, "contrast": 4.0,
+           "black": 0.003, "noise": 4, "vignette": "PI/5", "crf": 27},
+}
+
+def _set_in(node, name, value):
+    i = node.inputs.get(name)
+    if i is not None:
+        try:
+            i.default_value = value
+            return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def apply_look(scene, look):
+    """Real onboard camera: hard-clipping tone curve (low dynamic range),
+    cockpit-metered exposure, lens distortion with a little colour fringing,
+    crushed blacks, softer saturation and a blue night cast. Grain, vignette
+    and compression are added when the video / photo is encoded (finish_look)."""
+    L = LOOKS.get(look)
+    if not L:
+        return
+    vs = scene.view_settings
+    try:
+        vs.view_transform = "Standard"
+        vs.look = "None"
+    except Exception:  # noqa: BLE001
+        pass
+    vs.exposure += L["exposure"]
+    try:
+        ng = getattr(scene, "compositing_node_group", None)
+        if ng is None:
+            return
+        out = next(n for n in ng.nodes if n.type == "GROUP_OUTPUT")
+        src = out.inputs[0].links[0].from_socket if out.inputs[0].is_linked else None
+        if src is None:
+            return
+        chain = []
+        ld = ng.nodes.new("CompositorNodeLensdist")
+        _set_in(ld, "Distortion", L["distortion"])
+        _set_in(ld, "Dispersion", L["dispersion"])
+        for attr in ("use_fit", "fit"):
+            if hasattr(ld, attr):
+                setattr(ld, attr, True)
+        if ld.inputs.get("Fit") is not None:
+            _set_in(ld, "Fit", True)
+        chain.append(ld)
+        cv = ng.nodes.new("CompositorNodeCurveRGB")
+        _set_in(cv, "Black Level", (L["black"],) * 3 + (1.0,))
+        chain.append(cv)
+        bc = ng.nodes.new("CompositorNodeBrightContrast")
+        _set_in(bc, "Contrast", L["contrast"])
+        chain.append(bc)
+        hs = ng.nodes.new("CompositorNodeHueSat")
+        _set_in(hs, "Saturation", L["saturation"])
+        chain.append(hs)
+        night = 1.0 - DAYLIGHT
+        if night > 0.3:
+            # blue night cast (the UV-lit cockpit look): cooler white balance via the RGB curve's white point
+            _set_in(cv, "White Level", (1.0 + 0.10 * night, 1.0 + 0.07 * night, 1.0 - 0.10 * night, 1.0))
+        prev = src
+        for n in chain:
+            img_in = n.inputs.get("Image") if n.type != "MIX_RGB" else n.inputs[1]
+            ng.links.new(prev, img_in)
+            prev = n.outputs.get("Image") or n.outputs[0]
+        ng.links.new(prev, out.inputs[0])
+        print(f"camera look: {look} ({len(chain)} nodes, exposure +{L['exposure']})", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"camera look failed: {e}", flush=True)
+
+
+def finish_look(look):
+    """ffmpeg filters for grain + vignette (and the encode quality) of a look."""
+    L = LOOKS.get(look)
+    if not L:
+        return None, None
+    return f"noise=alls={L['noise']}:allf=t,vignette={L['vignette']}", L["crf"]
+
 
 WET_SKIP = ("grass", "grs", "sand", "gravel", "terrain", "ground", "dirt", "tree", "bush")
 
@@ -1429,7 +1513,9 @@ def cockpit_lights(scene, root, car):
         ld.color = tuple(max(0.0, min(1.0, c)) for c in l["color"])
         # game intensity ~12 for the main lamp -> a few watts in a cockpit
         ld.energy = 0.16 * float(l["intensity"]) * night
-        ld.shadow_soft_size = 0.06
+        # a broad soft source like the real UV strips, not a bulb (a small lamp
+        # near the headliner made a hot spot in helmet / cage cams)
+        ld.shadow_soft_size = 0.35
         if hasattr(ld, "use_custom_distance"):
             ld.use_custom_distance = True
             ld.cutoff_distance = max(0.5, 3.0 * float(l["range"]))
@@ -1439,9 +1525,25 @@ def cockpit_lights(scene, root, car):
         # the game's light positions aren't in one consistent frame across cars;
         # every cockpit light sits around the wheel, so anchor it above the hub
         hub = cv(car["hands"]["hub"]) if car.get("hands") else Vector((0.0, -0.4, 0.75))
-        ob.location = hub + Vector((0.0, 0.0, 0.18 + 0.08 * i))
+        ob.location = hub + Vector((0.0, 0.0, 0.06 + 0.06 * i))
     if lights:
-        print(f"car {car['id']}: {min(3, len(lights))} cockpit light(s), night {night:.2f}", flush=True)
+        # the roof strip: UV LEDs along the roof shining down on the driver's
+        # legs and suit (what the cage / TV onboard cams see)
+        l = lights[0]
+        sd = bpy.data.lights.new(f"cockpit_strip_{car['id']}", "AREA")
+        sd.shape = "RECTANGLE"
+        sd.size, sd.size_y = 0.12, 0.55
+        sd.color = tuple(max(0.0, min(1.0, c)) for c in l["color"])
+        sd.energy = 0.9 * float(l["intensity"]) * night
+        if hasattr(sd, "use_custom_distance"):
+            sd.use_custom_distance = True
+            sd.cutoff_distance = 2.5
+        so = bpy.data.objects.new(sd.name, sd)
+        scene.collection.objects.link(so)
+        so.parent = root
+        hub = cv(car["hands"]["hub"]) if car.get("hands") else Vector((0.0, -0.4, 0.75))
+        so.location = hub + Vector((0.0, 0.0, 0.33))   # area lights shine down (-Z) by default
+        print(f"car {car['id']}: {min(3, len(lights))} cockpit light(s) + roof strip, night {night:.2f}", flush=True)
 
 
 _GLOW_RE = re.compile(r"(_EM$|_EM_|_EM\.|PLASTEM|EMISSIVE|BACKLIGHT)", re.I)
@@ -1974,6 +2076,7 @@ def build(shot):
     # night / heavy overcast: open up the exposure like a camera would
     scene.view_settings.exposure = float(shot.get("exposure", 0.0)) + 1.6 * (1.0 - day) + 0.15 * clouds * day
     add_glare(scene)
+    apply_look(scene, shot.get("look", "clean"))
     if shot["engine"] == "CYCLES":
         r.engine = "CYCLES"
         cyc = scene.cycles
@@ -2342,6 +2445,12 @@ def main():
                 print(f"preview failed: {e}", flush=True)
         scene.render.filepath = photo
         render_safely(write_still=True)
+        vf, _ = finish_look(shot.get("look", "clean"))
+        if vf and os.path.exists(photo):
+            tmp = photo + ".look.png"
+            if subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", photo, "-vf", vf.replace(":allf=t", ""),
+                               tmp]).returncode == 0:
+                os.replace(tmp, photo)
         say("FRAME", f"1 1 {time.time() - t0:.1f}")
         say("VIDEO", photo)
         return
@@ -2369,7 +2478,10 @@ def main():
     ]
     if os.path.exists(audio):
         cmd += ["-i", audio, "-c:a", "aac", "-b:a", "256k", "-shortest"]
-    cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", video]
+    vf, crf = finish_look(shot.get("look", "clean"))
+    if vf:
+        cmd += ["-vf", vf]
+    cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf or 16), "-pix_fmt", "yuv420p", video]
     res = subprocess.run(cmd)
     if res.returncode == 0:
         say("VIDEO", video)

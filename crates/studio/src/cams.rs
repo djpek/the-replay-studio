@@ -132,11 +132,18 @@ pub struct Shake {
     pub freq: f32,
     /// head movement with braking / cornering (cockpit), multiplier
     pub head: f32,
+    /// VR-style: the head turns to look into corners before the car does
+    #[serde(default = "look_default")]
+    pub look: f32,
+}
+
+fn look_default() -> f32 {
+    1.0
 }
 
 impl Default for Shake {
     fn default() -> Self {
-        Self { amp: 1.0, freq: 14.0, head: 1.0 }
+        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0 }
     }
 }
 
@@ -234,7 +241,8 @@ pub fn convert(c: &CarCams, ride: f32, model: &str, player: &PlayerCam) -> Vec<O
         "NOSECAM" => 1,
         _ => 2,
     });
-    v.iter()
+    let mut out: Vec<OnboardView> = v
+        .iter()
         .map(|cv| {
             // The cockpit (and nose) view sits at the driver's eyepoint; every
             // other camera is placed from CameraTarget (cockpitinfo: "base for
@@ -286,12 +294,56 @@ pub fn convert(c: &CarCams, ride: f32, model: &str, player: &PlayerCam) -> Vec<O
                 head: if cockpit { player.head_physics } else { 0.0 },
             }
         })
-        .collect()
+        .collect();
+    add_mounts(&mut out);
+    out
+}
+
+/// Real-world onboard camera mounts (from IMSA / WEC footage), placed from
+/// each car's own cockpit eyepoint. Appended after the game's views so saved
+/// camera paths keep their view numbers.
+pub const MOUNT_NAMES: [&str; 3] = ["Helmet cam (GoPro)", "Cage cam (TV)", "Dash cam (TV)"];
+
+pub fn add_mounts(views: &mut Vec<OnboardView>) {
+    let Some(ck) = views.iter().find(|v| v.name == "Cockpit").cloned() else { return };
+    let eye = ck.base.0;
+    // passenger side is opposite the driver (left = +X)
+    let side = if eye.x >= 0.0 { -1.0 } else { 1.0 };
+    let aim = |from: Vec3, to: Vec3| {
+        let d = (to - from).normalize_or(Vec3::Z);
+        // keep the horizon level: yaw then pitch, no roll
+        let yaw = d.x.atan2(d.z);
+        let pitch = (-d.y).asin();
+        Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
+    };
+    let mk = |name: &str, eye: Vec3, look: Quat, fov: f32, vib: [f32; 2], head: f32| OnboardView {
+        name: name.to_string(),
+        eye,
+        look,
+        fov,
+        base: (eye, look, fov),
+        model: ck.model.clone(),
+        vib,
+        head,
+    };
+    // GoPro on the helmet: a little above and ahead of the eyes, wide, moves with the head
+    let helmet = eye + Vec3::new(0.0, 0.07, 0.03);
+    views.push(mk(MOUNT_NAMES[0], helmet, ck.base.1 * Quat::from_rotation_x(6f32.to_radians()), 74.0,
+        [ck.vib[0] * 1.4, ck.vib[1] * 1.4], (ck.head * 1.6).max(0.06)));
+    // cage cam: high behind the passenger seat, over the driver's shoulder at the wheel and screen
+    let cage = eye + Vec3::new(side * 0.55, 0.10, -0.45);
+    let wheel = eye + Vec3::new(0.0, -0.22, 0.55);
+    views.push(mk(MOUNT_NAMES[1], cage, aim(cage, wheel + Vec3::new(0.0, 0.0, 0.6)), 62.0,
+        [ck.vib[0] * 1.2, ck.vib[1] * 1.2], 0.0));
+    // dash cam: low on the passenger-side dash behind the screen, looking down the road
+    let dash = eye + Vec3::new(side * 0.62, -0.17, 0.62);
+    views.push(mk(MOUNT_NAMES[2], dash, aim(dash, dash + Vec3::new(-side * 0.08, -0.04, 1.0)), 64.0,
+        [ck.vib[0] * 1.1, ck.vib[1] * 1.1], 0.0));
 }
 
 /// Generic views for cars without camera data.
 pub fn generic_views(model: &str) -> Vec<OnboardView> {
-    ONBOARD
+    let mut out: Vec<OnboardView> = ONBOARD
         .iter()
         .map(|(n, eye, look, fov)| {
             let d = Vec3::from_array(*look).normalize();
@@ -307,14 +359,16 @@ pub fn generic_views(model: &str) -> Vec<OnboardView> {
                 head: if *n == "Cockpit" { 0.04 } else { 0.0 },
             }
         })
-        .collect()
+        .collect();
+    add_mounts(&mut out);
+    out
 }
 
 /// Names of a car's onboard views (generic ones when the car has no data).
 pub fn view_names(onb: &Onboards, id: Option<u8>) -> Vec<String> {
     match id.and_then(|i| onb.get(&i)) {
         Some(v) if !v.is_empty() => v.iter().map(|x| x.name.clone()).collect(),
-        _ => ONBOARD.iter().map(|x| x.0.to_string()).collect(),
+        _ => ONBOARD.iter().map(|x| x.0.to_string()).chain(MOUNT_NAMES.iter().map(|x| x.to_string())).collect(),
     }
 }
 
@@ -414,6 +468,32 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
                 (-a.z * 0.0012 * g).clamp(-0.05, 0.05),
                 (a.x * 0.0018 * g).clamp(-0.06, 0.06),
             );
+        }
+        // look into the corner: where the car will be heading in ~0.6 s
+        if set.look > 0.0 && speed > 8.0 {
+            let heading = |v: Vec3| v.x.atan2(v.z);
+            let h0 = heading(v_now);
+            let mut ahead = 0.0;
+            let mut n = 0.0;
+            for (dt, w) in [(0.4, 0.3), (0.6, 0.4), (0.8, 0.3)] {
+                if let Some(v) = vel(t + dt) {
+                    let mut d = heading(v) - h0;
+                    while d > std::f32::consts::PI {
+                        d -= std::f32::consts::TAU;
+                    }
+                    while d < -std::f32::consts::PI {
+                        d += std::f32::consts::TAU;
+                    }
+                    ahead += d * w;
+                    n += w;
+                }
+            }
+            if n > 0.0 {
+                let yaw = (0.6 * ahead / n * set.look * (head / 0.04).min(2.0)).clamp(-0.44, 0.44);
+                rot = Quat::from_rotation_y(yaw) * rot;
+                // the head turns about the neck, a little behind the eyes
+                pos += Vec3::new(yaw.sin() * 0.06, 0.0, -(1.0 - yaw.cos()) * 0.06);
+            }
         }
     }
     (pos, rot)

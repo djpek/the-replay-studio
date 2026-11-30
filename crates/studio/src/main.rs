@@ -53,6 +53,8 @@ struct Args {
     seq: u32,
     /// Render a Blender photo of the start view, then quit.
     photo: Option<export::Engine>,
+    /// onboard view index (with --cam onboard)
+    view: Option<u8>,
 }
 
 fn parse_args() -> Args {
@@ -88,6 +90,7 @@ fn parse_args() -> Args {
             "--dist" => a.dist = it.next().and_then(|v| v.parse().ok()),
             "--at" => a.at = it.next().and_then(|v| v.parse().ok()),
             "--car" => a.car = it.next().and_then(|v| v.parse().ok()),
+            "--view" => a.view = it.next().and_then(|v| v.parse().ok()),
             "--cam" => {
                 a.cam = it.next().and_then(|v| match v.as_str() {
                     "free" => Some(CamMode::Free),
@@ -156,6 +159,7 @@ fn main() {
         .insert_resource(CamState {
             mode: args.cam.unwrap_or(CamMode::Tv),
             car: args.car,
+            onboard_view: args.view.unwrap_or(0),
             yaw: args.yaw.unwrap_or(0.0),
             pitch: args.pitch.unwrap_or(0.0),
             orbit_dist: args.dist.unwrap_or(0.0),
@@ -2873,6 +2877,16 @@ fn path_panel(
                 export::Engine::Cycles => ui.add(egui::Slider::new(&mut settings.cycles_samples, 8..=2048).logarithmic(true)),
             };
             ui.end_row();
+            ui.label("Camera look").on_hover_text(
+                "How a real onboard camera records it: GoPro = wide fisheye helmet cam; TV = broadcast onboard. \
+                 Both expose for the cockpit, so outside blows out like real footage.",
+            );
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut settings.look, 0, "Clean");
+                ui.selectable_value(&mut settings.look, 1, "GoPro");
+                ui.selectable_value(&mut settings.look, 2, "TV onboard");
+            });
+            ui.end_row();
             if settings.engine == export::Engine::Cycles {
                 ui.label("Denoiser");
                 ui.checkbox(&mut settings.denoise, "OpenImageDenoise (GPU)");
@@ -3715,6 +3729,11 @@ fn shake_ui(
                 ui.label("Head movement");
                 ui.add(egui::Slider::new(&mut s.head, 0.0..=5.0).step_by(0.05).suffix("×"));
                 ui.end_row();
+                ui.label("Look into corners").on_hover_text(
+                    "Like VR: the driver's head turns toward the apex before the car does (cockpit / helmet cam)",
+                );
+                ui.add(egui::Slider::new(&mut s.look, 0.0..=2.0).step_by(0.05).suffix("×"));
+                ui.end_row();
             });
             let fps = export.fps as f32;
             if fps > 0.0 && s.freq * 1.5 > fps / 2.0 {
@@ -3734,9 +3753,10 @@ fn shake_ui(
                 if ui.button("Off").clicked() {
                     s.amp = 0.0;
                     s.head = 0.0;
+                    s.look = 0.0;
                 }
                 if ui.button("LMU-ish strong").on_hover_text("More like a rough onboard: 3× amplitude").clicked() {
-                    s = cams::Shake { amp: 3.0, freq: 14.0, head: 2.0 };
+                    s = cams::Shake { amp: 3.0, freq: 14.0, head: 2.0, look: 1.3 };
                 }
             });
         });
