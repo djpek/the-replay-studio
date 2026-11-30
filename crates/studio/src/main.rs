@@ -16,6 +16,7 @@ mod liveries;
 mod hands;
 mod plates;
 mod live_audio;
+mod conditions;
 mod export;
 mod ground;
 mod path;
@@ -200,6 +201,9 @@ fn main() {
         .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
         .add_systems(Update, hands::animate_hands.after(animate_parts))
         .init_resource::<live_audio::LiveAudio>()
+        .init_resource::<conditions::Conditions>()
+        .add_systems(Update, conditions::apply_conditions.after(load_pending))
+        .add_systems(EguiContextPass, conditions::conditions_ui)
         .add_systems(Update, live_audio::live_audio.after(camera_control))
         .add_systems(PostUpdate, mips::generate_mips)
         .add_systems(
@@ -1301,6 +1305,7 @@ fn load_pending(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let odo = anim::Odometers::build(&replay);
+    commands.insert_resource(conditions::from_lmu(&replay.track));
     cam_path.load_for(&path, repo_dir().join("paths"));
     let mut onboards = cams::Onboards::new();
     for id in replay.cars.keys() {
@@ -3092,6 +3097,7 @@ fn run_export(
     sun: Query<&GlobalTransform, With<DirectionalLight>>,
     playback: Res<Playback>,
     cam_q: Query<(&Transform, &Projection), With<MainCam>>,
+    cond: Res<conditions::Conditions>,
 ) {
     let photo = req.1.take();
     if !req.0 && photo.is_none() {
@@ -3166,6 +3172,10 @@ fn run_export(
         car_models: models,
         liveries,
         rigs: rigs.iter().map(|(c, r)| (c.0, r)).collect(),
+        weather: {
+            let t = playback.t - l.replay.start_time;
+            (cond.sky, cond.clouds(), cond.rain(), cond.elevation_deg(t))
+        },
         sun_dir: sun
             .iter()
             .next()

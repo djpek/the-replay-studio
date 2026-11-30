@@ -270,6 +270,11 @@ struct Shot<'a> {
     start_time: f32,
     /// Direction sunlight travels (Bevy space: Y up, -Z forward).
     sun_dir: [f32; 3],
+    /// LMU sky step (0 clear .. 10 storm), cloud cover and rain 0..1, sun elevation (deg)
+    sky: usize,
+    clouds: f32,
+    rain: f32,
+    sun_elevation: f32,
     track: ShotTrack,
     /// Per frame: [px,py,pz, qx,qy,qz,qw, vertical fov degrees] (Bevy space).
     camera: Vec<[f32; 8]>,
@@ -294,6 +299,8 @@ pub struct ExportInput<'a> {
     pub liveries: std::collections::HashMap<u8, (String, Option<String>)>,
     pub rigs: std::collections::HashMap<u8, &'a crate::anim::Rig>,
     pub sun_dir: Vec3,
+    /// weather: (LMU sky index, cloud cover 0..1, rain 0..1, sun elevation degrees)
+    pub weather: (usize, f32, f32, f32),
     pub repo: PathBuf,
     /// Photo mode: (replay time, camera transform, vertical fov degrees).
     pub still: Option<(f32, Transform, f32)>,
@@ -517,6 +524,10 @@ pub fn export_and_render(
         frame_count: n,
         start_time: t0,
         sun_dir: input.sun_dir.to_array(),
+        sky: input.weather.0,
+        clouds: input.weather.1,
+        rain: input.weather.2,
+        sun_elevation: input.weather.3,
         track,
         camera,
         cars: &cars,

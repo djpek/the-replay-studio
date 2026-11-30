@@ -811,11 +811,31 @@ def setup_world(scene, d):
     types = {e.identifier for e in sky.bl_rna.properties["sky_type"].enum_items}
     sky.sky_type = next(t for t in ("MULTIPLE_SCATTERING", "NISHITA", "HOSEK_WILKIE") if t in types)
     sky.sun_disc = False
-    sky.sun_elevation = max(math.asin(max(-1.0, min(1.0, -d.z))), math.radians(5))
+    el = math.asin(max(-1.0, min(1.0, -d.z)))
+    sky.sun_elevation = max(el, math.radians(-8))
     sky.sun_rotation = math.atan2(-d.x, -d.y)
     sky.altitude = 200.0
     wn.links.new(sky.outputs["Color"], bg.inputs["Color"])
-    bg.inputs["Strength"].default_value = float(os.environ.get("LMU_SKY_STRENGTH", "0.15"))
+    base = float(os.environ.get("LMU_SKY_STRENGTH", "0.15"))
+    day = max(0.0, min(1.0, (math.degrees(el) + 4.0) / 12.0))
+    clouds = float(scene.get("lmu_clouds", 0.0) or 0.0)
+    if day < 1.0:
+        # night: the sky model goes black below the horizon; mix in a dim blue
+        # night sky (moonlight / light pollution) instead
+        night = wn.nodes.new("ShaderNodeRGB")
+        night.outputs[0].default_value = (0.012, 0.016, 0.03, 1.0)
+        mix = wn.nodes.new("ShaderNodeMixRGB")
+        mix.inputs["Fac"].default_value = day
+        wn.links.new(night.outputs[0], mix.inputs["Color1"])
+        wn.links.new(sky.outputs["Color"], mix.inputs["Color2"])
+        wn.links.new(mix.outputs["Color"], bg.inputs["Color"])
+    if clouds > 0.5:
+        grey = wn.nodes.new("ShaderNodeHueSaturation")
+        grey.inputs["Saturation"].default_value = 1.0 - 0.85 * clouds
+        src = bg.inputs["Color"].links[0].from_socket
+        wn.links.new(src, grey.inputs["Color"])
+        wn.links.new(grey.outputs["Color"], bg.inputs["Color"])
+    bg.inputs["Strength"].default_value = base * (0.15 + 0.85 * day) * (1.0 - 0.45 * clouds) + 0.02 * (1 - day)
 
 
 # ------------------------------------------------------------------ scene
@@ -842,6 +862,203 @@ def load_model(path):
 DRV_VAR = re.compile(r'\["(\w+)"\]')
 
 
+RAIN_LEVEL = 0.0
+DAYLIGHT = 1.0
+
+
+def light_scale(prop, is_lamp, mat=""):
+    """The game blends drive their light glass at very high emission (the
+    headlight glass at 150x clipped to flat white blobs) and the headlight
+    lamps weakly (~28 W). Glass: much lower, a bit more at night (bloom does
+    the glow). Lamps: real beams at night."""
+    night = 1.0 - DAYLIGHT
+    if is_lamp:
+        return 1.0 + 45.0 * night if prop == "headlights" else 1.0 + 3.0 * night
+    glow_sprite = "GLO" in mat.upper()
+    if glow_sprite:
+        # the round "glow" cards in front of the lamps: these made the dots
+        return (0.04 + 0.06 * night) if prop == "headlights" else (0.25 + 0.2 * night)
+    # the light units themselves (LED strips, projector clusters): light up whole
+    if prop == "headlights":
+        return 2.5 + 3.5 * night
+    if prop in ("brakelights", "rainlight"):
+        return 1.5 + 1.0 * night
+    return 1.0
+
+
+def add_glare(scene):
+    """Bloom on bright pixels (lights, sun glints), stronger at night."""
+    night = 1.0 - DAYLIGHT
+    try:
+        if hasattr(scene, "compositing_node_group"):
+            ng = bpy.data.node_groups.new("lmu_comp", "CompositorNodeTree")
+            ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+            rl = ng.nodes.new("CompositorNodeRLayers")
+            gl = ng.nodes.new("CompositorNodeGlare")
+            out = ng.nodes.new("NodeGroupOutput")
+            vals = {"Type": "Bloom", "Quality": "High", "Threshold": 1.0 + 1.5 * DAYLIGHT,
+                    "Strength": 0.25 + 0.55 * night, "Size": 0.55 + 0.25 * night}
+            for k, v in vals.items():
+                i = gl.inputs.get(k)
+                if i is None:
+                    continue
+                try:
+                    i.default_value = v
+                except Exception:  # noqa: BLE001
+                    pass
+            ng.links.new(rl.outputs["Image"], gl.inputs["Image"])
+            ng.links.new(gl.outputs["Image"], out.inputs[0])
+            scene.compositing_node_group = ng
+        else:
+            scene.use_nodes = True
+            nt = scene.node_tree
+            rl = next(n for n in nt.nodes if n.type == "R_LAYERS")
+            comp = next(n for n in nt.nodes if n.type == "COMPOSITE")
+            gl = nt.nodes.new("CompositorNodeGlare")
+            gl.glare_type = "FOG_GLOW"
+            gl.threshold = 1.0 + 1.5 * DAYLIGHT
+            gl.mix = -0.7 + 0.3 * night
+            nt.links.new(rl.outputs["Image"], gl.inputs["Image"])
+            nt.links.new(gl.outputs["Image"], comp.inputs["Image"])
+        print(f"glare: bloom (night {night:.2f})", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"glare failed: {e}", flush=True)
+
+WET_SKIP = ("grass", "grs", "sand", "gravel", "terrain", "ground", "dirt", "tree", "bush")
+
+
+def wet_track(objs, rain):
+    """Wet asphalt / kerbs / concrete: darker and much glossier (standing water
+    shine), grass and gravel left as they are."""
+    wet = min(1.0, 0.35 + rain)
+    done = set()
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or not m.use_nodes or m.name in done:
+                continue
+            n = m.name.lower()
+            if not any(k in n for k in ROAD) or any(k in n for k in WET_SKIP):
+                continue
+            done.add(m.name)
+            nt = m.node_tree
+            for b in [x for x in nt.nodes if x.type == "BSDF_PRINCIPLED"]:
+                # roughness x (1 - 0.8 wet)
+                r = b.inputs["Roughness"]
+                mul = nt.nodes.new("ShaderNodeMath")
+                mul.operation = "MULTIPLY"
+                mul.inputs[1].default_value = 1.0 - 0.75 * wet
+                if r.is_linked:
+                    src = r.links[0].from_socket
+                    nt.links.remove(r.links[0])
+                    nt.links.new(src, mul.inputs[0])
+                else:
+                    mul.inputs[0].default_value = r.default_value
+                # standing-water patches: world-space noise -> near-mirror spots
+                geo = nt.nodes.new("ShaderNodeNewGeometry")
+                noi = nt.nodes.new("ShaderNodeTexNoise")
+                noi.inputs["Scale"].default_value = 0.35
+                noi.inputs["Detail"].default_value = 4.0
+                nt.links.new(geo.outputs["Position"], noi.inputs["Vector"])
+                ramp = nt.nodes.new("ShaderNodeValToRGB")
+                e = ramp.color_ramp.elements
+                e[0].position, e[0].color = 0.5 - 0.08 * wet, (1, 1, 1, 1)
+                e[1].position, e[1].color = 0.6, (0.12, 0.12, 0.12, 1)
+                nt.links.new(noi.outputs["Fac"], ramp.inputs["Fac"])
+                pud = nt.nodes.new("ShaderNodeMath")
+                pud.operation = "MULTIPLY"
+                nt.links.new(mul.outputs[0], pud.inputs[0])
+                nt.links.new(ramp.outputs["Color"], pud.inputs[1])
+                nt.links.new(pud.outputs[0], r)
+                # albedo darker (wet surfaces absorb more)
+                c = b.inputs["Base Color"]
+                dark = nt.nodes.new("ShaderNodeMixRGB")
+                dark.blend_type = "MULTIPLY"
+                dark.inputs["Fac"].default_value = 1.0
+                v = 1.0 - 0.4 * wet
+                dark.inputs["Color2"].default_value = (v, v, v, 1.0)
+                if c.is_linked:
+                    src = c.links[0].from_socket
+                    nt.links.remove(c.links[0])
+                    nt.links.new(src, dark.inputs["Color1"])
+                else:
+                    dark.inputs["Color1"].default_value = c.default_value
+                nt.links.new(dark.outputs["Color"], c)
+                if b.inputs.get("Specular IOR Level") is not None:
+                    b.inputs["Specular IOR Level"].default_value = 0.6
+    print(f"wet track: {len(done)} road materials", flush=True)
+
+
+def add_rain(scene, shot, rain):
+    """Falling rain around the camera: thin streaks in a box that follows the
+    camera (world-vertical), falling and wrapping seamlessly (two stacked
+    tiles + a looping fall), streaked further by motion blur."""
+    rng = np.random.default_rng(11)
+    W, H = 34.0, 10.0  # box width/depth and tile height (m)
+    n = int(2500 + 9000 * rain)
+    L, w = 0.32 + 0.3 * rain, 0.0045
+    verts, faces = [], []
+    for tile in (0, 1):
+        xs = rng.uniform(-W / 2, W / 2, n)
+        ys = rng.uniform(-W / 2, W / 2, n)
+        zs = rng.uniform(0, H, n) + tile * H - H
+        for x, y, z in zip(xs, ys, zs):
+            if x * x + y * y < 3.0 ** 2:  # clear bubble round the lens
+                continue
+            a = rng.uniform(0, math.pi)
+            dx, dy = math.cos(a) * w, math.sin(a) * w
+            i = len(verts)
+            verts += [(x - dx, y - dy, z), (x + dx, y + dy, z), (x + dx, y + dy, z + L), (x - dx, y - dy, z + L)]
+            faces.append((i, i + 1, i + 2, i + 3))
+    me = bpy.data.meshes.new("rain")
+    me.from_pydata(verts, [], faces)
+    ob = bpy.data.objects.new("rain", me)
+    scene.collection.objects.link(ob)
+    mat = bpy.data.materials.new("rain")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    for x in list(nt.nodes):
+        nt.nodes.remove(x)
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    tr = nt.nodes.new("ShaderNodeBsdfTransparent")
+    gl = nt.nodes.new("ShaderNodeBsdfGlass")
+    gl.inputs["Roughness"].default_value = 0.1
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    mix.inputs["Fac"].default_value = 0.45 + 0.3 * rain
+    nt.links.new(tr.outputs[0], mix.inputs[1])
+    nt.links.new(gl.outputs[0], mix.inputs[2])
+    nt.links.new(mix.outputs[0], out.inputs["Surface"])
+    if hasattr(mat, "blend_method"):
+        mat.blend_method = "BLEND"
+    if hasattr(mat, "surface_render_method"):
+        mat.surface_render_method = "BLENDED"
+    ob.data.materials.append(mat)
+    if hasattr(ob, "visible_shadow"):
+        ob.visible_shadow = False
+    cam = scene.camera
+    c = ob.constraints.new("COPY_LOCATION")
+    c.target = cam
+    c.use_offset = True
+    # fall ~9 m/s, looping every tile height
+    fps = shot["fps"]
+    period = max(2, int(round(H / 9.0 * fps)))
+    ob.location = (0, 0, 0)
+    ob.keyframe_insert("location", index=2, frame=1)
+    ob.location = (0, 0, -H)
+    ob.keyframe_insert("location", index=2, frame=1 + period)
+    try:
+        ad = ob.animation_data
+        curves = ad.action.fcurves if hasattr(ad.action, "fcurves") else \
+            ad.action.layers[0].strips[0].channelbag(ad.action_slot).fcurves
+        for fc in curves:
+            for k in fc.keyframe_points:
+                k.interpolation = "LINEAR"
+            fc.modifiers.new("CYCLES")
+    except Exception as e:  # noqa: BLE001
+        print(f"rain loop: {e}", flush=True)
+    print(f"rain: {len(faces)} streaks", flush=True)
+
+
 def light_series(car, frames_n, fps):
     """Per-frame values for the car's light switches, from the replay."""
     brake = list(car.get("brake") or [0.0] * frames_n)
@@ -850,7 +1067,8 @@ def light_series(car, frames_n, fps):
     for b in brake:
         g = min(1.0, g + b * 0.5 / fps) if b > 0.25 else max(0.0, g - 0.12 / fps)
         glow.append(g)
-    return {"headlights": [1.0] * frames_n, "brakelights": brake_on, "rainlight": [0.0] * frames_n,
+    rl = 1.0 if RAIN_LEVEL > 0 else 0.0
+    return {"headlights": [1.0] * frames_n, "brakelights": brake_on, "rainlight": [rl] * frames_n,
             "brake_glow": glow, "cockpit": [0.0] * frames_n}
 
 
@@ -887,7 +1105,12 @@ def bake_car_lights(objs, series, frames):
             o.data = o.data.copy()
             o.data.animation_data_clear()
             if prop in series and k is not None:
-                animate(o.data, "energy", [[k * v for v in series[prop]]], frames)
+                ks = k * light_scale(prop, True)
+                animate(o.data, "energy", [[ks * v for v in series[prop]]], frames)
+                if prop == "headlights" and o.data.type == "SPOT":
+                    o.data.spot_blend = max(o.data.spot_blend, 0.6)
+                    if hasattr(o.data, "shadow_soft_size"):
+                        o.data.shadow_soft_size = 0.08
             continue
         if o.type == "LIGHT" and "cockpit" in o.name.lower():
             bpy.data.objects.remove(o, do_unlink=True)
@@ -903,7 +1126,9 @@ def bake_car_lights(objs, series, frames):
                 for fc in nt.animation_data.drivers:
                     prop, k = driver_prop(fc), driver_factor(fc)
                     if prop in series and k is not None:
-                        animate(c.node_tree, fc.data_path, [[k * v for v in series[prop]]], frames)
+                        # only the big emission multipliers get scaled, not the on/off switches
+                        ks = k * light_scale(prop, False, m.name) if abs(k) > 2.0 else k
+                        animate(c.node_tree, fc.data_path, [[ks * v for v in series[prop]]], frames)
                 mats[m.name] = c
             slot.link = "OBJECT"
             slot.material = mats[m.name]
@@ -1096,6 +1321,7 @@ def build(shot):
     # Track.
     say("STAGE", "loading track")
     tr = shot["track"]
+    objs = []
     if tr.get("model"):
         objs = load_model(tr["model"])
         root = bpy.data.objects.new("track", None)
@@ -1121,6 +1347,11 @@ def build(shot):
         bpy.ops.wm.obj_import(filepath=tr["obj"], forward_axis="NEGATIVE_Z", up_axis="Y")
         objs = [o for o in bpy.data.objects if o not in before]
         generated_track_materials(objs)
+    track_objs = list(objs)
+    global RAIN_LEVEL, DAYLIGHT
+    RAIN_LEVEL = float(shot.get("rain", 0.0) or 0.0)
+    DAYLIGHT = max(0.0, min(1.0, (float(shot.get("sun_elevation", 45.0)) + 4.0) / 12.0)) * \
+        (1.0 - 0.5 * float(shot.get("clouds", 0.0) or 0.0))
 
     # Car templates: import each model once, hide, then copy per car.
     say("STAGE", "loading cars")
@@ -1354,12 +1585,54 @@ def build(shot):
     if hasattr(sun_data, "normalize") and hasattr(sun_data, "exposure"):
         sun_data.normalize = False
         sun_data.exposure = sun_exp
+    # weather / time of day (studio Conditions panel)
+    el = float(shot.get("sun_elevation", math.degrees(math.asin(max(-1.0, min(1.0, -d.z))))))
+    clouds = float(shot.get("clouds", 0.0) or 0.0)
+    rain = float(shot.get("rain", 0.0) or 0.0)
+    day = max(0.0, min(1.0, (el + 4.0) / 12.0))
+    scene["lmu_clouds"] = clouds
+    if hasattr(sun_data, "exposure"):
+        # overcast: much less direct sun and softer shadows; night: none
+        k = day * (1.0 - 0.88 * clouds)
+        sun_data.exposure = sun_exp + (math.log2(k) if k > 1e-4 else -30)
+    sun_data.angle = math.radians(1.5 + 25.0 * clouds)
+    if day < 1.0:
+        moon = bpy.data.lights.new("moon", "SUN")
+        moon.color = (0.6, 0.7, 1.0)
+        moon.angle = math.radians(6)
+        if hasattr(moon, "normalize"):
+            moon.normalize = False
+            moon.exposure = sun_exp - 13.5 - 2.0 * clouds
+        else:
+            moon.energy = 0.02
+        mo = bpy.data.objects.new("moon", moon)
+        scene.collection.objects.link(mo)
+        mo.rotation_mode = "QUATERNION"
+        md = Vector((d.x * -0.5, d.y * -0.5, -0.8)).normalized()  # high, opposite the sun
+        mo.rotation_quaternion = (-md).to_track_quat("Z", "Y")
+        moon.energy = moon.energy * (1.0 - day)
+    # the track .blend brings its own preview lamps (<track>_Sun, a big
+    # <track>_Fill area light): part of the tuned daytime look, but they lit
+    # night scenes like day. Scale them with daylight / overcast.
+    for o in track_objs:
+        if o.type == "LIGHT" and o.data.type in ("SUN", "AREA"):
+            f = day * (1.0 - 0.6 * clouds) if o.data.type == "SUN" else day * (1.0 - 0.45 * clouds - 0.25 * rain)
+            o.data.energy *= f
+            if f <= 1e-4:
+                o.hide_render = True
     setup_world(scene, d)
-    if os.environ.get("LMU_SKY", "game") == "game":
+    if os.environ.get("LMU_SKY", "game") == "game" and day > 0.05:
         try:
-            add_game_clouds(scene, -d, cv(shot["camera"][0][0:3]))
+            add_game_clouds(scene, -d, cv(shot["camera"][0][0:3]), coverage=0.35 + 0.65 * clouds)
         except Exception as e:  # never let the clouds break a render
             print(f"game clouds failed: {e}", flush=True)
+    if rain > 0:
+        try:
+            wet_track(track_objs, rain)
+            add_rain(scene, shot, rain)
+        except Exception as e:  # noqa: BLE001
+            print(f"rain failed: {e}", flush=True)
+    print(f"conditions: sun {el:.0f} deg, clouds {clouds:.2f}, rain {rain:.2f}", flush=True)
 
     # Render settings.
     r = scene.render
@@ -1374,7 +1647,9 @@ def build(shot):
                 continue
     except TypeError:
         scene.view_settings.view_transform = "Filmic"
-    scene.view_settings.exposure = float(shot.get("exposure", 0.0))
+    # night / heavy overcast: open up the exposure like a camera would
+    scene.view_settings.exposure = float(shot.get("exposure", 0.0)) + 1.6 * (1.0 - day) + 0.15 * clouds * day
+    add_glare(scene)
     if shot["engine"] == "CYCLES":
         r.engine = "CYCLES"
         cyc = scene.cycles
