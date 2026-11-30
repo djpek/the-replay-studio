@@ -14,6 +14,7 @@ mod dash;
 mod mips;
 mod liveries;
 mod hands;
+mod head;
 mod plates;
 mod live_audio;
 mod conditions;
@@ -207,6 +208,7 @@ fn main() {
         .init_resource::<dash::DashState>()
         .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
         .add_systems(Update, hands::animate_hands.after(animate_parts))
+        .add_systems(Update, head::animate_heads.after(animate_parts))
         .init_resource::<live_audio::LiveAudio>()
         .init_resource::<conditions::Conditions>()
         .insert_resource(standins::Standins::load())

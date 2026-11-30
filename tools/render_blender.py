@@ -146,6 +146,57 @@ def arm_deform(p, w, hub, axis, rim, angle):
     return p.lerp(mixed, min(total, 1.0)) + shift
 
 
+def rig_head(root, mapping, head, frames):
+    """Parent the helmet to an empty at the neck and keyframe the empty with
+    the studio's head pose (offset + rotation, car space)."""
+    helmets = [o for o in mapping.values() if hasattr(o, "name") and "HELMET" in o.name.upper()]
+    tops = [o for o in helmets if o.parent not in helmets]
+    if not tops:
+        return
+    bpy.context.view_layer.update()
+    root_inv = root.matrix_world.inverted()
+    lo = Vector((1e9, 1e9, 1e9))
+    hi = Vector((-1e9, -1e9, -1e9))
+    for o in helmets:
+        if o.type != "MESH":
+            continue
+        m = root_inv @ o.matrix_world
+        for c in o.bound_box:
+            p = m @ Vector(c)
+            lo = Vector(map(min, lo, p))
+            hi = Vector(map(max, hi, p))
+    if lo.x > hi.x:
+        return
+    c = (lo + hi) * 0.5
+    # Bevy (x, y up, z fwd) -> Blender (x, -z, y): "behind" is +Y in Blender
+    pivot = Vector((c.x, c.y + 0.03, max(hi.z - 0.28, lo.z)))
+    neck = bpy.data.objects.new("lmu_neck", None)
+    for coll in root.users_collection:
+        coll.objects.link(neck)
+    neck.parent = root
+    neck.matrix_parent_inverse.identity()
+    neck.location = pivot
+    neck.rotation_mode = "QUATERNION"
+    bpy.context.view_layer.update()
+    for o in tops:
+        mw = o.matrix_world.copy()
+        o.parent = neck
+        o.matrix_parent_inverse = neck.matrix_world.inverted()
+        o.matrix_world = mw
+    locs = [[], [], []]
+    rots = [[], [], [], []]
+    for h in head:
+        off = cv(h[0:3])
+        q = Quaternion((h[6], h[3], -h[5], h[4]))
+        for i in range(3):
+            locs[i].append(pivot[i] + off[i])
+        for i in range(4):
+            rots[i].append(q[i])
+    animate(neck, "location", locs, frames)
+    animate(neck, "rotation_quaternion", rots, frames)
+    print(f"head: {len(tops)} helmet object(s) move with the driver's head", flush=True)
+
+
 HAND_ANGLES = [-1.75, -1.3, -0.9, -0.55, -0.25, 0.25, 0.55, 0.9, 1.3, 1.75]
 
 
@@ -1976,6 +2027,14 @@ def build(shot):
                         o.hide_render = bool(hide)
                         o.keyframe_insert("hide_render", frame=fi + 1)
                     prev = hide
+        # The driver's head: the helmet leans with the g-forces and looks into
+        # corners, turning about a neck pivot under the top of the helmet.
+        head = car.get("head") or []
+        if head:
+            try:
+                rig_head(root, mapping, head, frames)
+            except Exception as e:  # noqa: BLE001
+                print(f"head failed: {e}", flush=True)
         # Per-frame car pose.
         locs, rots = [], []
         nodes = car["nodes"]

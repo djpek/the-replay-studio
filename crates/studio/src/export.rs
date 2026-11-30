@@ -342,6 +342,10 @@ struct ShotCar {
     /// live dash screen values (only for cars the camera rides in)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dash: Vec<ShotDash>,
+    /// Per frame: the driver's head (helmet) pose about the neck, car space
+    /// (Bevy): [ox,oy,oz, qx,qy,qz,qw] (see head.rs / cams::head_pose).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    head: Vec<[f32; 7]>,
 }
 
 #[derive(Serialize)]
@@ -630,6 +634,17 @@ pub fn export_and_render(
                     steer: times.iter().map(|&t| crate::anim::steer_wheel_angle(car, input.odo, t)).collect(),
                 })
             }),
+            head: if rig.is_some_and(|r| !r.helmet.is_empty()) {
+                times
+                    .iter()
+                    .map(|&t| {
+                        let (o, q) = crate::cams::head_pose(input.replay, *id, t, 1.0, crate::head::LOOK);
+                        [o.x, o.y, o.z, q.x, q.y, q.z, q.w]
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
         });
     }
 

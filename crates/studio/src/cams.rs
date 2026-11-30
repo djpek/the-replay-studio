@@ -442,59 +442,79 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
             w([0.87, 1.31, 0.73], 2.9) * vib[1] * s * 0.7,
         );
     }
-    // head physics (cockpit): the head lags the car, so it moves against the
-    // acceleration (forward under braking, outwards in corners)
     if head > 0.0 && set.head > 0.0 {
-        let mut acc = Vec3::ZERO;
-        let mut wsum = 0.0;
-        for i in 0..6 {
-            let ti = t - i as f32 * 0.05;
-            if let (Some(a), Some(b), Some(st)) = (vel(ti - 0.1), vel(ti + 0.1), car.state_at(ti)) {
-                let w = 1.0 - i as f32 / 6.0;
-                acc += rot_to_bevy(st.rot).inverse() * ((b - a) / 0.2) * w;
-                wsum += w;
-            }
+        let (p, r) = head_pose(replay, id, t, (head / 0.04) * set.head, set.look * (head / 0.04).min(2.0));
+        pos += p;
+        rot = r * rot;
+    }
+    (pos, rot)
+}
+
+/// Head physics in the car frame (x left, y up, z forward): the head lags the
+/// car, so it moves against the acceleration (forward under braking, outwards
+/// in corners) and turns to look where the car will be heading. `g` scales the
+/// lean, `look` the look-into-corner yaw. Used by the onboard camera and the
+/// driver's helmet (the yaw turns about the neck, a little behind the eyes).
+pub fn head_pose(replay: &vcr::Replay, id: u8, t: f32, g: f32, look: f32) -> (Vec3, Quat) {
+    let Some(car) = replay.cars.get(&id) else { return (Vec3::ZERO, Quat::IDENTITY) };
+    let vel = |t: f32| -> Option<Vec3> {
+        let (a, b) = (car.state_at(t - 0.05)?, car.state_at(t + 0.05)?);
+        Some((to_bevy(b.pos) - to_bevy(a.pos)) / 0.1)
+    };
+    let Some(v_now) = vel(t) else { return (Vec3::ZERO, Quat::IDENTITY) };
+    let speed = v_now.length();
+    if speed > 150.0 {
+        return (Vec3::ZERO, Quat::IDENTITY);
+    }
+    let mut pos = Vec3::ZERO;
+    let mut rot = Quat::IDENTITY;
+    let mut acc = Vec3::ZERO;
+    let mut wsum = 0.0;
+    for i in 0..6 {
+        let ti = t - i as f32 * 0.05;
+        if let (Some(a), Some(b), Some(st)) = (vel(ti - 0.1), vel(ti + 0.1), car.state_at(ti)) {
+            let w = 1.0 - i as f32 / 6.0;
+            acc += rot_to_bevy(st.rot).inverse() * ((b - a) / 0.2) * w;
+            wsum += w;
         }
-        if wsum > 0.0 {
-            let a = acc / wsum; // car frame: x left, y up, z forward (m/s^2)
-            let g = (head / 0.04) * set.head;
-            pos += Vec3::new(
-                (-a.x * 0.0012 * g).clamp(-0.03, 0.03),
-                (-a.y * 0.0008 * g).clamp(-0.015, 0.015),
-                (-a.z * 0.0012 * g).clamp(-0.03, 0.03),
-            );
-            rot *= Quat::from_euler(
-                EulerRot::YXZ,
-                0.0,
-                (-a.z * 0.0012 * g).clamp(-0.05, 0.05),
-                (a.x * 0.0018 * g).clamp(-0.06, 0.06),
-            );
-        }
-        // look into the corner: where the car will be heading in ~0.6 s
-        if set.look > 0.0 && speed > 8.0 {
-            let heading = |v: Vec3| v.x.atan2(v.z);
-            let h0 = heading(v_now);
-            let mut ahead = 0.0;
-            let mut n = 0.0;
-            for (dt, w) in [(0.4, 0.3), (0.6, 0.4), (0.8, 0.3)] {
-                if let Some(v) = vel(t + dt) {
-                    let mut d = heading(v) - h0;
-                    while d > std::f32::consts::PI {
-                        d -= std::f32::consts::TAU;
-                    }
-                    while d < -std::f32::consts::PI {
-                        d += std::f32::consts::TAU;
-                    }
-                    ahead += d * w;
-                    n += w;
+    }
+    if wsum > 0.0 && g > 0.0 {
+        let a = acc / wsum; // car frame (m/s^2)
+        pos += Vec3::new(
+            (-a.x * 0.0012 * g).clamp(-0.03, 0.03),
+            (-a.y * 0.0008 * g).clamp(-0.015, 0.015),
+            (-a.z * 0.0012 * g).clamp(-0.03, 0.03),
+        );
+        rot *= Quat::from_euler(
+            EulerRot::YXZ,
+            0.0,
+            (-a.z * 0.0012 * g).clamp(-0.05, 0.05),
+            (a.x * 0.0018 * g).clamp(-0.06, 0.06),
+        );
+    }
+    // look into the corner: where the car will be heading in ~0.6 s
+    if look > 0.0 && speed > 8.0 {
+        let heading = |v: Vec3| v.x.atan2(v.z);
+        let h0 = heading(v_now);
+        let mut ahead = 0.0;
+        let mut n = 0.0;
+        for (dt, w) in [(0.4, 0.3), (0.6, 0.4), (0.8, 0.3)] {
+            if let Some(v) = vel(t + dt) {
+                let mut d = heading(v) - h0;
+                while d > std::f32::consts::PI {
+                    d -= std::f32::consts::TAU;
                 }
+                while d < -std::f32::consts::PI {
+                    d += std::f32::consts::TAU;
+                }
+                ahead += d * w;
+                n += w;
             }
-            if n > 0.0 {
-                let yaw = (0.6 * ahead / n * set.look * (head / 0.04).min(2.0)).clamp(-0.44, 0.44);
-                rot = Quat::from_rotation_y(yaw) * rot;
-                // the head turns about the neck, a little behind the eyes
-                pos += Vec3::new(yaw.sin() * 0.06, 0.0, -(1.0 - yaw.cos()) * 0.06);
-            }
+        }
+        if n > 0.0 {
+            let yaw = (0.6 * ahead / n * look).clamp(-0.44, 0.44);
+            rot = Quat::from_rotation_y(yaw) * rot;
+            pos += Vec3::new(yaw.sin() * 0.06, 0.0, -(1.0 - yaw.cos()) * 0.06);
         }
     }
     (pos, rot)
