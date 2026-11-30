@@ -17,6 +17,30 @@ pub struct Meta {
     pub name: String,
     #[serde(default)]
     pub source: String,
+    /// region map (custom paint finishes) and the material per region colour
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub materials: HashMap<String, String>,
+}
+
+const REGIONS: [&str; 5] = ["Red", "Green", "Blue", "Black", "White"];
+/// LMU's livery editor materials (tools/custom_livery.py MATERIALS)
+const MATERIALS: [&str; 22] = [
+    "basePaintDefault", "basePaintMatte", "carPaint", "carPaintMetallicSoft", "carPaintMetallicMedium",
+    "carPaintMetallicShinySoft", "carPaintMetallicShinyStrong", "carPaintMetallicFlakesMedium",
+    "carPaintMetallicShinyFlakesSoft", "carPaintMetallicShinyFlakesMedium", "carPaintMetallicShinyFlakesStrong",
+    "vinylWrapMatte", "vinylWrapMedium", "vinylWrapMediumStrong", "vinylWrapShiny",
+    "vinylHeavyMatte", "vinylHeavyStrongMatte", "vinylHeavyMedium", "vinylHeavyShiny",
+    "carbonFibreShinyMedium", "chrome", "chromeMatte",
+];
+
+fn save_materials(uid: &str, mats: &HashMap<String, String>) {
+    let p = models_dir().join(format!("lmu/custom/{uid}/meta.json"));
+    let Ok(t) = std::fs::read_to_string(&p) else { return };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&t) else { return };
+    v["materials"] = serde_json::to_value(mats).unwrap_or_default();
+    let _ = std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default());
 }
 
 #[derive(Default)]
@@ -176,12 +200,19 @@ pub fn livery_respawn(
     models: Res<crate::CarModels>,
     mut lmu: ResMut<LmuAssets>,
     assets: Res<AssetServer>,
+    mut tex: ResMut<crate::LiveryTextures>,
 ) {
     if !liv.respawn {
         return;
     }
     liv.respawn = false;
     let Some(l) = loaded else { return };
+    // custom liveries may have been rewritten (finishes): load their textures afresh
+    let stale: Vec<String> = tex.0.keys().filter(|k| k.contains("CUSTOM_")).cloned().collect();
+    for k in stale {
+        tex.0.remove(&k);
+        assets.reload(k);
+    }
     lmu.custom_assign = liv.assign.clone();
     for e in &cars {
         commands.entity(e).try_despawn();
@@ -476,12 +507,48 @@ pub fn liveries_ui(
             }
             if !liv.list.is_empty() {
                 ui.separator();
+                let mut finish_job: Option<String> = None;
+                let busy = liv.job.is_some();
                 ui.collapsing(format!("Custom liveries ({})", liv.list.len()), |ui| {
-                    for m in &liv.list {
-                        let car = lmu.vehicles.get(&m.veh).map(|v| v.car.as_str()).unwrap_or(&m.veh);
-                        ui.label(format!("🎨 {}  —  {car}", m.name));
+                    ui.label(egui::RichText::new("Paint finish per region colour (the livery's Region layer), like LMU's livery editor.").weak().small());
+                    for m in liv.list.iter_mut() {
+                        let car = lmu.vehicles.get(&m.veh).map(|v| v.car.clone()).unwrap_or(m.veh.clone());
+                        if m.region.is_none() {
+                            ui.label(format!("🎨 {}  —  {car}", m.name));
+                            continue;
+                        }
+                        ui.collapsing(format!("🎨 {}  —  {car}", m.name), |ui| {
+                            let mut changed = false;
+                            egui::Grid::new(("regions", m.uid.clone())).num_columns(2).show(ui, |ui| {
+                                for r in REGIONS {
+                                    let cur = m.materials.get(r).cloned().unwrap_or("carPaint".into());
+                                    let mut pick = cur.clone();
+                                    ui.label(r);
+                                    egui::ComboBox::from_id_salt(("mat", m.uid.clone(), r))
+                                        .width(230.0)
+                                        .selected_text(pick.clone())
+                                        .show_ui(ui, |ui| {
+                                            for mat in MATERIALS {
+                                                ui.selectable_value(&mut pick, mat.to_string(), mat);
+                                            }
+                                        });
+                                    if pick != cur {
+                                        m.materials.insert(r.to_string(), pick);
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                            if changed && !busy {
+                                save_materials(&m.uid, &m.materials);
+                                finish_job = Some(m.uid.clone());
+                            }
+                        });
                     }
                 });
+                if let Some(uid) = finish_job {
+                    liv.run(vec!["finish".into(), uid], "updating paint finishes");
+                }
             }
         });
     if changed {

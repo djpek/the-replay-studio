@@ -951,7 +951,8 @@ def apply_livery(objs, car):
             new = os.path.join(ldir, t["file"])
             if old and os.path.exists(new):
                 swap[(mname, old)] = new
-    if not swap:
+    finish = os.path.join(ldir, "finish.png")
+    if not swap and not os.path.exists(finish):
         return
     done = {}
     for o in objs:
@@ -974,6 +975,60 @@ def apply_livery(objs, car):
                 done[m.name] = c
             slot.link = "OBJECT"
             slot.material = done[m.name]
+    # custom liveries: paint finishes from the region map (matte / metallic / carbon / chrome)
+    if os.path.exists(finish):
+        img = bpy.data.images.load(finish, check_existing=True)
+        img.colorspace_settings.name = "Non-Color"
+        for c in set(done.values()):
+            if base_name(c.name).split(".")[0].upper() != "WCCARBODY" and "WCCARBODY" not in c.name.upper():
+                continue
+            apply_finish(c, img)
+
+
+def solid_rims(objs):
+    """Sharp rims / spokes are solid: some (McLaren front rims) carry other data
+    in alpha, which made them see-through."""
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or not m.use_nodes:
+                continue
+            n = m.name.lower()
+            if ("rim" not in n and "spoke" not in n) or "blur" in n:
+                continue
+            for b in m.node_tree.nodes:
+                if b.type == "BSDF_PRINCIPLED" and b.inputs["Alpha"].is_linked:
+                    for l in list(b.inputs["Alpha"].links):
+                        m.node_tree.links.remove(l)
+                    b.inputs["Alpha"].default_value = 1.0
+            if hasattr(m, "blend_method"):
+                m.blend_method = "OPAQUE"
+
+
+def apply_finish(mat, img):
+    nt = mat.node_tree
+    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is None:
+        return
+    base = next((n for n in nt.nodes if n.type == "TEX_IMAGE" and bsdf.inputs["Base Color"].is_linked
+                 and any(l.from_node == n for l in bsdf.inputs["Base Color"].links)), None)
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = img
+    tex.location = (bsdf.location.x - 600, bsdf.location.y - 400)
+    if base is not None and base.inputs["Vector"].is_linked:
+        nt.links.new(base.inputs["Vector"].links[0].from_socket, tex.inputs["Vector"])
+    sep = nt.nodes.new("ShaderNodeSeparateColor")
+    sep.location = (bsdf.location.x - 300, bsdf.location.y - 400)
+    nt.links.new(tex.outputs["Color"], sep.inputs["Color"])
+    for out, name in ((0, "Roughness"), (1, "Metallic"), (2, "Coat Weight")):
+        sock = bsdf.inputs.get(name) or (bsdf.inputs.get("Clearcoat") if name == "Coat Weight" else None)
+        if sock is None:
+            continue
+        for l in list(sock.links):
+            nt.links.remove(l)
+        nt.links.new(sep.outputs[out], sock)
+    if bsdf.inputs.get("Coat Roughness") is not None:
+        bsdf.inputs["Coat Roughness"].default_value = 0.03
 
 
 def denoise_available():
@@ -1193,6 +1248,7 @@ def build(shot):
                 o.cycles.use_distance_cull = True
         if car.get("model") and car["model"].endswith(".blend"):
             copied = [o for o in cars_coll.objects if o.parent and descends(o, root)]
+            solid_rims(copied)
             apply_livery(copied, car)
             bake_car_lights(copied, light_series(car, n, shot["fps"]), frames)
 

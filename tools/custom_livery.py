@@ -43,6 +43,101 @@ MAS = os.path.join(prep_lmu.LMU, "mas_extractor")
 FULL_MAX = 2048
 
 
+REGIONS = ("Red", "Green", "Blue", "Black", "White")
+# every material LMU's livery editor offers, seen in the livery cache
+MATERIALS = (
+    "basePaintDefault", "basePaintMatte", "carPaint", "carPaintMetallicSoft", "carPaintMetallicMedium",
+    "carPaintMetallicShinySoft", "carPaintMetallicShinyStrong", "carPaintMetallicFlakesMedium",
+    "carPaintMetallicShinyFlakesSoft", "carPaintMetallicShinyFlakesMedium", "carPaintMetallicShinyFlakesStrong",
+    "vinylWrapMatte", "vinylWrapMedium", "vinylWrapMediumStrong", "vinylWrapShiny",
+    "vinylHeavyMatte", "vinylHeavyStrongMatte", "vinylHeavyMedium", "vinylHeavyShiny",
+    "carbonFibreShinyMedium", "chrome", "chromeMatte",
+)
+DEFAULT_MATERIALS = {r: "carPaint" for r in REGIONS}
+
+
+def finish_of(name):
+    """(roughness, metallic, clear coat) for an LMU livery material name."""
+    n = name.lower()
+    if "chrome" in n:
+        return (0.32 if "matte" in n else 0.06), 1.0, 0.0
+    rough = 0.28
+    if "strongmatte" in n:
+        rough = 0.85
+    elif "matte" in n:
+        rough = 0.72
+    elif "mediumstrong" in n:
+        rough = 0.38
+    elif "medium" in n:
+        rough = 0.45
+    elif "shiny" in n:
+        rough = 0.16
+    metal = 0.0
+    if "metallic" in n:
+        metal = 0.85 if "strong" in n else 0.7
+        if "flakes" in n:
+            rough = min(rough + 0.05, 0.6)
+    coat = 0.0
+    if n.startswith("carpaint") or n.startswith("basepaint") and "matte" not in n:
+        coat = 1.0
+    if "carbon" in n:
+        rough, coat = 0.3, 1.0
+    if n.startswith("vinyl") and "shiny" in n:
+        coat = 0.4
+    return rough, metal, coat
+
+
+def region_masks(img):
+    """RGB region image (float 0..1) -> dict region -> mask (sums to ~1)."""
+    import numpy as np
+    r, g, b = img[..., 0], img[..., 1], img[..., 2]
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    return {
+        "White": mn,
+        "Black": 1 - mx,
+        "Red": np.clip(r - np.maximum(g, b), 0, 1),
+        "Green": np.clip(g - np.maximum(r, b), 0, 1),
+        "Blue": np.clip(b - np.maximum(r, g), 0, 1),
+    }
+
+
+def write_finish(uid):
+    """Bake the region map + chosen materials into finish maps:
+    custom/<uid>/finish.png (R roughness, G metallic, B coat) for Blender and
+    liveries/CUSTOM_<uid>/metal_rough.png (G roughness, B metallic, glTF) for the studio."""
+    import numpy as np
+    d = os.path.join(CUSTOM, uid)
+    meta_p = os.path.join(d, "meta.json")
+    meta = json.load(open(meta_p))
+    reg = meta.get("region")
+    if not reg or not os.path.exists(os.path.join(d, reg)):
+        return False
+    mats = {**DEFAULT_MATERIALS, **(meta.get("materials") or {})}
+    im = np.asarray(Image.open(os.path.join(d, reg)).convert("RGB").resize((1024, 1024)), dtype=np.float32) / 255
+    masks = region_masks(im)
+    tot = sum(masks.values())
+    out = np.zeros(im.shape[:2] + (3,), np.float32)
+    for k, m in masks.items():
+        out += (m / np.maximum(tot, 1e-4))[..., None] * np.array(finish_of(mats[k]), np.float32)
+    rgb = (np.clip(out, 0, 1) * 255).astype(np.uint8)
+    Image.fromarray(rgb).save(os.path.join(d, "finish.png"))
+    live = os.path.join(prep_lmu.OUT, "liveries", "CUSTOM_" + uid)
+    if os.path.isdir(live):
+        mr = np.zeros_like(rgb)
+        mr[..., 0] = 255
+        mr[..., 1] = rgb[..., 0]
+        mr[..., 2] = rgb[..., 1]
+        Image.fromarray(mr).resize((512, 512)).save(os.path.join(live, "metal_rough.png"))
+        lj = os.path.join(live, "livery.json")
+        j = json.load(open(lj))
+        j.setdefault("materials", {}).setdefault("WCCARBODY", {})["metal_rough"] = "metal_rough.png"
+        json.dump(j, open(lj, "w"), indent=0)
+    meta["materials"] = mats
+    json.dump(meta, open(meta_p, "w"), indent=1)
+    return True
+
+
 def extract_mas(path, out):
     """Unpack a livery .mas into out. Wrapped archives go through
     mas_extract_protected.py; the cache's plain LMU100 archives through the
@@ -116,7 +211,20 @@ def from_mas(path, uid, veh, name):
                 tex[mat] = p
         if not tex:
             raise RuntimeError(f"{path}: no livery textures inside")
-        return build(uid, veh, name, os.path.abspath(path), tex)
+        key = build(uid, veh, name, os.path.abspath(path), tex)
+        reg = find_ci(out, "custom_paint_region.dds")
+        pj = find_ci(out, "custom_paint.json")
+        if reg:
+            d = os.path.join(CUSTOM, uid)
+            Image.open(reg).convert("RGB").resize((2048, 2048)).save(os.path.join(d, "region.png"))
+            meta = json.load(open(os.path.join(d, "meta.json")))
+            meta["region"] = "region.png"
+            if pj:
+                sel = (json.load(open(pj)).get("meta") or {}).get("selectedMaterial") or {}
+                meta["materials"] = {k: v for k, v in sel.items() if k in REGIONS}
+            json.dump(meta, open(os.path.join(d, "meta.json"), "w"), indent=1)
+            write_finish(uid)
+        return key
 
 
 def done(uid):
@@ -185,6 +293,12 @@ def cmd_import(path, veh, name=None):
         d = os.path.join(CUSTOM, uid)
         parts = split_xcf(path, d)
         key = build(uid, veh, name, os.path.abspath(path), {"WCCARBODY": parts["paint"]})
+        if "region" in parts:
+            meta = json.load(open(os.path.join(d, "meta.json")))
+            meta["region"] = os.path.basename(parts["region"])
+            meta.setdefault("materials", dict(DEFAULT_MATERIALS))
+            json.dump(meta, open(os.path.join(d, "meta.json"), "w"), indent=1)
+            write_finish(uid)
     else:
         key = build(uid, veh, name, os.path.abspath(path), {"WCCARBODY": path})
     print(key)
@@ -208,6 +322,10 @@ if __name__ == "__main__":
         cmd_import(*a[1:4])
     elif a[:1] == ["list"]:
         cmd_list()
+    elif a[:1] == ["finish"] and len(a) >= 2:
+        print("CUSTOM_" + a[1] if write_finish(a[1]) else f"{a[1]}: no region map")
+    elif a[:1] == ["materials"]:
+        print(json.dumps({"regions": REGIONS, "materials": MATERIALS}))
     else:
         print(__doc__)
         sys.exit(1)

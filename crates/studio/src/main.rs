@@ -975,6 +975,12 @@ fn fix_car_materials(
                 {
                     m.alpha_mode = AlphaMode::Mask(0.5);
                 }
+                // sharp rims / spokes are solid: some (McLaren front rims) are
+                // exported alpha-masked with other data in alpha, which cut the
+                // whole rim out
+                if (lower.contains("rim") || lower.contains("spoke")) && !lower.contains("blur") {
+                    m.alpha_mode = AlphaMode::Opaque;
+                }
                 // converted models often default to fully metallic: grey mirrors
                 if m.metallic > 0.5
                     && m.metallic_roughness_texture.is_none()
@@ -3281,6 +3287,12 @@ fn apply_liveries(
                         "normal" => m.normal_map_texture = Some(h),
                         "emissive" => m.emissive_texture = Some(h),
                         "ao" => m.occlusion_texture = Some(h),
+                        // custom liveries: finishes from the region map (G roughness, B metallic)
+                        "metal_rough" => {
+                            m.metallic_roughness_texture = Some(h);
+                            m.metallic = 1.0;
+                            m.perceptual_roughness = 1.0;
+                        }
                         _ => {}
                     }
                 }
