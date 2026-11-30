@@ -1009,9 +1009,9 @@ def add_glare(scene):
 LOOKS = {
     # exposure: real onboard cameras meter for the cockpit and let outside blow out
     "gopro": {"exposure": 3.6, "distortion": 0.16, "dispersion": 0.012, "saturation": 0.9, "contrast": 5.0,
-              "black": 0.004, "noise": 7, "vignette": "PI/4.2", "crf": 21},
+              "day_exposure": 0.5, "black": 0.004, "noise": 7, "vignette": "PI/4.2", "crf": 21},
     "tv": {"exposure": 4.4, "distortion": 0.07, "dispersion": 0.006, "saturation": 0.85, "contrast": 4.0,
-           "black": 0.003, "noise": 4, "vignette": "PI/5", "crf": 27},
+           "day_exposure": 0.7, "black": 0.003, "noise": 4, "vignette": "PI/5", "crf": 27},
 }
 
 def _set_in(node, name, value):
@@ -1039,7 +1039,11 @@ def apply_look(scene, look):
         vs.look = "None"
     except Exception:  # noqa: BLE001
         pass
-    vs.exposure += L["exposure"]
+    # the big push is for night (cockpit-metered); in daylight the scene is
+    # already exposed for the outside and only needs a small lift
+    night = 1.0 - DAYLIGHT
+    exp = L["exposure"] * night + L.get("day_exposure", 0.5) * DAYLIGHT
+    vs.exposure += exp
     try:
         ng = getattr(scene, "compositing_node_group", None)
         if ng is None:
@@ -1077,7 +1081,7 @@ def apply_look(scene, look):
             ng.links.new(prev, img_in)
             prev = n.outputs.get("Image") or n.outputs[0]
         ng.links.new(prev, out.inputs[0])
-        print(f"camera look: {look} ({len(chain)} nodes, exposure +{L['exposure']})", flush=True)
+        print(f"camera look: {look} ({len(chain)} nodes, exposure +{exp:.2f})", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"camera look failed: {e}", flush=True)
 

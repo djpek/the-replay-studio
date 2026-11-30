@@ -335,9 +335,10 @@ pub fn add_mounts(views: &mut Vec<OnboardView>) {
     let wheel = eye + Vec3::new(0.0, -0.22, 0.55);
     views.push(mk(MOUNT_NAMES[1], cage, aim(cage, wheel + Vec3::new(0.0, 0.0, 0.6)), 62.0,
         [ck.vib[0] * 1.2, ck.vib[1] * 1.2], 0.0));
-    // dash cam: low on the passenger-side dash behind the screen, looking down the road
-    let dash = eye + Vec3::new(side * 0.62, -0.17, 0.62);
-    views.push(mk(MOUNT_NAMES[2], dash, aim(dash, dash + Vec3::new(-side * 0.08, -0.04, 1.0)), 64.0,
+    // dash cam: up in the passenger-side top corner of the windscreen (clear of
+    // every car's dash), looking down the road over the dash top
+    let dash = eye + Vec3::new(side * 0.48, 0.08, 0.38);
+    views.push(mk(MOUNT_NAMES[2], dash, aim(dash, dash + Vec3::new(-side * 0.10, -0.12, 1.0)), 66.0,
         [ck.vib[0] * 1.1, ck.vib[1] * 1.1], 0.0));
 }
 
