@@ -82,10 +82,78 @@ def hand_weight(p, hub, axis, rim):
     return max(0.0, min(1.0, w_along * w_rad))
 
 
+def _lateral(axis):
+    # Bevy's Y-up is Blender's Z-up; cv() is a proper rotation so the
+    # studio's maths carries over unchanged
+    l = Vector((0, 0, 1)).cross(axis)
+    return Vector((1, 0, 0)) if l.length_squared < 1e-6 else l.normalized()
+
+
+def _norm_or(v, alt):
+    return v.normalized() if v.length_squared > 1e-12 else alt
+
+
+def arm_weights(p, hub, axis, rim):
+    """Same as hands.rs arm_weights: (hand share, forearm share, side)."""
+    total = hand_weight(p, hub, axis, rim)
+    d = p - hub
+    lat = _lateral(axis)
+    x = d.dot(lat)
+    side = 1.0 if x >= 0.0 else -1.0
+    if total <= 0.001:
+        return (0.0, 0.0, side)
+    back = max(0.0, -d.dot(axis))
+    hand = 1.0 - _smooth(0.06, 0.12, back)
+    total *= _smooth(0.03, 0.09, abs(x))
+    return (total * hand, total * (1.0 - hand), side)
+
+
+def _wrist_elbow(hub, axis, rim, side):
+    lat = _lateral(axis) * side
+    up = _norm_or(axis.cross(_lateral(axis)), Vector((0, 0, 1)))
+    wrist = hub + lat * rim - axis * 0.05
+    return wrist, wrist - axis * 0.30 + lat * 0.10 - up * 0.10
+
+
+def arm_deform(p, w, hub, axis, rim, angle):
+    """Same as hands.rs arm_deform: where a rest point goes at wheel `angle`."""
+    wh, wf, side = w
+    turn = Quaternion(axis, max(-1.75, min(1.75, angle)))
+    hand_p = hub + turn @ (p - hub)
+    w0, e = _wrist_elbow(hub, axis, rim, side)
+    w1 = hub + turn @ (w0 - hub)
+    lat = _lateral(axis)
+    up = _norm_or(axis.cross(lat), Vector((0, 0, 1)))
+    disp = w1 - w0
+    rise = max(disp.dot(up), 0.0)
+    e1 = e + disp * 0.72 + lat * side * rise * 0.25 - axis * rise * 0.15
+    d0 = _norm_or(w0 - e, axis)
+    aim = d0.rotation_difference(_norm_or(w1 - e1, axis))
+    l0 = max((w0 - e).length, 1e-3)
+    stretch = (w1 - e1).length / l0
+    rel = p - e
+    t = max(0.0, min(1.0, rel.dot(d0) / l0))
+    k = max(0.85, min(1.2, 1.0 + (stretch - 1.0) * t))
+    fore_p = e1 + (aim @ rel) * k
+    wf = wf * _smooth(0.08, 0.45, t)
+    total = wh + wf
+    near_elbow = 1.0 - _smooth(0.06, 0.24, (p - e).length)
+    outboard = _smooth(rim * 0.55, rim * 0.85, (p - hub).dot(lat) * side)
+    shift = (e1 - e) * (near_elbow * outboard * (1.0 - min(total, 1.0)))
+    if total <= 0.001:
+        return p + shift
+    mixed = fore_p.lerp(hand_p, wh / total)
+    return p.lerp(mixed, min(total, 1.0)) + shift
+
+
+HAND_ANGLES = [-1.75, -1.3, -0.9, -0.55, -0.25, 0.25, 0.55, 0.9, 1.3, 1.75]
+
+
 def rig_hands(scene, root, mapping, hands, frames):
-    """The driver's arms follow the steering wheel: an armature with one bone
-    on the steering column, keyframed with the wheel angle, deforming the
-    driver mesh by per-vertex weights."""
+    """The driver's arms follow the steering wheel with the studio's arm model
+    (hands turn with the rim, elbows follow, the bend is at the wrist). The
+    deformation isn't a rigid bone, so it is baked into shape keys at a set of
+    wheel angles and the keys are blended per frame (piecewise linear)."""
     drivers = [mapping.get(n) for n in hands.get("driver", [])]
     drivers = [o for o in drivers if o is not None and o.type == "MESH"]
     if not drivers:
@@ -94,45 +162,59 @@ def rig_hands(scene, root, mapping, hands, frames):
     hub = cv(hands["hub"])
     axis = cv(hands["axis"]).normalized()
     rim = float(hands.get("rim", 0.16))
-    arm = bpy.data.armatures.new("lmu_hands")
-    ao = bpy.data.objects.new("lmu_hands", arm)
-    for c in root.users_collection:
-        c.objects.link(ao)
-    ao.parent = root
-    ao.matrix_parent_inverse.identity()
-    bpy.context.view_layer.objects.active = ao
-    for o in bpy.context.view_layer.objects:
-        o.select_set(False)
-    ao.select_set(True)
-    bpy.ops.object.mode_set(mode="EDIT")
-    b = arm.edit_bones.new("hands")
-    b.head = hub
-    b.tail = hub + axis * 0.15
-    r = arm.edit_bones.new("rest")
-    r.head = hub + Vector((0, 0, -0.5))
-    r.tail = hub + Vector((0, 0, -0.35))
-    bpy.ops.object.mode_set(mode="OBJECT")
     root_inv = root.matrix_world.inverted()
+    steer = [float(a) for a in (hands.get("steer") or [])]
+    if not steer:
+        return
+    lo, hi = min(steer), max(steer)
+    # only bake the angles this shot actually reaches (plus neighbours)
+    angles = [a for i, a in enumerate(HAND_ANGLES)
+              if (i + 1 < len(HAND_ANGLES) and HAND_ANGLES[i + 1] > lo) and (i == 0 or HAND_ANGLES[i - 1] < hi)]
     moved = 0
     for o in drivers:
         rel = root_inv @ o.matrix_world
-        vg_h = o.vertex_groups.get("hands") or o.vertex_groups.new(name="hands")
-        vg_r = o.vertex_groups.get("rest") or o.vertex_groups.new(name="rest")
-        for v in o.data.vertices:
-            w = hand_weight(rel @ v.co, hub, axis, rim)
-            if w > 0.001:
-                vg_h.add([v.index], w, "REPLACE")
-                moved += 1
-            vg_r.add([v.index], 1.0 - w, "REPLACE")
-        m = o.modifiers.new("lmu_hands", "ARMATURE")
-        m.object = ao
-        m.use_vertex_groups = True
-    pb = ao.pose.bones["hands"]
-    pb.rotation_mode = "XYZ"
-    steer = hands.get("steer") or []
-    # the bone's Y axis is the column: turning about it turns the hands with the wheel
-    animate(ao, 'pose.bones["hands"].rotation_euler', [[0.0] * len(steer), list(steer), [0.0] * len(steer)], frames)
-    print(f"hands: {moved} driver vertices follow the wheel", flush=True)
+        inv = rel.inverted()
+        me = o.data
+        if me.users > 1:
+            o.data = me = me.copy()
+        rest = [rel @ v.co for v in me.vertices]
+        ws = [arm_weights(p, hub, axis, rim) for p in rest]
+        elbows = [_wrist_elbow(hub, axis, rim, sd)[1] for sd in (1.0, -1.0)]
+        idx = [i for i, p in enumerate(rest)
+               if ws[i][0] + ws[i][1] > 0.001 or min((p - e).length for e in elbows) < 0.25]
+        moved += sum(1 for w in ws if w[0] + w[1] > 0.01)
+        if o.data.shape_keys is None:
+            o.shape_key_add(name="Basis", from_mix=False)
+        for a in angles:
+            sk = o.shape_key_add(name=f"steer_{a:+.2f}", from_mix=False)
+            data = sk.data
+            for i in idx:
+                q = arm_deform(rest[i], ws[i], hub, axis, rim, a)
+                data[i].co = inv @ q
+            sk.slider_min = 0.0
+            sk.slider_max = 1.0
+        # per frame: tent weights between the two neighbouring baked angles
+        keys = o.data.shape_keys
+        grid = [0.0] + angles
+        grid = sorted(grid)
+        chans = {a: [] for a in angles}
+        for s in steer:
+            s = max(grid[0], min(grid[-1], s))
+            for a in angles:
+                chans[a].append(0.0)
+            for j in range(len(grid) - 1):
+                a0, a1 = grid[j], grid[j + 1]
+                if a0 <= s <= a1:
+                    f = (s - a0) / (a1 - a0) if a1 > a0 else 0.0
+                    if a0 != 0.0:
+                        chans[a0][-1] = 1.0 - f
+                    if a1 != 0.0:
+                        chans[a1][-1] = f
+                    break
+        for a in angles:
+            kb = keys.key_blocks[f"steer_{a:+.2f}"]
+            animate(keys, f'key_blocks["{kb.name}"].value', [chans[a]], frames)
+    print(f"hands: {moved} driver vertices follow the wheel ({len(angles)} baked angles)", flush=True)
 
 
 def base_name(name):
@@ -2345,7 +2427,7 @@ def _render_stats(stats):
     """Blender's live render status ("... | Sample 64/185"): print it (at most
     twice a second) so the studio can show sample progress."""
     now = time.time()
-    if now - _LAST_STATS[0] > 0.5 and ("Sample" in stats or "samples" in stats):
+    if stats and now - _LAST_STATS[0] > 0.5 and ("Sample" in stats or "samples" in stats):
         _LAST_STATS[0] = now
         print(stats, flush=True)
 
