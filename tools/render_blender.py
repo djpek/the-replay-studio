@@ -1725,6 +1725,33 @@ def cockpit_lights(scene, root, car):
         hub = cv(car["hands"]["hub"]) if car.get("hands") else Vector((0.0, -0.4, 0.75))
         so.location = hub + Vector((0.0, 0.0, 0.33))   # area lights shine down (-Z) by default
         print(f"car {car['id']}: {min(3, len(lights))} cockpit light(s) + roof strip, night {night:.2f}", flush=True)
+    # team-specific accent lighting seen in real night onboards (not in the
+    # game's light blocks): the McLaren GT3 runs green LEDs low in the cabin
+    # alongside the purple UV
+    hub = cv(car["hands"]["hub"]) if car.get("hands") else Vector((0.0, -0.4, 0.75))
+    for pat, color, offs, energy in ACCENT_LIGHTS:
+        if not re.search(pat, car.get("model") or "", re.I):
+            continue
+        for j, off in enumerate(offs):
+            ad = bpy.data.lights.new(f"accent_{car['id']}_{j}", "POINT")
+            ad.color = color
+            ad.energy = energy * night
+            ad.shadow_soft_size = 0.12
+            if hasattr(ad, "use_custom_distance"):
+                ad.use_custom_distance = True
+                ad.cutoff_distance = 1.2
+            ao = bpy.data.objects.new(ad.name, ad)
+            scene.collection.objects.link(ao)
+            ao.parent = root
+            ao.location = hub + Vector(off)
+        print(f"car {car['id']}: {len(offs)} accent light(s)", flush=True)
+
+
+# (model path pattern, colour, offsets from the wheel hub in Blender car
+# space: +Y is towards the driver, -Z down, energy W at full night)
+ACCENT_LIGHTS = [
+    (r"720S|MCLAREN", (0.2, 1.0, 0.35), [(0.28, 0.25, -0.42), (-0.28, 0.25, -0.42)], 0.9),
+]
 
 
 _GLOW_RE = re.compile(r"(_EM$|_EM_|_EM\.|PLASTEM|EMISSIVE|BACKLIGHT)", re.I)
