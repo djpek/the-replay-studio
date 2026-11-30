@@ -48,6 +48,9 @@ pub struct ExportSettings {
     pub sun_exposure: f32,
     /// Only cars that come within this distance of the camera are exported.
     pub car_radius: f32,
+    /// Wind noise on the camera mic (grows with the camera's speed), and its level.
+    pub wind_noise: bool,
+    pub wind_level: f32,
     /// Hide the generated track / track model (cars only, e.g. for testing).
     pub preview_frames: bool,
     /// Photos keep their own settings, separate from videos.
@@ -132,6 +135,8 @@ impl Default for ExportSettings {
             exposure: 0.0,
             sun_exposure: 9.5,
             car_radius: 250.0,
+            wind_noise: false,
+            wind_level: 1.0,
             preview_frames: false,
             photo: PhotoSettings::default(),
             photo_tab: false,
@@ -257,6 +262,8 @@ struct Shot<'a> {
     focus_distance: f32,
     exposure: f32,
     sun_exposure: f32,
+    /// wind noise level for the audio (0 = off)
+    wind_noise: f32,
     preview: bool,
     out_dir: String,
     frame_count: usize,
@@ -502,6 +509,7 @@ pub fn export_and_render(
         aperture_fstop: settings.aperture_fstop,
         exposure: settings.exposure,
         sun_exposure: settings.sun_exposure,
+        wind_noise: if settings.wind_noise { settings.wind_level } else { 0.0 },
         autofocus: settings.autofocus,
         focus_distance: settings.focus_distance,
         preview: settings.preview_frames,

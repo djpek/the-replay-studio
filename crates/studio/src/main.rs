@@ -2896,6 +2896,16 @@ fn path_panel(
             ui.label("Cars within");
             ui.add(egui::Slider::new(&mut settings.car_radius, 100.0..=3000.0).suffix(" m"));
             ui.end_row();
+            ui.label("Wind noise");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.wind_noise, "")
+                    .on_hover_text("Wind on the camera's mic, growing with the camera's speed: best on relative, orbit and onboard cameras");
+                ui.add_enabled(
+                    settings.wind_noise,
+                    egui::Slider::new(&mut settings.wind_level, 0.1..=3.0).step_by(0.05).suffix("×"),
+                );
+            });
+            ui.end_row();
         });
         if let Some((t0, t1)) = cam_path.span() {
             let frames = ((t1 - t0) * settings.fps as f32).ceil() as u32 + 1;

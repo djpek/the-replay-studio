@@ -404,6 +404,46 @@ def kerb_points(shot):
         return None
 
 
+def wind_noise(cam, fps, n, level, ref_rms):
+    """Wind on the camera's microphone: filtered noise with gusts and a low
+    buffet, growing with the square of the camera's speed through the air
+    (a camera on the car hears the car's speed, a parked TV camera nothing).
+    Stereo (two noise streams). ref_rms: the engine mix's loudness."""
+    from scipy.signal import butter, lfilter
+    rng = np.random.default_rng(1234)
+    nf = len(cam)
+    v = np.zeros(nf)
+    if nf > 1:
+        step = np.linalg.norm(np.diff(cam, axis=0), axis=1) * fps
+        step[step > 120.0] = 0.0  # cuts between cameras, not motion
+        v[1:] = step
+        v[0] = v[1]
+    k = max(1, int(fps * 0.25))
+    v = np.convolve(v, np.ones(k) / k, mode="same")  # ease in/out
+    t = np.arange(n) / SR
+    vs = np.interp(t, np.arange(nf) / fps, v)
+    amp = np.clip((vs / 70.0) ** 2, 0, 2.5)
+    bright = np.clip(vs / 80.0, 0, 1.2)
+    # slow gusts (0.2 - 2 Hz) from smoothed noise
+    g = rng.standard_normal(n // 2400 + 4)
+    gust = np.interp(t, np.linspace(0, t[-1] if n > 1 else 1, len(g)), g)
+    gust = 1.0 + 0.35 * np.convolve(gust, np.ones(4800) / 4800, mode="same") * 3
+    out = []
+    for ch in range(2):
+        w = rng.standard_normal(n).astype(np.float32)
+        b, a = butter(2, 90 / (SR / 2), "low")
+        low = lfilter(b, a, w) * 6.0           # buffeting rumble
+        b, a = butter(2, [250 / (SR / 2), 1400 / (SR / 2)], "band")
+        mid = lfilter(b, a, w) * 2.2           # roar
+        b, a = butter(2, [1500 / (SR / 2), 6000 / (SR / 2)], "band")
+        hi = lfilter(b, a, w) * 0.9            # hiss at speed
+        sig = low + mid * (0.4 + 0.6 * bright) + hi * bright ** 2
+        sig = sig / (np.sqrt(np.mean(sig ** 2)) + 1e-9)
+        out.append(sig * amp * gust)
+    wind = np.stack(out, axis=1).astype(np.float32)
+    return wind * (ref_rms * 0.9 * level)
+
+
 def main():
     shot_path, out_path = sys.argv[1], sys.argv[2]
     shot = json.load(open(shot_path))
@@ -509,6 +549,11 @@ def main():
         R += mono * gain * np.sqrt(0.5 * (1 + pan)).astype(np.float32)
         used += 1
     mix = reverb(np.stack([L, R], axis=1))
+    level = float(shot.get("wind_noise", 0.0) or 0.0)
+    if level > 0:
+        ref = float(np.sqrt(np.mean(mix ** 2))) or 0.05
+        mix = mix + wind_noise(cam, fps, len(mix), level, ref)
+        print(f"  wind noise x{level:.2f}")
     peak = np.abs(mix).max()
     if peak > 0:
         mix = mix / peak * 0.89
