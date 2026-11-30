@@ -19,6 +19,7 @@ mod live_audio;
 mod conditions;
 mod standins;
 mod dash_hud;
+mod trackmap;
 mod export;
 mod ground;
 mod path;
@@ -206,6 +207,8 @@ fn main() {
         .init_resource::<conditions::Conditions>()
         .insert_resource(standins::Standins::load())
         .insert_resource(dash_hud::Hud::load())
+        .init_resource::<trackmap::TrackMap>()
+        .add_systems(PostUpdate, trackmap::trackmap_system)
         .add_systems(Update, dash_hud::hud_system)
         .add_systems(PostUpdate, standins::apply_standins)
         .add_systems(Update, conditions::apply_conditions.after(load_pending))

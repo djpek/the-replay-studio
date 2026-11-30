@@ -439,7 +439,178 @@ pub fn values(
         m.insert(tp, (format!("{:.2}", bar), white));
         m.insert(tpk, (format!("{:.0}", bar * 100.0), white));
     }
+    apply_telemetry(&mut m, car, t);
     Some(Values(m))
+}
+
+
+// ------------------------------------------------------------------ telemetry
+
+/// LMU's own telemetry of the player's car (tools/telemetry.py), on the
+/// replay's session clock. When present it replaces the estimates for that car.
+pub struct Telem {
+    pub car: u8,
+    t: Vec<f32>,
+    ch: HashMap<String, Vec<serde_json::Value>>,
+    rev: f32,
+}
+
+static TELEM: std::sync::Mutex<Option<Telem>> = std::sync::Mutex::new(None);
+
+/// (car, session time) where the player's lap distance wraps: start/finish.
+pub fn telemetry_sf_time() -> Option<(u8, f32)> {
+    let g = TELEM.lock().ok()?;
+    let tel = g.as_ref()?;
+    let ld = tel.ch.get("lapdist")?;
+    for i in 1..ld.len() {
+        let (a, b) = (ld[i - 1].as_f64()?, ld[i].as_f64()?);
+        if a > 500.0 && b < a - 500.0 {
+            return Some((tel.car, tel.t[i]));
+        }
+    }
+    None
+}
+
+pub fn telemetry_car() -> Option<u8> {
+    TELEM.lock().ok().and_then(|g| g.as_ref().map(|t| t.car))
+}
+
+fn telem_file(replay_path: &std::path::Path) -> std::path::PathBuf {
+    let stem = replay_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/telemetry/{stem}.json"))
+}
+
+/// Import (if needed) and load the telemetry for this replay, in the background.
+pub fn start_telemetry(replay_path: std::path::PathBuf, drivers: Vec<(u8, String)>) {
+    if let Ok(mut g) = TELEM.lock() {
+        *g = None;
+    }
+    std::thread::spawn(move || {
+        let file = telem_file(&replay_path);
+        if !file.exists() {
+            let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/telemetry.py");
+            let _ = std::process::Command::new("python3").arg(tool).arg(&replay_path).output();
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            info!("telemetry: none for this replay");
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+        let who = v["driver"].as_str().unwrap_or("").split('#').next().unwrap_or("").trim().to_lowercase();
+        let Some(car) = drivers
+            .iter()
+            .find(|(_, n)| {
+                let n = n.split('#').next().unwrap_or("").trim().to_lowercase();
+                !who.is_empty() && !n.is_empty() && (n == who || n.contains(&who) || who.contains(&n))
+            })
+            .map(|d| d.0)
+        else {
+            info!("telemetry: driver {who:?} not in this replay");
+            return;
+        };
+        let t: Vec<f32> = v["t"].as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect()).unwrap_or_default();
+        let mut ch = HashMap::new();
+        if let Some(o) = v.as_object() {
+            for (k, val) in o {
+                if let Some(a) = val.as_array() {
+                    if a.len() == t.len() && k != "t" {
+                        ch.insert(k.clone(), a.clone());
+                    }
+                }
+            }
+        }
+        let rev = v["rev_limit"].as_f64().unwrap_or(0.0) as f32;
+        info!("telemetry: {} channels for car {car} ({})", ch.len(), v["file"].as_str().unwrap_or(""));
+        if let Ok(mut g) = TELEM.lock() {
+            *g = Some(Telem { car, t, ch, rev });
+        }
+    });
+}
+
+const WHEELS: [[&str; 4]; 4] = [
+    ["tyre_fl", "tp_fl", "tpk_fl", "bt_fl"],
+    ["tyre_fr", "tp_fr", "tpk_fr", "bt_fr"],
+    ["tyre_rl", "tp_rl", "tpk_rl", "bt_rl"],
+    ["tyre_rr", "tp_rr", "tpk_rr", "bt_rr"],
+];
+
+fn apply_telemetry(m: &mut HashMap<&'static str, (String, [u8; 3])>, car: u8, t: f32) {
+    let Ok(g) = TELEM.lock() else { return };
+    let Some(tel) = g.as_ref().filter(|x| x.car == car) else { return };
+    if tel.t.is_empty() || t < tel.t[0] || t > tel.t[tel.t.len() - 1] {
+        return;
+    }
+    let i = tel.t.partition_point(|x| *x <= t).saturating_sub(1).min(tel.t.len() - 1);
+    let f = |k: &str| tel.ch.get(k).and_then(|a| a[i].as_f64()).map(|x| x as f32);
+    let w = |k: &str, j: usize| {
+        tel.ch.get(k).and_then(|a| a[i].as_array().and_then(|x| x.get(j)).and_then(|x| x.as_f64())).map(|x| x as f32)
+    };
+    let white = [242, 242, 242];
+    let num = |m: &mut HashMap<&'static str, (String, [u8; 3])>, k: &'static str, v: f32| {
+        m.insert(k, (format!("{v:.4}"), [0, 0, 0]));
+    };
+    if let Some(g) = f("gear") {
+        let s = match g.round() as i32 {
+            0 => "N".to_string(),
+            x if x < 0 => "R".to_string(),
+            x => x.to_string(),
+        };
+        m.insert("gear", (s, [255, 255, 255]));
+    }
+    if let Some(r) = f("rpm") {
+        m.insert("rpm", (format!("{:.0}", (r / 10.0).round() * 10.0), white));
+        if tel.rev > 0.0 {
+            num(m, "#rpm", (r / tel.rev).clamp(0.0, 1.0));
+        }
+    }
+    if let Some(v) = f("speed") {
+        m.insert("speed", (format!("{:.0}", v.max(0.0)), white));
+    }
+    if let Some(v) = f("throttle") {
+        num(m, "#thr", (v / 100.0).clamp(0.0, 1.0));
+    }
+    if let Some(v) = f("brake") {
+        num(m, "#brk", (v / 100.0).clamp(0.0, 1.0));
+    }
+    for (k, name) in [("tc", "tc"), ("abs", "abs"), ("map", "map")] {
+        if let Some(v) = f(k) {
+            m.insert(name, (format!("{v:.0}"), white));
+        }
+    }
+    if let Some(v) = f("bias_rear") {
+        m.insert("bias", (format!("{:.1}", (1.0 - v) * 100.0), white));
+    }
+    if let Some(v) = f("fuel") {
+        m.insert("fuel", (format!("{v:.1}"), white));
+    }
+    if let Some(v) = f("ve") {
+        m.insert("ve", (format!("{v:.1}%"), white));
+        m.insert("ve_n", (format!("{v:.1}"), white));
+        num(m, "#ve", (v / 100.0).clamp(0.0, 1.0));
+    }
+    if let Some(v) = f("soc").filter(|v| *v > 0.0) {
+        let pct = if v <= 1.0 { v * 100.0 } else { v };
+        m.insert("soc", (format!("{pct:.0}"), white));
+        num(m, "#soc", pct / 100.0);
+    }
+    if let Some(v) = f("water") {
+        m.insert("water", (format!("{v:.0}"), white));
+    }
+    if let Some(v) = f("oil") {
+        m.insert("oil", (format!("{v:.0}"), white));
+    }
+    for (j, keys) in WHEELS.iter().enumerate() {
+        if let Some(v) = w("tyre", j) {
+            m.insert(keys[0], (format!("{v:.0}"), tyre_col(v)));
+        }
+        if let Some(v) = w("tp", j) {
+            m.insert(keys[1], (format!("{:.2}", v / 100.0), white));
+            m.insert(keys[2], (format!("{v:.0}"), white));
+        }
+        if let Some(v) = w("bt", j) {
+            m.insert(keys[3], (format!("{v:.0}"), white));
+        }
+    }
 }
 
 // ------------------------------------------------------------------ drawing
@@ -720,6 +891,10 @@ pub fn hud_system(
         hud.stats_for = l.name.clone();
         let (center, lap) = l.track.as_ref().map_or((vec![], 100.0), |t| (t.center.clone(), t.lap_time));
         hud.stats = build_stats(&l.replay, &l.odo, &center, lap);
+        start_telemetry(
+            l.path.clone(),
+            l.replay.drivers.iter().map(|d| (d.id, d.name.clone())).collect(),
+        );
         hud.targets.clear();
         hud.pending.clear();
         hud.searched_ok = false;

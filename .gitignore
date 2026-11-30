@@ -9,3 +9,4 @@
 /cache
 /Replays
 __pycache__/
+models/telemetry/

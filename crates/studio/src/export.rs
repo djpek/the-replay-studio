@@ -292,6 +292,9 @@ struct Shot<'a> {
     cars: &'a [ShotCar],
     /// Photo mode: render only this frame (1-based) to photo.png.
     still_frame: Option<usize>,
+    /// cockpit track-map sticker for this track (trackmap.rs)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trackmap: Option<String>,
 }
 
 /// Everything the export needs from the app, gathered by the caller.
@@ -572,6 +575,10 @@ pub fn export_and_render(
         camera,
         cars: &cars,
         still_frame: photo.then_some(2),
+        trackmap: {
+            let p = input.repo.join("models/lmu/trackmaps").join(format!("{stem}.png"));
+            p.exists().then(|| p.to_string_lossy().into_owned())
+        },
     };
     let shot_path = out_dir.join("shot.json");
     let text = serde_json::to_string(&shot).map_err(|e| e.to_string())?;

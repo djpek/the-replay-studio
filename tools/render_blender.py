@@ -1472,6 +1472,28 @@ def button_glow(objs):
         print(f"button glow: {len(done)} materials (night {night:.2f})", flush=True)
 
 
+def apply_trackmap(objs, path):
+    """The cockpit track-map sticker (WCSWHEEL): this track instead of the
+    placeholder map baked into the models."""
+    img = bpy.data.images.get("lmu_trackmap") or bpy.data.images.load(path)
+    img.name = "lmu_trackmap"
+    n = 0
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or base_name(m.name) != "WCSWHEEL" or not m.use_nodes:
+                continue
+            bs = principled(m)
+            if bs is None or not bs.inputs["Base Color"].is_linked:
+                continue
+            node = bs.inputs["Base Color"].links[0].from_node
+            if node.type == "TEX_IMAGE":
+                node.image = img
+                n += 1
+    if n:
+        print(f"track map: {n} sticker(s)", flush=True)
+
+
 def apply_plate(objs, plate):
     """Player liveries: swap the placeholder "397" number plate for the entry's number."""
     img = None
@@ -1788,6 +1810,8 @@ def build(shot):
             try:
                 standin_materials(copied)
                 button_glow(copied)
+                if shot.get("trackmap"):
+                    apply_trackmap(copied, shot["trackmap"])
                 cockpit_lights(scene, root, car)
             except Exception as e:  # never let materials break a render
                 print(f"standins failed: {e}", flush=True)
