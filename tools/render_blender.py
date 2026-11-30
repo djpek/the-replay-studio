@@ -1339,10 +1339,29 @@ def apply_dash(objs, car, out_dir, frames_n):
         return
     img = bpy.data.images.load(os.path.join(d, "0001.png"))
     img.source = "SEQUENCE"
+    repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    hide = set(json.load(open(os.path.join(repo, "tools", "dash_layouts.json")))[dash["key"]].get("hide", []))
+    clear = None
     done = 0
     for o in objs:
         for slot in getattr(o, "material_slots", []):
             m = slot.material
+            if m and base_name(m.name) in hide:
+                # overlay layer on the same surface (flags / bg): fully transparent
+                if clear is None:
+                    clear = bpy.data.materials.new("DASH_HIDDEN_LAYER")
+                    clear.use_nodes = True
+                    cn = clear.node_tree
+                    for x in list(cn.nodes):
+                        cn.nodes.remove(x)
+                    out = cn.nodes.new("ShaderNodeOutputMaterial")
+                    tr = cn.nodes.new("ShaderNodeBsdfTransparent")
+                    cn.links.new(tr.outputs[0], out.inputs["Surface"])
+                    set_blend(clear, "BLEND")
+                    if hasattr(clear, "shadow_method"):
+                        clear.shadow_method = "NONE"
+                slot.material = clear
+                continue
             if not m or base_name(m.name) != dash["key"] or not m.use_nodes:
                 continue
             if not m.name.startswith("DASHLIVE_"):
@@ -1599,6 +1618,23 @@ def build(shot):
             body.material_slots[0].link = "OBJECT"
             body.material_slots[0].material = mat
 
+        # Cars carry a detailed interior (COCKPIT) and a low-detail copy
+        # (COCKPIT_OUT) in the same place; the game shows one at a time, so
+        # rendering both makes the dashboards clip through each other.
+        try:
+            subtree = [o for o in bpy.data.objects if descends(o, root)]
+            names = {base_name(o.name).upper() for o in subtree}
+            if "COCKPIT" in names:
+                lows = [o for o in subtree if base_name(o.name).upper() == "COCKPIT_OUT"]
+                n_low = 0
+                for lo in lows:
+                    for o in [lo] + descendants(lo):
+                        o.hide_render = True
+                        n_low += 1
+                if n_low:
+                    print(f"car {car['id']}: low-detail interior hidden ({n_low} objects)", flush=True)
+        except Exception as e:
+            print(f"interior swap failed: {e}", flush=True)
         # Cockpit shots: hide this car's helmet while the camera sits in it.
         hh = car.get("hide_helmet") or []
         if hh:
@@ -1747,9 +1783,9 @@ def build(shot):
     else:
         focus = [max(0.1, float(shot.get("focus_distance", 30.0)))] * len(cl)
     if onboard:
-        # hyperfocal distance (f^2 / (N c), c = 0.03 mm): dash to horizon in focus
-        N = cam_data.dof.aperture_fstop
-        focus = [max(0.5, (L * L) / (N * 0.03) / 1000.0) for L in lens]
+        # the dash is ~0.7 m away: no aperture keeps it and the road sharp, and
+        # the game's onboards have no depth of field either
+        cam_data.dof.use_dof = False
     animate(cam_data, "dof.focus_distance", [focus], frames)
 
     # Sun + sky.

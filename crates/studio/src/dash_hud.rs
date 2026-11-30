@@ -48,6 +48,9 @@ fn centre() -> String {
 #[derive(serde::Deserialize, Clone)]
 pub struct Layout {
     pub fields: Vec<Field>,
+    /// overlay screen materials on the same surface to switch off
+    #[serde(default)]
+    pub hide: Vec<String>,
 }
 
 pub fn layouts() -> HashMap<String, Layout> {
@@ -592,6 +595,16 @@ pub fn hud_system(
         });
         for e in &ents {
             commands.entity(*e).insert(MeshMaterial3d(mat.clone()));
+        }
+        // overlay layers (flags / bg) stacked on the screen: hide them
+        if let (Some(lay), Some((root, _))) = (hud.layouts.get(&key), cars.iter().find(|(_, c)| c.0 == car)) {
+            for e in children.iter_descendants(root) {
+                if let Ok((_, name)) = named.get(e) {
+                    if lay.hide.iter().any(|h| h == base(&name.0)) {
+                        commands.entity(e).insert(Visibility::Hidden);
+                    }
+                }
+            }
         }
         info!("dash: {} on {} mesh(es), {}x{}", key, ents.len(), w, h);
         hud.target = Some(Target { image, layout: key, bg, size: (w, h) });
