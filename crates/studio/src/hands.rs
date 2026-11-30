@@ -31,6 +31,82 @@ pub fn hand_weight(p: Vec3, hub: Vec3, axis: Vec3, rim: f32) -> f32 {
     (w_along * w_rad).clamp(0.0, 1.0)
 }
 
+/// Arm model: the hands hold the rim at ~9 and 3 and turn with the wheel; the
+/// forearms swing from a fixed elbow to keep reaching the wrist (they don't
+/// roll with the wheel), so the bend happens at the wrist like a real driver.
+/// Per vertex: (hand share, forearm share, side +1 left / -1 right).
+pub fn arm_weights(p: Vec3, hub: Vec3, axis: Vec3, rim: f32) -> (f32, f32, f32) {
+    let total = hand_weight(p, hub, axis, rim);
+    let d = p - hub;
+    if total <= 0.001 {
+        // outside the hand / forearm zone: only the elbow field can move it
+        return (0.0, 0.0, if d.dot(lateral(axis)) >= 0.0 { 1.0 } else { -1.0 });
+    }
+    let along = d.dot(axis);
+    let back = (-along).max(0.0);
+    // gloves sit within ~7 cm behind the rim; the wrist bend is 6-12 cm back
+    let hand = 1.0 - smooth(0.06, 0.12, back);
+    let lat = lateral(axis);
+    let x = d.dot(lat);
+    let side = if x >= 0.0 { 1.0 } else { -1.0 };
+    // near the column's centre line a vertex can't tell which arm it's on:
+    // leave it still rather than tear it across
+    let total = total * smooth(0.03, 0.09, x.abs());
+    (total * hand, total * (1.0 - hand), side)
+}
+
+/// Car-left direction across the column.
+pub fn lateral(axis: Vec3) -> Vec3 {
+    let l = Vec3::Y.cross(axis);
+    if l.length_squared() < 1e-6 { Vec3::X } else { l.normalize() }
+}
+
+/// Rest wrist and elbow for one side (car space).
+pub fn wrist_elbow(hub: Vec3, axis: Vec3, rim: f32, side: f32) -> (Vec3, Vec3) {
+    let lat = lateral(axis) * side;
+    let up = axis.cross(lateral(axis)).normalize_or(Vec3::Y);
+    let wrist = hub + lat * rim - axis * 0.05;
+    let elbow = wrist - axis * 0.30 + lat * 0.10 - up * 0.10;
+    (wrist, elbow)
+}
+
+/// Where a rest point moves with the wheel at `angle`.
+pub fn arm_deform(p: Vec3, w: (f32, f32, f32), hub: Vec3, axis: Vec3, rim: f32, angle: f32) -> Vec3 {
+    let (wh, wf, side) = w;
+    if side == 0.0 {
+        return p;
+    }
+    // past ~100 degrees drivers let the rim slide through their hands
+    let turn = Quat::from_axis_angle(axis, angle.clamp(-1.75, 1.75));
+    let hand_p = hub + turn * (p - hub);
+    let (w0, e) = wrist_elbow(hub, axis, rim, side);
+    let w1 = hub + turn * (w0 - hub);
+    // the elbow isn't fixed: it follows the hand part of the way and flares
+    // out as the hand climbs the rim (the shoulder does the rest)
+    let up = axis.cross(lateral(axis)).normalize_or(Vec3::Y);
+    let disp = w1 - w0;
+    let e1 = e + disp * 0.72 + lateral(axis) * side * disp.dot(up).max(0.0) * 0.25 - axis * disp.dot(up).max(0.0) * 0.15;
+    let aim = Quat::from_rotation_arc((w0 - e).normalize_or(axis), (w1 - e1).normalize_or(axis));
+    let stretch = (w1 - e1).length() / (w0 - e).length().max(1e-3);
+    let rel = p - e;
+    // forearm: aimed from the elbow, stretched a touch so it stays on the wrist
+    let t = (rel.dot((w0 - e).normalize_or(axis)) / (w0 - e).length().max(1e-3)).clamp(0.0, 1.0);
+    // the forearm swings rigidly from the elbow; at the elbow itself it stays put
+    let fore_p = e1 + aim * rel * (1.0 + (stretch - 1.0) * t).clamp(0.85, 1.2);
+    let wf = wf * smooth(0.08, 0.45, t);
+    let total = wh + wf;
+    // elbow and lower upper arm ride along with the moving elbow (outboard
+    // of the torso only, so the ribs stay put)
+    let near_elbow = 1.0 - smooth(0.06, 0.24, (p - e).length());
+    let outboard = smooth(rim * 0.55, rim * 0.85, (p - hub).dot(lateral(axis)) * side);
+    let elbow_shift = (e1 - e) * near_elbow * outboard * (1.0 - total.min(1.0));
+    if total <= 0.001 {
+        return p + elbow_shift;
+    }
+    let mixed = fore_p.lerp(hand_p, wh / total);
+    p.lerp(mixed, total.min(1.0)) + elbow_shift
+}
+
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -43,7 +119,7 @@ struct Deform {
     to_car: Mat4,
     rest: Vec<Vec3>,
     rest_n: Vec<Vec3>,
-    w: Vec<f32>,
+    w: Vec<(f32, f32, f32)>,
     hub: Vec3,
     axis: Vec3,
     last: f32,
@@ -109,8 +185,9 @@ pub fn animate_hands(
                     };
                     let hub = wheel.car_pos;
                     let axis = wheel.axis.normalize_or(Vec3::Z);
-                    let w: Vec<f32> = pos.iter().map(|p| hand_weight(*p, hub, axis, 0.16)).collect();
-                    let moving = w.iter().filter(|x| **x > 0.01).count();
+                    let w: Vec<(f32, f32, f32)> = pos.iter().map(|p| arm_weights(*p, hub, axis, 0.16)).collect();
+                    let moving = w.iter().filter(|x| x.0 + x.1 > 0.01).count();
+                    // (the elbow field also moves a few vertices outside this count)
                     info!("hands: car {car_e:?} {moving}/{} driver vertices follow the wheel", pos.len());
                     if moving == 0 {
                         return None;
@@ -130,9 +207,11 @@ pub fn animate_hands(
                 let mut n_out = Vec::with_capacity(df.rest.len());
                 for i in 0..df.rest.len() {
                     let w = df.w[i];
-                    let (p, n) = if w > 0.001 {
-                        let q = Quat::from_axis_angle(df.axis, angle * w);
-                        (df.hub + q * (df.rest[i] - df.hub), q * df.rest_n[i])
+                    let (p, n) = if w.2 != 0.0 {
+                        let p = arm_deform(df.rest[i], w, df.hub, df.axis, 0.16, angle);
+                        // normals: turn with the wheel by the hand share (close enough)
+                        let q = Quat::from_axis_angle(df.axis, angle * w.0);
+                        (p, q * df.rest_n[i])
                     } else {
                         (df.rest[i], df.rest_n[i])
                     };
