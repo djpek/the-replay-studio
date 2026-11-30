@@ -691,10 +691,37 @@ fn launch_blender(
             }
             if finished {
                 let ok = matches!(child.try_wait(), Ok(Some(st)) if st.success());
+                // cancelled: make a video of the frames finished so far
+                let partial = state.lock().unwrap().cancel && !frames_dir.with_file_name("photo.png").exists();
+                let mut partial_video = None;
+                if partial {
+                    state.lock().unwrap().stage = "making a video of the frames done".into();
+                    let script = frames_dir
+                        .parent()
+                        .and_then(|d| d.parent())
+                        .and_then(|d| d.parent())
+                        .map(|repo| repo.join("tools/partial_video.py"));
+                    if let (Some(script), Some(dir)) = (script, frames_dir.parent()) {
+                        if let Ok(o) = std::process::Command::new("python3").arg(&script).arg(dir).output() {
+                            let text = String::from_utf8_lossy(&o.stdout);
+                            partial_video = text
+                                .lines()
+                                .find_map(|l| l.strip_prefix("STUDIO_VIDEO "))
+                                .map(|p| PathBuf::from(p.trim()));
+                        }
+                    }
+                }
                 let mut s = state.lock().unwrap();
                 s.running = false;
                 if s.cancel {
-                    s.stage = "cancelled".into();
+                    s.stage = if partial_video.is_some() {
+                        "cancelled: video of the frames done".into()
+                    } else {
+                        "cancelled".into()
+                    };
+                    if partial_video.is_some() {
+                        s.video = partial_video;
+                    }
                     s.error = None;
                 } else if ok && s.error.is_none() {
                     s.stage = "done".into();
