@@ -531,9 +531,10 @@ MIC_EQ = [("lowshelf", 140.0, 19.0, 0.7), ("peak", 50.0, 6.0, 0.8), ("peak", 190
           ("low", 11000.0, 0.0, 0.6)]
 
 
-# the game's cockpit recording already has the boom: lighter low end, duller top
-MIC_EQ_COCKPIT = [("lowshelf", 140.0, 12.0, 0.7), ("peak", 200.0, 9.0, 0.8), ("peak", 400.0, 2.0, 1.0),
-                  ("highshelf", 2500.0, -3.0, 0.7), ("low", 7500.0, 0.0, 0.6)]
+# the game's cockpit recording already has the boom; matched to real 720S
+# onboard (IMSA Road Atlanta 2026): tight low end, punchy 120-250 Hz
+MIC_EQ_COCKPIT = [("lowshelf", 115.0, -15.0, 0.7), ("peak", 190.0, 7.0, 0.9),
+                  ("low", 7500.0, 0.0, 0.6)]
 
 
 def onboard_mic(mix, speed, cockpit=False):
@@ -547,7 +548,7 @@ def onboard_mic(mix, speed, cockpit=False):
     rum = rng.standard_normal(len(out))
     b, a = _biquad("low", 160.0, q=0.8)
     rum = lfilter(b, a, lfilter(b, a, rum))
-    rum *= ref * 0.18 / (np.sqrt(np.mean(rum ** 2)) + 1e-9) * np.clip(speed / 70.0, 0.1, 1.3)
+    rum *= ref * (0.06 if cockpit else 0.18) / (np.sqrt(np.mean(rum ** 2)) + 1e-9) * np.clip(speed / 70.0, 0.1, 1.3)
     out = out + rum[:, None]
     for kind, f0, g, q in (MIC_EQ_COCKPIT if cockpit else MIC_EQ):
         b, a = _biquad(kind, f0, g, q)
