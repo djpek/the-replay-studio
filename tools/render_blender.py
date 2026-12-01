@@ -968,6 +968,17 @@ def setup_world(scene, d):
         src = bg.inputs["Color"].links[0].from_socket
         wn.links.new(src, grey.inputs["Color"])
         wn.links.new(grey.outputs["Color"], bg.inputs["Color"])
+    rain = float(scene.get("lmu_rain", 0.0) or 0.0)
+    if rain > 0.02:
+        # rain: an even, heavy overcast (no blue, no bright sun patch); the
+        # zenith a little darker than the horizon
+        src = bg.inputs["Color"].links[0].from_socket
+        flat = wn.nodes.new("ShaderNodeMixRGB")
+        flat.inputs["Fac"].default_value = min(0.92, 0.5 + rain)
+        g = 0.55 * (0.15 + 0.85 * day)
+        flat.inputs["Color2"].default_value = (g, g * 1.02, g * 1.05, 1.0)
+        wn.links.new(src, flat.inputs["Color1"])
+        wn.links.new(flat.outputs["Color"], bg.inputs["Color"])
     bg.inputs["Strength"].default_value = base * (0.15 + 0.85 * day) * (1.0 - 0.45 * clouds) + 0.02 * (1 - day)
 
 
@@ -996,6 +1007,7 @@ DRV_VAR = re.compile(r'\["(\w+)"\]')
 
 
 RAIN_LEVEL = 0.0
+WETNESS = 0.0
 DAYLIGHT = 1.0
 
 
@@ -1014,7 +1026,10 @@ def light_scale(prop, is_lamp, mat=""):
     # the light units themselves (LED strips, projector clusters): light up whole
     if prop == "headlights":
         return 2.5 + 3.5 * night
-    if prop in ("brakelights", "rainlight"):
+    if prop == "rainlight":
+        # a bright LED that cuts through spray in daylight
+        return 4.0 + 1.0 * night
+    if prop == "brakelights":
         return 1.5 + 1.0 * night
     return 1.0
 
@@ -1254,7 +1269,56 @@ def wet_track(objs, rain):
     print(f"wet track: {len(done)} road materials", flush=True)
 
 
-SPRAY_DENSITY = float(os.environ.get("LMU_SPRAY", "2.5"))
+SPRAY_DENSITY = float(os.environ.get("LMU_SPRAY", "1.8"))
+
+
+TRACK_LIGHT_W = float(os.environ.get("LMU_TRACK_LIGHT_W", "700"))
+TRACK_LIGHT_MAX = int(os.environ.get("LMU_TRACK_LIGHT_MAX", "64"))
+
+
+def add_track_lights(scene, shot, day, overcast):
+    """The track's own floodlights / street lights (layout .scn Light= blocks,
+    tools/track_lights.py) as point lights, on at dusk, at night and under a
+    dark rain sky. Shadows only for the lamps near the camera (cost)."""
+    # floodlights are a dusk / night thing; dozens of extra lamps in a daytime
+    # rain shot only cost GPU memory (they maxed an 8 GB card)
+    on = 1.0 - day
+    if on < 0.15:
+        return
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "track_lights.json")
+    try:
+        table = json.load(open(path))
+    except OSError:
+        return
+    lights = table.get(shot.get("track_name", ""))
+    if not lights:
+        return
+    cams = [cv(c[0:3]) for c in shot["camera"][:: max(1, len(shot["camera"]) // 8)]]
+    coll = bpy.data.collections.new("track_lights")
+    scene.collection.children.link(coll)
+    near = 0
+    placed = []
+    for i, (x, y, z, rng, inten, r, g, b) in enumerate(lights):
+        p = cv((x, y, -z))
+        dmin = min((p - c).length for c in cams)
+        if dmin <= 900.0:
+            placed.append((dmin, i, p, rng, inten, r, g, b))
+    placed.sort(key=lambda t: t[0])
+    for rank, (dmin, i, p, rng, inten, r, g, b) in enumerate(placed[:TRACK_LIGHT_MAX]):
+        ld = bpy.data.lights.new(f"tl_{i}", "POINT")
+        ld.color = (r / 255.0, g / 255.0, b / 255.0)
+        ld.energy = TRACK_LIGHT_W * inten * on
+        ld.shadow_soft_size = 0.4
+        close = rank < 4 and dmin < 150.0
+        ld.use_shadow = close
+        near += close
+        if hasattr(ld, "use_custom_distance"):
+            ld.use_custom_distance = True
+            ld.cutoff_distance = max(30.0, rng * 1.6)
+        ob = bpy.data.objects.new(ld.name, ld)
+        coll.objects.link(ob)
+        ob.location = p
+    print(f"track lights: {len(coll.objects)} on ({near} with shadows), level {on:.2f}", flush=True)
 
 
 def add_spray(scene, shot, rain, car_paths, frames):
@@ -1399,10 +1463,12 @@ def add_rain(scene, shot, rain):
         nt.nodes.remove(x)
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     tr = nt.nodes.new("ShaderNodeBsdfTransparent")
-    gl = nt.nodes.new("ShaderNodeBsdfGlass")
-    gl.inputs["Roughness"].default_value = 0.1
+    # drops catch the grey sky light: faint pale streaks (glass refracted
+    # the dark road and drew black lines in EEVEE)
+    gl = nt.nodes.new("ShaderNodeBsdfDiffuse")
+    gl.inputs["Color"].default_value = (0.85, 0.87, 0.9, 1.0)
     mix = nt.nodes.new("ShaderNodeMixShader")
-    mix.inputs["Fac"].default_value = 0.45 + 0.3 * rain
+    mix.inputs["Fac"].default_value = 0.12 + 0.12 * rain
     nt.links.new(tr.outputs[0], mix.inputs[1])
     nt.links.new(gl.outputs[0], mix.inputs[2])
     nt.links.new(mix.outputs[0], out.inputs["Surface"])
@@ -1437,15 +1503,21 @@ def add_rain(scene, shot, rain):
     print(f"rain: {len(faces)} streaks", flush=True)
 
 
+TAIL_LIGHT = float(os.environ.get("LMU_TAIL", "0.6"))
+
+
 def light_series(car, frames_n, fps):
     """Per-frame values for the car's light switches, from the replay."""
     brake = list(car.get("brake") or [0.0] * frames_n)
-    brake_on = [1.0 if b > 0.25 else 0.0 for b in brake]
+    # race cars run their tail lights all the time; the brake lights the same
+    # LEDs at full (the game blends only switch them on with the brake)
+    brake_on = [1.0 if b > 0.25 else TAIL_LIGHT for b in brake]
     glow, g = [], 0.0
     for b in brake:
         g = min(1.0, g + b * 0.5 / fps) if b > 0.25 else max(0.0, g - 0.12 / fps)
         glow.append(g)
-    rl = 1.0 if RAIN_LEVEL > 0 else 0.0
+    # the rear rain light is on whenever the track is wet (FIA: wet races)
+    rl = 1.0 if RAIN_LEVEL > 0 or WETNESS > 0.08 else 0.0
     return {"headlights": [1.0] * frames_n, "brakelights": brake_on, "rainlight": [rl] * frames_n,
             "brake_glow": glow, "cockpit": [0.0] * frames_n}
 
@@ -2055,8 +2127,9 @@ def build(shot):
         objs = [o for o in bpy.data.objects if o not in before]
         generated_track_materials(objs)
     track_objs = list(objs)
-    global RAIN_LEVEL, DAYLIGHT
+    global RAIN_LEVEL, DAYLIGHT, WETNESS
     RAIN_LEVEL = float(shot.get("rain", 0.0) or 0.0)
+    WETNESS = float(shot.get("wetness") or 0.0)
     DAYLIGHT = max(0.0, min(1.0, (float(shot.get("sun_elevation", 45.0)) + 4.0) / 12.0)) * \
         (1.0 - 0.5 * float(shot.get("clouds", 0.0) or 0.0))
 
@@ -2356,13 +2429,18 @@ def build(shot):
     el = float(shot.get("sun_elevation", math.degrees(math.asin(max(-1.0, min(1.0, -d.z))))))
     clouds = float(shot.get("clouds", 0.0) or 0.0)
     rain = float(shot.get("rain", 0.0) or 0.0)
+    # telemetry track wetness (0..1): standing water even when it isn't raining
+    wetness = float(shot.get("wetness") or 0.0)
     day = max(0.0, min(1.0, (el + 4.0) / 12.0))
     scene["lmu_clouds"] = clouds
+    scene["lmu_rain"] = rain
+    # rain means a thick, even overcast whatever the cloud setting says
+    ov = max(clouds, min(1.0, rain * 1.6))
     if hasattr(sun_data, "exposure"):
-        # overcast: much less direct sun and softer shadows; night: none
-        k = day * (1.0 - 0.88 * clouds)
+        # overcast: almost no direct sun and very soft shadows; night: none
+        k = day * (1.0 - (0.88 + 0.1 * min(1.0, rain * 2.0)) * ov)
         sun_data.exposure = sun_exp + (math.log2(k) if k > 1e-4 else -30)
-    sun_data.angle = math.radians(1.5 + 25.0 * clouds)
+    sun_data.angle = math.radians(1.5 + 25.0 * ov + 20.0 * min(1.0, rain * 2.0))
     if day < 1.0:
         moon = bpy.data.lights.new("moon", "SUN")
         moon.color = (0.6, 0.7, 1.0)
@@ -2383,24 +2461,33 @@ def build(shot):
     # night scenes like day. Scale them with daylight / overcast.
     for o in track_objs:
         if o.type == "LIGHT" and o.data.type in ("SUN", "AREA"):
-            f = day * (1.0 - 0.6 * clouds) if o.data.type == "SUN" else day * (1.0 - 0.45 * clouds - 0.25 * rain)
+            if o.data.type == "SUN":
+                f = day * (1.0 - (0.6 + 0.35 * min(1.0, rain * 2.0)) * ov)
+            else:
+                f = day * max(0.15, 1.0 - 0.45 * ov - 0.25 * rain)
             o.data.energy *= f
             if f <= 1e-4:
                 o.hide_render = True
     setup_world(scene, d)
-    if os.environ.get("LMU_SKY", "game") == "game" and day > 0.05:
+    if os.environ.get("LMU_SKY", "game") == "game" and day > 0.05 and rain < 0.25:
         try:
             add_game_clouds(scene, -d, cv(shot["camera"][0][0:3]), coverage=0.35 + 0.65 * clouds)
         except Exception as e:  # never let the clouds break a render
             print(f"game clouds failed: {e}", flush=True)
-    if rain > 0:
+    wet = max(rain, wetness)
+    if wet > 0.02:
         try:
-            wet_track(track_objs, rain)
-            add_rain(scene, shot, rain)
-            add_spray(scene, shot, rain, car_paths, frames)
+            wet_track(track_objs, wet)
+            if rain > 0:
+                add_rain(scene, shot, rain)
+            add_spray(scene, shot, wet, car_paths, frames)
         except Exception as e:  # noqa: BLE001
             print(f"rain failed: {e}", flush=True)
-    print(f"conditions: sun {el:.0f} deg, clouds {clouds:.2f}, rain {rain:.2f}", flush=True)
+    try:
+        add_track_lights(scene, shot, day, ov)
+    except Exception as e:  # noqa: BLE001
+        print(f"track lights failed: {e}", flush=True)
+    print(f"conditions: sun {el:.0f} deg, clouds {clouds:.2f}, rain {rain:.2f}, wet {wetness:.2f}", flush=True)
 
     # Render settings.
     r = scene.render
@@ -2416,7 +2503,7 @@ def build(shot):
     except TypeError:
         scene.view_settings.view_transform = "Filmic"
     # night / heavy overcast: open up the exposure like a camera would
-    scene.view_settings.exposure = float(shot.get("exposure", 0.0)) + 1.6 * (1.0 - day) + 0.15 * clouds * day
+    scene.view_settings.exposure = float(shot.get("exposure", 0.0)) + 1.6 * (1.0 - day) + 0.15 * clouds * day * (1.0 - min(1.0, rain * 3.0)) - 0.35 * min(1.0, rain * 1.5) * day
     add_glare(scene)
     apply_look(scene, shot.get("look", "clean"), shot.get("look_params"))
     if shot["engine"] == "CYCLES":

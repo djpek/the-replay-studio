@@ -397,6 +397,8 @@ struct Shot<'a> {
     sky: usize,
     clouds: f32,
     rain: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wetness: Option<f32>,
     sun_elevation: f32,
     track: ShotTrack,
     /// Per frame: [px,py,pz, qx,qy,qz,qw, vertical fov degrees] (Bevy space).
@@ -698,6 +700,8 @@ pub fn export_and_render(
         sky: input.weather.0,
         clouds: input.weather.1,
         rain: input.weather.2,
+        // water on the track from the player's telemetry (spray, wet look)
+        wetness: crate::dash_hud::telemetry_wetness(t0),
         sun_elevation: input.weather.3,
         track,
         camera,

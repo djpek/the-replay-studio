@@ -471,6 +471,20 @@ pub fn telemetry_sf_time() -> Option<(u8, f32)> {
     None
 }
 
+/// Track wetness 0..1 (water on the racing line) at session time `t`, from the
+/// player's telemetry; None without telemetry or outside its time range.
+pub fn telemetry_wetness(t: f32) -> Option<f32> {
+    let g = TELEM.lock().ok()?;
+    let tel = g.as_ref()?;
+    let w = tel.ch.get("wetness")?;
+    if tel.t.is_empty() || w.is_empty() {
+        return None;
+    }
+    let i = tel.t.partition_point(|x| *x <= t).saturating_sub(1).min(w.len() - 1);
+    // events are held: walk back to the last real value
+    w[..=i].iter().rev().find_map(|v| v.as_f64()).or_else(|| w.iter().find_map(|v| v.as_f64())).map(|v| (v as f32 / 100.0).clamp(0.0, 1.0))
+}
+
 pub fn telemetry_car() -> Option<u8> {
     TELEM.lock().ok().and_then(|g| g.as_ref().map(|t| t.car))
 }

@@ -36,6 +36,8 @@ EVENTS = {
     "Brake Bias Rear": "bias_rear", "Brake Migration": "bmig", "FuelMixtureMap": "map", "Lap": "lap",
     "Headlights State": "headlights", "In Pits": "in_pits", "Speed Limiter": "limiter", "TC": "tc_active",
     "ABS": "abs_active", "Last Sector1": "last_s1", "Last Sector2": "last_s2", "Best LapTime": "best",
+    # track water on the racing line (%), drives the wet look and the spray
+    "Minimum Path Wetness": "wetness", "OffpathWetness": "offpath_wet",
 }
 
 
