@@ -1017,20 +1017,23 @@ def light_scale(prop, is_lamp, mat=""):
     lamps weakly (~28 W). Glass: much lower, a bit more at night (bloom does
     the glow). Lamps: real beams at night."""
     night = 1.0 - DAYLIGHT
+    # wet: tail / rain lights are what you see of a car in spray (onboard
+    # footage: sharp red dots with a halo), so they burn brighter
+    wetb = 1.0 + 1.5 * min(1.0, 2.0 * max(RAIN_LEVEL, WETNESS))
     if is_lamp:
-        return 1.0 + 140.0 * night if prop == "headlights" else 1.0 + 3.0 * night
+        return 1.0 + 140.0 * night if prop == "headlights" else (1.0 + 3.0 * night) * wetb
     glow_sprite = "GLO" in mat.upper()
     if glow_sprite:
         # the round "glow" cards in front of the lamps: these made the dots
-        return (0.04 + 0.06 * night) if prop == "headlights" else (0.25 + 0.2 * night)
+        return (0.04 + 0.06 * night) if prop == "headlights" else (0.25 + 0.2 * night) * wetb
     # the light units themselves (LED strips, projector clusters): light up whole
     if prop == "headlights":
         return 2.5 + 3.5 * night
     if prop == "rainlight":
         # a bright LED that cuts through spray in daylight
-        return 4.0 + 1.0 * night
+        return (4.0 + 1.0 * night) * wetb
     if prop == "brakelights":
-        return 1.5 + 1.0 * night
+        return (1.5 + 1.0 * night) * wetb
     return 1.0
 
 
@@ -1044,8 +1047,9 @@ def add_glare(scene):
             rl = ng.nodes.new("CompositorNodeRLayers")
             gl = ng.nodes.new("CompositorNodeGlare")
             out = ng.nodes.new("NodeGroupOutput")
-            vals = {"Type": "Bloom", "Quality": "High", "Threshold": 1.0 + 1.5 * DAYLIGHT,
-                    "Strength": 0.25 + 0.55 * night, "Size": 0.55 + 0.25 * night}
+            wet = min(1.0, 2.0 * max(RAIN_LEVEL, WETNESS))
+            vals = {"Type": "Bloom", "Quality": "High", "Threshold": 1.0 + 1.5 * DAYLIGHT * (1.0 - 0.5 * wet),
+                    "Strength": 0.25 + 0.55 * night + 0.3 * wet, "Size": 0.55 + 0.25 * night + 0.1 * wet}
             for k, v in vals.items():
                 i = gl.inputs.get(k)
                 if i is None:
@@ -1269,20 +1273,104 @@ def wet_track(objs, rain):
     print(f"wet track: {len(done)} road materials", flush=True)
 
 
-SPRAY_DENSITY = float(os.environ.get("LMU_SPRAY", "1.8"))
+SPRAY_DENSITY = float(os.environ.get("LMU_SPRAY", "1.1"))
 
 
 TRACK_LIGHT_W = float(os.environ.get("LMU_TRACK_LIGHT_W", "700"))
-TRACK_LIGHT_MAX = int(os.environ.get("LMU_TRACK_LIGHT_MAX", "64"))
+
+
+CULL_NEAR = float(os.environ.get("LMU_CULL_NEAR", "150"))
+CULL_FAR = float(os.environ.get("LMU_CULL_FAR", "2500"))
+LIGHT_FAR = float(os.environ.get("LMU_TRACK_LIGHT_FAR", "600"))
+CULL_SAMPLES = 240
+
+
+def view_samples(shot):
+    """(frame index, camera pos, inverse rotation, tan half-fov v/h) for up to
+    CULL_SAMPLES evenly spaced frames of the shot camera."""
+    cf = shot["camera"]
+    step = max(1, -(-len(cf) // CULL_SAMPLES))
+    asp = float(shot.get("width", 16)) / max(1.0, float(shot.get("height", 9)))
+    out = []
+    for i in range(0, len(cf), step):
+        c = cf[i]
+        tv = math.tan(math.radians(c[7]) / 2.0) * 1.1  # sensor_fit VERTICAL
+        out.append((i, cv(c[0:3]), cam_q(c[3:7]).inverted(), tv, tv * asp))
+    return out, step
+
+
+def sphere_seen(v, ctr, r, near, far):
+    """Sphere (ctr, r) touches the space we keep for this camera sample: all
+    of it within `near` (behind the camera too: reflections, mirrors) plus
+    the view frustum out to `far`."""
+    _, pos, inv, tv, th = v
+    d = ctr - pos
+    dist = d.length
+    if dist - r < near:
+        return True
+    if dist - r > far:
+        return False
+    p = inv @ d
+    depth = -p.z
+    if depth < -r:
+        return False
+    dp = max(depth, 0.0)
+    return abs(p.x) <= dp * th + r * 1.5 and abs(p.y) <= dp * tv + r * 1.5
+
+
+def keyed_visibility(ob, seen, samples, step, n_frames):
+    """Hide `ob` (render) on the frames where no nearby sample sees it; one
+    sample of padding either side so nothing pops in at a cut. Returns the
+    number of samples it is visible in."""
+    m = len(seen)
+    vis = [seen[k] or (k > 0 and seen[k - 1]) or (k + 1 < m and seen[k + 1]) for k in range(m)]
+    if all(vis):
+        return m
+    if not any(vis):
+        ob.hide_render = True
+        ob.hide_viewport = True
+        return 0
+    prev = None
+    for k, v in enumerate(vis):
+        if v != prev:
+            ob.hide_render = not v
+            ob.keyframe_insert("hide_render", frame=samples[k][0] + 1)
+            prev = v
+    for fc in (ob.animation_data.action.fcurves if hasattr(ob.animation_data.action, "fcurves") else []):
+        for kp in fc.keyframe_points:
+            kp.interpolation = "CONSTANT"
+    return sum(vis)
+
+
+def cull_track(shot, track_objs):
+    """EEVEE has no camera culling: hide track objects that are neither near
+    the camera (any direction) nor in its view, per frame for videos."""
+    samples, step = view_samples(shot)
+    n = len(shot["camera"])
+    hidden = keyed = 0
+    for o in track_objs:
+        if o.type != "MESH" or o.hide_render:
+            continue
+        cs_ = [o.matrix_world @ Vector(c) for c in o.bound_box]
+        ctr = sum(cs_, Vector()) / 8.0
+        r = max((c - ctr).length for c in cs_)
+        if r > 400.0:  # terrain, big road pieces, backdrops: keep
+            continue
+        seen = [sphere_seen(v, ctr, r, CULL_NEAR, CULL_FAR) for v in samples]
+        k = keyed_visibility(o, seen, samples, step, n)
+        if k == 0:
+            hidden += 1
+        elif k < len(seen):
+            keyed += 1
+    print(f"view cull: {hidden} track objects hidden, {keyed} shown only part of the time", flush=True)
 
 
 def add_track_lights(scene, shot, day, overcast):
     """The track's own floodlights / street lights (layout .scn Light= blocks,
     tools/track_lights.py) as point lights, on at dusk, at night and under a
-    dark rain sky. Shadows only for the lamps near the camera (cost)."""
-    # floodlights are a dusk / night thing; dozens of extra lamps in a daytime
-    # rain shot only cost GPU memory (they maxed an 8 GB card)
-    on = 1.0 - day
+    dark rain sky. View-culled per frame (near the camera in any direction, or
+    lighting something in view) so only a handful are live at once."""
+    on = max(1.0 - day, 0.45 * overcast * min(1.0, float(scene.get("lmu_rain", 0.0) or 0.0) * 2.0))
     if on < 0.15:
         return
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "track_lights.json")
@@ -1293,32 +1381,40 @@ def add_track_lights(scene, shot, day, overcast):
     lights = table.get(shot.get("track_name", ""))
     if not lights:
         return
-    cams = [cv(c[0:3]) for c in shot["camera"][:: max(1, len(shot["camera"]) // 8)]]
+    samples, step = view_samples(shot)
+    n = len(shot["camera"])
     coll = bpy.data.collections.new("track_lights")
     scene.collection.children.link(coll)
-    near = 0
-    placed = []
+    used = shadowed = 0
+    peak = [0] * len(samples)
     for i, (x, y, z, rng, inten, r, g, b) in enumerate(lights):
         p = cv((x, y, -z))
-        dmin = min((p - c).length for c in cams)
-        if dmin <= 900.0:
-            placed.append((dmin, i, p, rng, inten, r, g, b))
-    placed.sort(key=lambda t: t[0])
-    for rank, (dmin, i, p, rng, inten, r, g, b) in enumerate(placed[:TRACK_LIGHT_MAX]):
+        reach = min(120.0, max(30.0, rng * 1.2))
+        seen = [sphere_seen(v, p, reach, 60.0, LIGHT_FAR) for v in samples]
+        if not any(seen):
+            continue
+        dmin = min((p - v[1]).length for v in samples)
         ld = bpy.data.lights.new(f"tl_{i}", "POINT")
         ld.color = (r / 255.0, g / 255.0, b / 255.0)
         ld.energy = TRACK_LIGHT_W * inten * on
         ld.shadow_soft_size = 0.4
-        close = rank < 4 and dmin < 150.0
-        ld.use_shadow = close
-        near += close
+        ld.use_shadow = dmin < 90.0
+        if hasattr(ld, "volume_factor"):
+            # floodlights only catch the edge of the spray (it turned into fog)
+            ld.volume_factor = 0.2
+        shadowed += ld.use_shadow
         if hasattr(ld, "use_custom_distance"):
             ld.use_custom_distance = True
-            ld.cutoff_distance = max(30.0, rng * 1.6)
+            ld.cutoff_distance = reach
         ob = bpy.data.objects.new(ld.name, ld)
         coll.objects.link(ob)
         ob.location = p
-    print(f"track lights: {len(coll.objects)} on ({near} with shadows), level {on:.2f}", flush=True)
+        keyed_visibility(ob, seen, samples, step, n)
+        used += 1
+        for k, sv in enumerate(seen):
+            peak[k] += sv
+    print(f"track lights: {used} of {len(lights)} used, at most {max(peak) if peak else 0} at once, "
+          f"{shadowed} with shadows, level {on:.2f}", flush=True)
 
 
 def add_spray(scene, shot, rain, car_paths, frames):
@@ -1365,9 +1461,31 @@ def add_spray(scene, shot, rain, car_paths, frames):
     noise.inputs["Roughness"].default_value = 0.6
     nt.links.new(tc.outputs["Object"], noise.inputs["Vector"])
     nmap = nt.nodes.new("ShaderNodeMapRange")
-    nmap.inputs["From Min"].default_value = 0.45
-    nmap.inputs["From Max"].default_value = 0.80
+    nmap.inputs["From Min"].default_value = 0.42
+    nmap.inputs["From Max"].default_value = 0.72
     nt.links.new(noise.outputs["Fac"], nmap.inputs["Value"])
+    # big rolling billows (stretched along the plume) on top of the fine
+    # wisps: clumps and gaps instead of an even grey haze
+    bmap_v = nt.nodes.new("ShaderNodeMapping")
+    bmap_v.inputs["Scale"].default_value = (1.0, 1.0, 0.45)
+    nt.links.new(tc.outputs["Object"], bmap_v.inputs["Vector"])
+    big = nt.nodes.new("ShaderNodeTexNoise")
+    big.name = "billow"
+    big.noise_dimensions = "4D"
+    big.inputs["Scale"].default_value = 0.55
+    big.inputs["Detail"].default_value = 2.0
+    big.inputs["Distortion"].default_value = 0.6
+    nt.links.new(bmap_v.outputs[0], big.inputs["Vector"])
+    bmap = nt.nodes.new("ShaderNodeMapRange")
+    bmap.inputs["From Min"].default_value = 0.38
+    bmap.inputs["From Max"].default_value = 0.62
+    bmap.inputs["To Min"].default_value = 0.0
+    bmap.inputs["To Max"].default_value = 1.1
+    nt.links.new(big.outputs["Fac"], bmap.inputs["Value"])
+    clump = nt.nodes.new("ShaderNodeMath")
+    clump.operation = "MULTIPLY"
+    nt.links.new(nmap.outputs[0], clump.inputs[0])
+    nt.links.new(bmap.outputs[0], clump.inputs[1])
     speed = nt.nodes.new("ShaderNodeValue")
     speed.name = "speed"
     m1 = nt.nodes.new("ShaderNodeMath")
@@ -1381,7 +1499,7 @@ def add_spray(scene, shot, rain, car_paths, frames):
     nt.links.new(along.outputs[0], m1.inputs[0])
     nt.links.new(edge.outputs[0], m1.inputs[1])
     nt.links.new(m1.outputs[0], m2.inputs[0])
-    nt.links.new(nmap.outputs[0], m2.inputs[1])
+    nt.links.new(clump.outputs[0], m2.inputs[1])
     nt.links.new(m2.outputs[0], m3.inputs[0])
     nt.links.new(speed.outputs[0], m3.inputs[1])
     nt.links.new(m3.outputs[0], m4.inputs[0])
@@ -1427,7 +1545,19 @@ def add_spray(scene, shot, rain, car_paths, frames):
         # rolling mist: move through the noise as the car drives
         w = [i * 0.9 / fps for i in range(len(frames))]
         animate(m.node_tree, f'nodes["{noise.name}"].inputs[1].default_value', [w], frames)
+        animate(m.node_tree, 'nodes["billow"].inputs[1].default_value', [[x * 0.35 for x in w]], frames)
         made += 1
+    if made:
+        scene["lmu_spray"] = 1
+        # finer volume grid so the billows / wisps don't smear into haze
+        ee = scene.eevee
+        # (volume shadows are per light: far too slow with track lights on 8 GB)
+        for k, v in (("volumetric_tile_size", "4"), ("volumetric_samples", 96)):
+            if hasattr(ee, k):
+                try:
+                    setattr(ee, k, v)
+                except (TypeError, AttributeError):
+                    pass
     print(f"spray: {made} car(s)", flush=True)
 
 
@@ -2487,6 +2617,11 @@ def build(shot):
         add_track_lights(scene, shot, day, ov)
     except Exception as e:  # noqa: BLE001
         print(f"track lights failed: {e}", flush=True)
+    if os.environ.get("LMU_NO_CULL") != "1":
+        try:
+            cull_track(shot, track_objs)
+        except Exception as e:  # noqa: BLE001
+            print(f"view cull failed: {e}", flush=True)
     print(f"conditions: sun {el:.0f} deg, clouds {clouds:.2f}, rain {rain:.2f}, wet {wetness:.2f}", flush=True)
 
     # Render settings.
