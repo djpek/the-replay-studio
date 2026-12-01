@@ -217,6 +217,10 @@ impl ExportSettings {
     }
 }
 
+fn env_num(k: &str) -> Option<u32> {
+    std::env::var(k).ok().and_then(|v| v.parse().ok())
+}
+
 impl Default for ExportSettings {
     fn default() -> Self {
         Self {
@@ -224,13 +228,18 @@ impl Default for ExportSettings {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60),
-            width: 1920,
-            height: 1080,
-            engine: Engine::Eevee,
+            // scripted renders: LMU_EXPORT_W/H, LMU_ENGINE=cycles, LMU_CYCLES_SAMPLES, LMU_DENOISE=1
+            width: env_num("LMU_EXPORT_W").unwrap_or(1920),
+            height: env_num("LMU_EXPORT_H").unwrap_or(1080),
+            engine: if std::env::var("LMU_ENGINE").is_ok_and(|v| v.eq_ignore_ascii_case("cycles")) {
+                Engine::Cycles
+            } else {
+                Engine::Eevee
+            },
             samples: 64,
-            eevee_samples: 15,
-            cycles_samples: 50,
-            denoise: false,
+            eevee_samples: env_num("LMU_EEVEE_SAMPLES").unwrap_or(15),
+            cycles_samples: env_num("LMU_CYCLES_SAMPLES").unwrap_or(50),
+            denoise: std::env::var("LMU_DENOISE").is_ok_and(|v| v == "1"),
             motion_blur: true,
             aperture_fstop: 4.0,
             autofocus: true,

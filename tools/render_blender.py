@@ -3521,7 +3521,9 @@ def main():
     # resume: keep frames already rendered (a stopped render picks up where it left off)
     scene.render.use_overwrite = False
     if scene.render.engine == "CYCLES":
-        scene.render.use_persistent_data = True
+        # LMU_NO_PERSIST=1: rebuild the GPU scene every frame (frame 2 of a
+        # wet Fuji render hung the AMD GPU with persistent data on)
+        scene.render.use_persistent_data = os.environ.get("LMU_NO_PERSIST") != "1"
     render_safely(animation=True)
 
     say("STAGE", "engine audio")
