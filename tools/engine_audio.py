@@ -307,7 +307,29 @@ def shift_crack(strength):
     return (out / (np.abs(out).max() + 1e-9) * strength).astype(np.float32)
 
 
-def car_extras(car_dir, rpm, thr, speed, brake, shifts, n):
+def shift_events(rpm_f, thr_f, spd_f, brk_f, fps):
+    """Frame indices of upshifts (rpm falls fast under power) and downshifts
+    (rpm jumps up while braking / lifting and slowing) in the replay data."""
+    ups, downs = [], []
+    n, gap = len(rpm_f), max(1, int(0.3 * fps))
+    last = -gap
+    for i in range(2, n - 2):
+        # (the replay logs the ignition cut itself: throttle 0 for a frame at
+        # the shift, so look at the throttle around it)
+        if rpm_f[i + 1] - rpm_f[i - 1] < -600 and thr_f[max(0, i - 4):i + 4].max() > 0.4 and spd_f[i] > 8 \
+                and i - last > gap:
+            ups.append(i)
+            last = i
+    last = -gap
+    for i in range(2, n - 2):
+        slowing = spd_f[i - 2] - spd_f[min(n - 1, i + 2)] > 0.3
+        if rpm_f[i + 1] - rpm_f[i - 1] > 350 and (brk_f[i] > 0.15 or thr_f[i] < 0.2) and slowing and i - last > gap:
+            downs.append(i)
+            last = i
+    return ups, downs
+
+
+def car_extras(car_dir, rpm, thr, speed, brake, shifts, n, down_at=None):
     """Gear shifts: the game's shift sample on every shift, plus one loud
     backfire pop per shift, loudest on LMP3s and GT3s."""
     out = np.zeros(n, dtype=np.float32)
@@ -342,6 +364,13 @@ def car_extras(car_dir, rpm, thr, speed, brake, shifts, n):
             k += step // 4
     # downshifts: while braking, one every ~25 km/h of speed lost (replay rpm
     # for other cars is too coarse to see them directly)
+    if down_at:
+        # downshifts seen in the rpm data: pop + shift sample right on the blip
+        for k in down_at:
+            if 0 <= k < n:
+                put(shift_crack(crack_gain * (0.85 + 0.3 * np.random.rand())), k)
+                put(samples.get("shiftDown"), k)
+        return out
     lost, last, k = 0.0, -SR, 0
     hop = int(SR * 0.02)
     while k < n - hop:
@@ -470,7 +499,8 @@ def _biquad(kind, f0, gain_db=0.0, q=0.707):
 # onboard camera mic, matched to real in-car footage (McLaren 720S GT3 Evo,
 # Le Mans 2026): chassis boom / rumble under 250 Hz, dull top (cheap capsule +
 # housing), squashed dynamics (camera AGC)
-MIC_EQ = [("lowshelf", 140.0, 14.0, 0.7), ("peak", 170.0, 9.0, 0.8), ("highshelf", 2500.0, -3.0, 0.7),
+MIC_EQ = [("lowshelf", 140.0, 19.0, 0.7), ("peak", 50.0, 6.0, 0.8), ("peak", 190.0, 8.0, 0.9),
+          ("peak", 380.0, -3.0, 1.0), ("highshelf", 2500.0, -3.0, 0.7),
           ("low", 11000.0, 0.0, 0.6)]
 
 
@@ -485,13 +515,13 @@ def onboard_mic(mix, speed):
     rum = rng.standard_normal(len(out))
     b, a = _biquad("low", 160.0, q=0.8)
     rum = lfilter(b, a, lfilter(b, a, rum))
-    rum *= ref * 0.5 / (np.sqrt(np.mean(rum ** 2)) + 1e-9) * np.clip(speed / 70.0, 0.1, 1.3)
+    rum *= ref * 0.18 / (np.sqrt(np.mean(rum ** 2)) + 1e-9) * np.clip(speed / 70.0, 0.1, 1.3)
     out = out + rum[:, None]
     for kind, f0, g, q in MIC_EQ:
         b, a = _biquad(kind, f0, g, q)
         out = lfilter(b, a, out, axis=0)
     # camera AGC-style compression (RMS envelope, ~3:1 above threshold) + soft clip
-    env = np.sqrt(np.convolve((out ** 2).mean(1), np.ones(int(SR * 0.05)) / int(SR * 0.05), mode="same")) + 1e-9
+    env = np.sqrt(np.convolve((out ** 2).mean(1), np.ones(int(SR * 0.3)) / int(SR * 0.3), mode="same")) + 1e-9
     thr = np.percentile(env, 40)
     gain = np.where(env > thr, (env / thr) ** (1 / 2.0 - 1), 1.0)
     out = out * gain[:, None]
@@ -579,6 +609,39 @@ def main():
             kerb_ff = np.clip((1.6 - d) / 0.5, 0, 1)
             kerb_ff = np.convolve(kerb_ff, np.ones(3) / 3, mode="same")
         kerb_f_emit = np.interp(t_emit, tf, kerb_ff)
+        # sharp sequential shifts: the replay's 30 Hz rpm smears an upshift
+        # into a slow slide (sounded like an automatic). Rebuild each one as
+        # a step with an ignition cut; downshifts get a throttle blip.
+        cut = np.ones(n, dtype=np.float32)
+        ups, downs = shift_events(rpm_f, thr_f, spd_f, brk_f, fps)
+        down_at = []
+        for i in ups:
+            te = tf[i]
+            pre = float(rpm_f[max(0, i - 2):i + 1].max())
+            post = float(rpm_f[min(nf - 1, i + 2)])
+            w0, w1 = te - 2.0 / fps, te + 2.0 / fps
+            m = (t_emit >= w0) & (t_emit < w1)
+            if not m.any():
+                continue
+            tt = t_emit[m]
+            r0 = float(np.interp(w0, tf, rpm_f))
+            before = r0 + (pre - r0) * np.clip((tt - w0) / max(te - w0, 1e-3), 0, 1)
+            after = post + (pre - post) * np.exp(-np.clip(tt - te, 0, None) / 0.012)
+            rpm[m] = np.where(tt < te, before, after)
+            g = np.clip((tt - (te - 0.008)) / 0.008, 0, 1) * np.clip(1 - (tt - (te + 0.045)) / 0.02, 0, 1)
+            cut[m] = 1.0 - 0.94 * g
+            thr[m] = np.where(g > 0.5, 0.05, thr[m])
+        for i in downs:
+            te = tf[i]
+            m = (t_emit >= te) & (t_emit < te + 0.35)
+            tt = t_emit[m] - te
+            rpm[m] = rpm[m] * (1.0 + 0.16 * np.exp(-tt / 0.12) * np.clip(tt / 0.02, 0, 1))
+            thr[m] = np.maximum(thr[m], 0.75 * np.exp(-tt / 0.06))
+            hit = np.where(m)[0]
+            if len(hit):
+                down_at.append(int(hit[0]))
+        if ups or downs:
+            print(f"  car {car.get('id', '?')}: {len(ups)} upshifts, {len(downs)} downshifts sharpened")
         slip = np.clip((np.abs(lat) - 9.0) * 2.0, 0, 40) + np.clip(brk * spd * 0.25, 0, 20)
         env = {
             "engineRPM": rpm, "filteredThrottle": thr, "throttle": thr,
@@ -591,8 +654,8 @@ def main():
             "dirtAvg": np.zeros(n), "waterDepthAvg": np.zeros(n),
             "tractionControlCut": np.zeros(n), "pitLimiterCut": np.zeros(n),
         }
-        mono = synth_car(loops, car_dir, env, n)
-        mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n)
+        mono = synth_car(loops, car_dir, env, n) * cut
+        mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n, down_at=down_at)
         # Doppler pitch: resample the mono signal along emitted time
         src = t_emit * SR
         i0 = np.clip(src.astype(np.int64), 0, n - 2)
