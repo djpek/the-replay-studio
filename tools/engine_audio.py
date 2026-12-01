@@ -444,6 +444,62 @@ def wind_noise(cam, fps, n, level, ref_rms):
     return wind * (ref_rms * 0.9 * level)
 
 
+def _biquad(kind, f0, gain_db=0.0, q=0.707):
+    """RBJ cookbook biquad (b, a) at SR."""
+    A = 10 ** (gain_db / 40.0)
+    w = 2 * math.pi * f0 / SR
+    cw, sw = math.cos(w), math.sin(w)
+    al = sw / (2 * q)
+    if kind == "low":
+        b = [(1 - cw) / 2, 1 - cw, (1 - cw) / 2]; a = [1 + al, -2 * cw, 1 - al]
+    elif kind == "peak":
+        b = [1 + al * A, -2 * cw, 1 - al * A]; a = [1 + al / A, -2 * cw, 1 - al / A]
+    elif kind in ("lowshelf", "highshelf"):
+        sq = 2 * math.sqrt(A) * al
+        if kind == "lowshelf":
+            b = [A * ((A + 1) - (A - 1) * cw + sq), 2 * A * ((A - 1) - (A + 1) * cw), A * ((A + 1) - (A - 1) * cw - sq)]
+            a = [(A + 1) + (A - 1) * cw + sq, -2 * ((A - 1) + (A + 1) * cw), (A + 1) + (A - 1) * cw - sq]
+        else:
+            b = [A * ((A + 1) + (A - 1) * cw + sq), -2 * A * ((A - 1) + (A + 1) * cw), A * ((A + 1) + (A - 1) * cw - sq)]
+            a = [(A + 1) - (A - 1) * cw + sq, 2 * ((A - 1) - (A + 1) * cw), (A + 1) - (A - 1) * cw - sq]
+    else:
+        raise ValueError(kind)
+    return np.array(b) / a[0], np.array(a) / a[0]
+
+
+# onboard camera mic, matched to real in-car footage (McLaren 720S GT3 Evo,
+# Le Mans 2026): chassis boom / rumble under 250 Hz, dull top (cheap capsule +
+# housing), squashed dynamics (camera AGC)
+MIC_EQ = [("lowshelf", 140.0, 14.0, 0.7), ("peak", 170.0, 9.0, 0.8), ("highshelf", 2500.0, -3.0, 0.7),
+          ("low", 11000.0, 0.0, 0.6)]
+
+
+def onboard_mic(mix, speed):
+    """Colour the stereo mix like an onboard camera microphone. `speed` (m/s
+    per output sample) drives the body / road rumble."""
+    from scipy.signal import lfilter
+    out = mix.astype(np.float64)
+    ref = float(np.sqrt(np.mean(out ** 2))) or 0.05
+    # body / road rumble: low noise that grows with speed
+    rng = np.random.default_rng(5)
+    rum = rng.standard_normal(len(out))
+    b, a = _biquad("low", 160.0, q=0.8)
+    rum = lfilter(b, a, lfilter(b, a, rum))
+    rum *= ref * 0.5 / (np.sqrt(np.mean(rum ** 2)) + 1e-9) * np.clip(speed / 70.0, 0.1, 1.3)
+    out = out + rum[:, None]
+    for kind, f0, g, q in MIC_EQ:
+        b, a = _biquad(kind, f0, g, q)
+        out = lfilter(b, a, out, axis=0)
+    # camera AGC-style compression (RMS envelope, ~3:1 above threshold) + soft clip
+    env = np.sqrt(np.convolve((out ** 2).mean(1), np.ones(int(SR * 0.05)) / int(SR * 0.05), mode="same")) + 1e-9
+    thr = np.percentile(env, 40)
+    gain = np.where(env > thr, (env / thr) ** (1 / 2.0 - 1), 1.0)
+    out = out * gain[:, None]
+    out = out / (np.abs(out).max() + 1e-9) * 1.15
+    out = np.tanh(out) / np.tanh(1.15)
+    return out.astype(np.float32)
+
+
 def main():
     shot_path, out_path = sys.argv[1], sys.argv[2]
     shot = json.load(open(shot_path))
@@ -466,6 +522,7 @@ def main():
     R = np.zeros(n, dtype=np.float32)
     snd_cache = {}
     used = 0
+    onboard_speed = None
     for car in shot["cars"]:
         car_dir = find_car_dir(car)
         if not car_dir:
@@ -548,7 +605,18 @@ def main():
         L += mono * gain * np.sqrt(0.5 * (1 - pan)).astype(np.float32)
         R += mono * gain * np.sqrt(0.5 * (1 + pan)).astype(np.float32)
         used += 1
-    mix = reverb(np.stack([L, R], axis=1))
+        # the camera rides in this car? (onboard mic colouring below)
+        inside = (dist[present] < 3.0).mean() if present.any() else 0.0
+        if inside > 0.5 and (onboard_speed is None or inside > onboard_speed[0]):
+            onboard_speed = (inside, np.interp(ts, tf, spd_f))
+    mic = os.environ.get("LMU_MIC", "auto")
+    onboard = onboard_speed is not None and mic != "off" or mic == "onboard"
+    # inside a car there's no trackside reverb to speak of
+    mix = np.stack([L, R], axis=1) if onboard else reverb(np.stack([L, R], axis=1))
+    if onboard:
+        spd_mic = onboard_speed[1] if onboard_speed is not None else np.full(len(mix), 50.0)
+        mix = onboard_mic(mix, spd_mic)
+        print("  onboard mic colouring")
     level = float(shot.get("wind_noise", 0.0) or 0.0)
     if level > 0:
         ref = float(np.sqrt(np.mean(mix ** 2))) or 0.05

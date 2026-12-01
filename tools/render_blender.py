@@ -3185,6 +3185,22 @@ def main():
             say("STAGE", "rendering")
     if shot.get("still_frame"):
         scene.frame_set(shot["still_frame"])
+        try:
+            dg = bpy.context.evaluated_depsgraph_get()
+            cpos = scene.camera.matrix_world.translation
+            for o in scene.objects:
+                if o.name.startswith("spray_"):
+                    oe = o.evaluated_get(dg)
+                    nt = o.data.materials[0].node_tree if o.data.materials else None
+                    spd = nt.nodes["speed"].outputs[0].default_value if nt and "speed" in nt.nodes else None
+                    print(f"spray debug {o.name}: at {tuple(round(v, 1) for v in oe.matrix_world.translation)} "
+                          f"car {tuple(round(v, 1) for v in o.parent.matrix_world.translation) if o.parent else None} "
+                          f"cam dist {(oe.matrix_world.translation - cpos).length:.1f} speed {spd} "
+                          f"visible {oe.visible_get()} hide_render {o.hide_render} "
+                          f"mat {o.material_slots[0].material.name if o.material_slots else None} link {o.material_slots[0].link if o.material_slots else None}",
+                          flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"spray debug failed: {e}", flush=True)
         photo = os.path.join(out, "photo.png")
         # quick low-res preview first, so the studio has something to show
         # while the full photo renders (Cycles keeps the scene loaded)
