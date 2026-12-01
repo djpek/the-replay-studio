@@ -15,6 +15,7 @@ mod mips;
 mod liveries;
 mod hands;
 mod head;
+mod mirrors;
 mod plates;
 mod live_audio;
 mod conditions;
@@ -209,6 +210,8 @@ fn main() {
         .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
         .add_systems(Update, hands::animate_hands.after(animate_parts))
         .add_systems(Update, head::animate_heads.after(animate_parts))
+        .add_systems(Startup, mirrors::setup_mirrors)
+        .add_systems(PostUpdate, mirrors::update_mirrors.before(bevy::transform::TransformSystem::TransformPropagate))
         .init_resource::<live_audio::LiveAudio>()
         .init_resource::<conditions::Conditions>()
         .insert_resource(standins::Standins::load())

@@ -133,9 +133,63 @@ def write_finish(uid):
         j = json.load(open(lj))
         j.setdefault("materials", {}).setdefault("WCCARBODY", {})["metal_rough"] = "metal_rough.png"
         json.dump(j, open(lj, "w"), indent=0)
+    apply_carbon(uid, d, mats, masks, tot)
     meta["materials"] = mats
     json.dump(meta, open(meta_p, "w"), indent=1)
     return True
+
+
+CARBON_TOW_PX = 6   # one carbon tow at 2048 px across the body texture (~1.5 cm)
+
+
+def apply_carbon(uid, d, mats, masks, tot):
+    """Carbon regions show bare carbon weave, not the paint underneath: in
+    LMU's livery editor a carbon region replaces the colour (text cut out of
+    the carbon shows the paint below). Composites the weave into the body
+    texture where the region map says carbon (custom/<uid>/wccarbody.png for
+    Blender, liveries/CUSTOM_<uid>/wccarbody.* for the studio). The original
+    paint is kept as wccarbody_paint.png so this can be redone."""
+    import numpy as np
+    carbon = [k for k, v in mats.items() if "carbon" in v.lower()]
+    paint_p = os.path.join(d, "wccarbody_paint.png")
+    body_p = os.path.join(d, "wccarbody.png")
+    if not os.path.exists(body_p):
+        return
+    if not os.path.exists(paint_p):
+        shutil.copyfile(body_p, paint_p)
+    paint = Image.open(paint_p).convert("RGB")
+    W, H = paint.size
+    if not carbon:
+        paint.save(body_p)
+        mask = None
+    else:
+        m = sum(masks[k] for k in carbon) / np.maximum(tot, 1e-4)
+        mask = Image.fromarray((np.clip(m, 0, 1) * 255).astype(np.uint8)).resize((W, H), Image.BILINEAR)
+        tile = Image.open(os.path.join(prep_lmu.OUT, "standin", "carbon_alb.png")).convert("RGB")
+        ts = max(8, int(round(CARBON_TOW_PX * 8 * W / 2048)))   # 8 tows per standin tile
+        tile = tile.resize((ts, ts), Image.LANCZOS)
+        # the stand-in tile is a mid grey for tinting; bare clear-coated carbon
+        # is near black (sRGB ~0.12) with the weave just showing
+        t = np.asarray(tile, np.float32) / 255
+        t = np.clip(0.035 + (t - t.mean()) * 0.10 + t.mean() * 0.08, 0, 1)
+        tile = Image.fromarray((t * 255).astype(np.uint8))
+        weave = Image.new("RGB", (W, H))
+        for y in range(0, H, ts):
+            for x in range(0, W, ts):
+                weave.paste(tile, (x, y))
+        Image.composite(weave, paint, mask).save(body_p)
+    live = os.path.join(prep_lmu.OUT, "liveries", "CUSTOM_" + uid)
+    if os.path.isdir(live):
+        for f in os.listdir(live):
+            if f.lower().startswith("wccarbody."):
+                lp = os.path.join(live, f)
+                size = Image.open(lp).size
+                out = Image.open(body_p).convert("RGB").resize(size, Image.LANCZOS)
+                if f.lower().endswith(".png"):
+                    out.save(lp)
+                else:
+                    out.save(lp, "JPEG", quality=90)
+    print(f"{uid}: carbon in {', '.join(carbon) or 'no'} region(s)", flush=True)
 
 
 def extract_mas(path, out):
@@ -191,6 +245,9 @@ def build(uid, veh, name, source, textures):
         key = next((k for k in mats if k.upper() == mat.upper()), mat.upper())
         tex = mats.setdefault(key, {}).setdefault("textures", {})
         tex["base_color"] = {"file": png, "same_as_base": False}
+    # a fresh body texture: the carbon pass starts from this paint
+    if os.path.exists(os.path.join(d, "wccarbody_paint.png")):
+        os.remove(os.path.join(d, "wccarbody_paint.png"))
     lj = os.path.join(d, "livery.json")
     json.dump(game, open(lj, "w"), indent=1)
     json.dump({"veh": veh.upper(), "uid": uid, "name": name, "source": source},

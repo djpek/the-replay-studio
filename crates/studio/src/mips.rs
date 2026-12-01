@@ -23,6 +23,7 @@ pub fn generate_mips(mut events: EventReader<AssetEvent<Image>>, mut images: Res
         let d = img.texture_descriptor.clone();
         let fmt = d.format;
         if d.mip_level_count > 1
+            || d.usage.contains(bevy::render::render_resource::TextureUsages::RENDER_ATTACHMENT)
             || d.size.depth_or_array_layers != 1
             || !matches!(fmt, TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Unorm)
             || d.size.width < 64

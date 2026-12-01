@@ -2098,6 +2098,7 @@ def build(shot):
                 node_rot[i].append(cq(f[o + 3:o + 7]))
                 node_scl[i].append(cs(f[o + 7:o + 10]))
         car_paths.append(locs)
+        CAR_ROOTS.append((root, car))
         rots = continuous_quats(rots)
         animate(root, "location", [[v[k] for v in locs] for k in range(3)], frames)
         animate(root, "rotation_quaternion", [[q[k] for q in rots] for k in range(4)], frames)
@@ -2182,6 +2183,17 @@ def build(shot):
     if onboard:
         cam_data.dof.aperture_fstop = max(cam_data.dof.aperture_fstop, 16.0)
         print("onboard camera: deep focus", flush=True)
+        # the car the camera rides in: its mirrors / rear-view screen get a live feed
+        step = max(1, len(cl) // 20)
+        best = None
+        for k, pth in enumerate(car_paths):
+            ds = [(pth[i] - cl[i]).length for i in range(0, min(len(cl), len(pth)), step)]
+            if ds:
+                m = sum(ds) / len(ds)
+                if best is None or m < best[0]:
+                    best = (m, k)
+        if best is not None and best[0] < 3.0:
+            MIRROR_HOST[0] = CAR_ROOTS[best[1]]
     if shot.get("autofocus", True):
         focus, cur = [], None
         for i in range(len(cl)):
@@ -2570,6 +2582,175 @@ if _render_stats not in bpy.app.handlers.render_stats:
     bpy.app.handlers.render_stats.append(_render_stats)
 
 
+CAR_ROOTS = []
+MIRROR_HOST = [None]
+MIRROR_RES = (1280, 128)   # LMU's mirror target is one wide (~10:1) rear view
+
+
+def render_mirrors(scene, out, still):
+    """LMU's mirrors and rear-view screen show one wide rear view rendered
+    from the driver's eye with the own car left out; each mirror samples its
+    own strip of it (centre u 0.43-0.58, sides 0.36-0.46 / 0.54-0.64). Same
+    here: a low-res pre-pass renders that view per frame, then every MIRROR
+    material of the camera's car shows it (flipped, like a mirror)."""
+    host = MIRROR_HOST[0]
+    if host is None:
+        return
+    root, car = host
+    objs = [o for o in descendants(root)]
+    mats = {}
+    for o in objs:
+        for sl in getattr(o, "material_slots", []):
+            m = sl.material
+            if m and base_name(m.name).upper() == "MIRROR":
+                mats[m.name] = m
+    if not mats:
+        return
+    say("STAGE", "rendering mirrors")
+    bpy.context.view_layer.update()
+    # the car's extent behind the driver (root space: +Y is towards the rear)
+    inv = root.matrix_world.inverted()
+    ymax = -1e9
+    for o in objs:
+        if o.type == "MESH" and not o.hide_render:
+            m = inv @ o.matrix_world
+            for c in o.bound_box:
+                ymax = max(ymax, (m @ Vector(c)).y)
+    hub = cv(car["hands"]["hub"]) if car.get("hands") else Vector((0.0, -0.4, 0.75))
+    eye = hub + Vector((0.0, 0.55, 0.22))
+    cd = bpy.data.cameras.new("mirror_cam")
+    cd.sensor_fit = "HORIZONTAL"
+    cd.angle = math.radians(120.0)
+    # everything nearer than the car's tail is the own car: clipped away
+    cd.clip_start = max(0.5, ymax - eye.y + 0.08)
+    cd.clip_end = 3000.0
+    co = bpy.data.objects.new("mirror_cam", cd)
+    scene.collection.objects.link(co)
+    co.parent = root
+    co.location = eye
+    co.rotation_euler = (math.radians(88.0), 0.0, 0.0)   # looking back (+Y), level
+    r = scene.render
+    keep = (scene.camera, r.resolution_x, r.resolution_y, r.resolution_percentage, r.filepath,
+            r.use_compositing, r.use_motion_blur, r.use_overwrite)
+    smp = None
+    if r.engine == "CYCLES":
+        smp = scene.cycles.samples
+        scene.cycles.samples = 16
+    elif hasattr(scene, "eevee"):
+        smp = scene.eevee.taa_render_samples
+        scene.eevee.taa_render_samples = 4
+    scene.camera = co
+    r.resolution_x, r.resolution_y = MIRROR_RES
+    r.resolution_percentage = 100
+    r.use_compositing = False
+    r.use_motion_blur = False
+    mdir = os.path.join(out, "mirror")
+    os.makedirs(mdir, exist_ok=True)
+    try:
+        if still:
+            scene.frame_set(still)
+            r.filepath = os.path.join(mdir, f"m_{still:05d}.png")
+            bpy.ops.render.render(write_still=True)
+        else:
+            r.filepath = os.path.join(mdir, "m_#####")
+            r.use_overwrite = False
+            bpy.ops.render.render(animation=True)
+    finally:
+        (scene.camera, r.resolution_x, r.resolution_y, r.resolution_percentage, r.filepath,
+         r.use_compositing, r.use_motion_blur, r.use_overwrite) = keep
+        if smp is not None:
+            if r.engine == "CYCLES":
+                scene.cycles.samples = smp
+            else:
+                scene.eevee.taa_render_samples = smp
+    files = sorted(f for f in os.listdir(mdir) if f.startswith("m_") and f.endswith(".png"))
+    if not files:
+        return
+    img = bpy.data.images.load(os.path.join(mdir, files[0]))
+    if not still:
+        img.source = "SEQUENCE"
+    try:
+        px = list(img.pixels[0:4]) if img.size[0] else []
+        print(f"mirrors: image {img.size[:]} {img.source} first px {[round(x, 2) for x in px]}", flush=True)
+        for o in objs:
+            if o.type != "MESH" or not any(sl.material and base_name(sl.material.name).upper() == "MIRROR" for sl in o.material_slots):
+                continue
+            uvl = o.data.uv_layers
+            if uvl:
+                us = [d.uv for d in uvl.active.data]
+                print(f"mirrors: {o.name} uv layers {[u.name for u in uvl]} active {uvl.active.name} "
+                      f"u {min(u.x for u in us):.2f}-{max(u.x for u in us):.2f} v {min(u.y for u in us):.2f}-{max(u.y for u in us):.2f}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"mirrors: debug failed {e}", flush=True)
+    for m in mats.values():
+        m.use_nodes = True
+        nt = m.node_tree
+        nt.nodes.clear()
+        out_n = nt.nodes.new("ShaderNodeOutputMaterial")
+        em = nt.nodes.new("ShaderNodeEmission")
+        gl = nt.nodes.new("ShaderNodeBsdfGlossy")
+        gl.inputs["Color"].default_value = (0.04, 0.04, 0.04, 1.0)
+        gl.inputs["Roughness"].default_value = 0.06
+        add = nt.nodes.new("ShaderNodeAddShader")
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        mp = nt.nodes.new("ShaderNodeMapping")
+        mp.inputs["Location"].default_value = (1.0, 0.0, 0.0)
+        mp.inputs["Scale"].default_value = (-1.0, 1.0, 1.0)   # mirror image
+        tx = nt.nodes.new("ShaderNodeTexImage")
+        tx.image = img
+        tx.extension = "EXTEND"
+        if not still:
+            iu = tx.image_user
+            iu.frame_duration = max(1, scene.frame_end)
+            iu.frame_start = 1
+            iu.frame_offset = 0
+            iu.use_auto_refresh = True
+        nt.links.new(tc.outputs["UV"], mp.inputs["Vector"])
+        nt.links.new(mp.outputs["Vector"], tx.inputs["Vector"])
+        nt.links.new(tx.outputs["Color"], em.inputs["Color"])
+        em.inputs["Strength"].default_value = 1.0
+        nt.links.new(em.outputs[0], add.inputs[0])
+        nt.links.new(gl.outputs[0], add.inputs[1])
+        nt.links.new(add.outputs[0], out_n.inputs["Surface"])
+        set_blend(m, "OPAQUE")
+    # the mirror dirt layer (faint alpha-blended specks) and screen overlays
+    # (graphics whose texture didn't come through) sit on the same faces and
+    # hid the picture: drop them
+    clear = bpy.data.materials.new("MIRROR_HIDDEN_LAYER")
+    clear.use_nodes = True
+    cn = clear.node_tree
+    for x in list(cn.nodes):
+        cn.nodes.remove(x)
+    co_out = cn.nodes.new("ShaderNodeOutputMaterial")
+    tr = cn.nodes.new("ShaderNodeBsdfTransparent")
+    cn.links.new(tr.outputs[0], co_out.inputs["Surface"])
+    set_blend(clear, "BLEND")
+    if hasattr(clear, "shadow_method"):
+        clear.shadow_method = "NONE"
+    dirt = over = 0
+    for o in objs:
+        slots = list(getattr(o, "material_slots", []))
+        has_mirror = any(sl.material and base_name(sl.material.name).upper() == "MIRROR" for sl in slots)
+        for sl in slots:
+            m = sl.material
+            if not m:
+                continue
+            if has_mirror and "DIRT" in m.name.upper():
+                sl.link = "OBJECT"
+                sl.material = clear
+                dirt += 1
+            elif re.search(r"MIRROR_?OVERLAY", m.name, re.I):
+                sl.link = "OBJECT"
+                sl.material = clear
+                over += 1
+    for o in objs:
+        if o.type == "MESH":
+            o.visible_shadow = o.visible_shadow and not all(
+                sl.material is clear for sl in o.material_slots if sl.material)
+    say("STAGE", "rendering")
+    print(f"mirrors: rear view on {len(mats)} material(s), {dirt} dirt / {over} overlay layer(s), clip {cd.clip_start:.2f} m", flush=True)
+
+
 def render_safely(**kw):
     """Render; if the GPU runs out of memory, retry with smaller textures/tiles."""
     scene = bpy.context.scene
@@ -2630,6 +2811,10 @@ def main():
 
     scene = bpy.context.scene
     n = shot["frame_count"]
+    try:
+        render_mirrors(scene, out, shot.get("still_frame"))
+    except Exception as e:  # noqa: BLE001
+        print(f"mirrors failed: {e}", flush=True)
     say("STAGE", "rendering")
     t0 = time.time()
 
