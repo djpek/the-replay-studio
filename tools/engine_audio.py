@@ -672,8 +672,12 @@ def main():
             before = r0 + (pre - r0) * np.clip((tt - w0) / max(te - w0, 1e-3), 0, 1)
             after = post + (pre - post) * np.exp(-np.clip(tt - te, 0, None) / 0.012)
             rpm[m] = np.where(tt < te, before, after)
-            g = np.clip((tt - (te - 0.008)) / 0.008, 0, 1) * np.clip(1 - (tt - (te + 0.045)) / 0.02, 0, 1)
-            cut[m] = 1.0 - 0.94 * g
+            # the replay's own throttle drop at the shift (one 30 Hz frame,
+            # stretched to ~66 ms) made the gap too long: hold the throttle,
+            # then a short real-GT3-like ~25 ms cut
+            thr[m] = float(thr_f[max(0, i - 4):i + 4].max())
+            g = np.clip((tt - (te - 0.004)) / 0.004, 0, 1) * np.clip(1 - (tt - (te + 0.018)) / 0.008, 0, 1)
+            cut[m] = 1.0 - 0.9 * g
             thr[m] = np.where(g > 0.5, 0.05, thr[m])
         for i in downs:
             te = tf[i]
