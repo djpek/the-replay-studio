@@ -533,8 +533,8 @@ MIC_EQ = [("lowshelf", 140.0, 19.0, 0.7), ("peak", 50.0, 6.0, 0.8), ("peak", 190
 
 # the game's cockpit recording already has the boom; matched to real 720S
 # onboard (IMSA Road Atlanta 2026): tight low end, punchy 120-250 Hz
-MIC_EQ_COCKPIT = [("lowshelf", 115.0, -15.0, 0.7), ("peak", 190.0, 5.5, 0.9),
-                  ("highshelf", 2200.0, 4.5, 0.7), ("low", 9000.0, 0.0, 0.6)]
+MIC_EQ_COCKPIT = [("lowshelf", 135.0, -15.0, 0.7), ("peak", 200.0, 6.5, 0.9), ("peak", 3000.0, 2.5, 0.8),
+                  ("highshelf", 2200.0, 2.0, 0.7), ("low", 9000.0, 0.0, 0.6)]
 
 
 def _velvet(ms, seed, tau_ms, density=2000.0):
@@ -548,22 +548,41 @@ def _velvet(ms, seed, tau_ms, density=2000.0):
     return ir / np.sqrt((ir ** 2).sum())
 
 
+CAM_LEFT_DB = float(os.environ.get("LMU_MIC_LEFT_DB", "5.8"))
+
+
+def _allpass_decor(seed, n=2048):
+    """Flat-magnitude, random-phase FIR (~43 ms): decorrelates without
+    colouring (random echo patterns gave +10 dB narrow peaks: tinny)."""
+    rng = np.random.default_rng(seed)
+    phi = rng.uniform(-np.pi, np.pi, n // 2 + 1)
+    phi[0] = phi[-1] = 0.0
+    ir = np.fft.irfft(np.exp(1j * phi), n)
+    return ir / np.sqrt((ir ** 2).sum())
+
+
 def stereo_cabin(x):
     """Mono -> stereo like a stereo camera mic in a hard cockpit (target band
-    L/R correlations from real 720S onboard: ~0.85 bass, ~0.43 mids, ~0 highs).
-    Mid/side per band: L,R = a*b +- c*d with d a decorrelated copy, so the
-    correlation is exactly a^2 - c^2 and the bass stays solid."""
+    L/R correlations from real 720S onboard: ~0.85 bass, ~0.45 mids, ~0.1
+    highs). Each channel gets its own decorrelated reflections, made
+    orthogonal to the dry band so nothing cancels or leans to one side (a
+    +-copy mid/side version sounded tinny and leaned right)."""
     from scipy.signal import butter, sosfilt, fftconvolve
-    bands = [(sosfilt(butter(4, 250, "low", fs=SR, output="sos"), x), 0.92),
-             (sosfilt(butter(4, [250, 1000], "band", fs=SR, output="sos"), x), 0.45),
-             (sosfilt(butter(4, 1000, "high", fs=SR, output="sos"), x), -0.05)]
+    bands = [(sosfilt(butter(4, 250, "low", fs=SR, output="sos"), x), 0.9),
+             (sosfilt(butter(4, [250, 1000], "band", fs=SR, output="sos"), x), 0.5),
+             (sosfilt(butter(4, 1000, "high", fs=SR, output="sos"), x), 0.15)]
     L = np.zeros(len(x))
     R = np.zeros(len(x))
-    for k, (b, corr) in enumerate(bands):
-        rho = (1.0 + corr) / 2.0
-        d = fftconvolve(b, _velvet(30, 11 + k, 9))[: len(x)]
-        L += math.sqrt(rho) * b + math.sqrt(1 - rho) * d
-        R += math.sqrt(rho) * b - math.sqrt(1 - rho) * d
+    for k, (b, rho) in enumerate(bands):
+        bb = float(np.dot(b, b)) + 1e-12
+        outs = []
+        for seed in (11 + k, 31 + k):
+            d = fftconvolve(b, _allpass_decor(seed))[: len(x)]
+            d = d - (np.dot(d, b) / bb) * b
+            d *= math.sqrt(bb / (float(np.dot(d, d)) + 1e-12))
+            outs.append(math.sqrt(rho) * b + math.sqrt(1 - rho) * d)
+        L += outs[0]
+        R += outs[1]
     return L.astype(np.float32), R.astype(np.float32)
 
 
@@ -852,6 +871,9 @@ def main():
     onboard = onboard_speed is not None and mic != "off" or mic == "onboard"
     # inside a car there's no trackside reverb to speak of
     mix = np.stack([L, R], axis=1) if onboard else reverb(np.stack([L, R], axis=1))
+    if onboard and cockpit_bank:
+        # onboard cameras sit off-centre: the real 720S onboard is ~6 dB left-heavy
+        mix[:, 1] *= 10 ** (-CAM_LEFT_DB / 20.0)
     if onboard:
         spd_mic = onboard_speed[1] if onboard_speed is not None else np.full(len(mix), 50.0)
         mix = onboard_mic(mix, spd_mic, cockpit=cockpit_bank)
