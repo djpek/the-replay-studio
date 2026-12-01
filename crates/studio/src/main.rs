@@ -265,6 +265,9 @@ struct Loaded {
     onboards: cams::Onboards,
     /// Point on the track each TV spot looks across to.
     tv_targets: Vec<Vec3>,
+    /// Spectator spots for the fan camera (behind the fence, ~3 m up) + targets.
+    fan_spots: Vec<Vec3>,
+    fan_targets: Vec<Vec3>,
     odo: anim::Odometers,
 }
 
@@ -567,6 +570,8 @@ fn snap_to_ground(
     let all = ground::all_triangles(&roots, &children, &meshes_q, &meshes);
     let l = &mut *l;
     let n = ground::clear_spots(&mut l.tv_spots, &l.tv_targets, &all);
+    let nf = ground::clear_spots(&mut l.fan_spots, &l.fan_targets, &all);
+    info!("moved {nf}/{} fan camera spots clear of scenery", l.fan_spots.len());
     info!(
         "moved {n}/{} TV camera spots clear of scenery in {:?}",
         l.tv_spots.len(),
@@ -1172,6 +1177,8 @@ fn load_pending(
 
     let mut tv_spots = Vec::new();
     let mut tv_targets = Vec::new();
+    let mut fan_spots = Vec::new();
+    let mut fan_targets = Vec::new();
     let native = lmu.track(&replay.track).cloned();
     let track_model = if let Some(t) = &native {
         info!("using game track {} for {}", t.location, replay.track.scene);
@@ -1298,6 +1305,18 @@ fn load_pending(
             };
             tv_spots.push(tm.center[i] + tm.right_dir(i) * off + Vec3::Y * h);
             tv_targets.push(tm.center[i] + Vec3::Y * 1.5);
+            // fan spots: both sides, behind the barrier / catch fence at head
+            // height on a bank (cleared of scenery like the TV spots)
+            for fs in [1.0f32, -1.0] {
+                let edge = if fs > 0.0 { tm.right[i] } else { tm.left[i] };
+                let foff = if native.is_some() || track_model.is_some() {
+                    fs * (edge + 12.0)
+                } else {
+                    track::barrier_offset(tm, i, fs) + fs * 4.0
+                };
+                fan_spots.push(tm.center[i] + tm.right_dir(i) * foff + Vec3::Y * 3.0);
+                fan_targets.push(tm.center[i] + Vec3::Y * 1.2);
+            }
         }
     }
 
@@ -1351,6 +1370,8 @@ fn load_pending(
         track,
         tv_spots,
         tv_targets,
+        fan_spots,
+        fan_targets,
         onboards,
         odo,
     });
@@ -1903,7 +1924,7 @@ fn camera_control(
         }
         CamMode::Fan => {
             if let (Some(car), Some(l)) = (cam.car, loaded.as_ref()) {
-                if let Some((p, r, f)) = cams::fan(&l.replay, &l.odo, car, playback.t) {
+                if let Some((p, r, f)) = cams::fan(&l.replay, &l.odo, &l.fan_spots, car, playback.t) {
                     tf.translation = p;
                     tf.rotation = r;
                     fov = f.to_radians();
@@ -1936,7 +1957,7 @@ fn camera_control(
     }
     if cam.mode == CamMode::Path {
         let pose = match loaded.as_ref() {
-            Some(l) => cams::path_pose(&cam_path, &l.replay, &l.odo, &l.tv_spots, &l.onboards, playback.t),
+            Some(l) => cams::path_pose(&cam_path, &l.replay, &l.odo, &l.tv_spots, &l.fan_spots, &l.onboards, playback.t),
             None => cam_path.sample(playback.t),
         };
         if let Some((p, r, f)) = pose {
@@ -2511,7 +2532,7 @@ fn curve_editor(
             let mut poses = Vec::with_capacity(n);
             for j in 0..n {
                 let t = t0 + (t1 - t0) * j as f32 / (n - 1) as f32;
-                if let Some((p, _, f)) = cams::path_pose(cam_path, &l.replay, &l.odo, &l.tv_spots, &l.onboards, t) {
+                if let Some((p, _, f)) = cams::path_pose(cam_path, &l.replay, &l.odo, &l.tv_spots, &l.fan_spots, &l.onboards, t) {
                     fov_pts.push(egui::pos2(xt(t), yf(f.clamp(f_lo, f_hi))));
                     poses.push((t, p));
                 }
@@ -3223,7 +3244,7 @@ fn run_export(
             models.insert(*id, m);
         }
     }
-    let camera_at = |t: f32| cams::path_pose(&cam_path, &l.replay, &l.odo, &l.tv_spots, &l.onboards, t);
+    let camera_at = |t: f32| cams::path_pose(&cam_path, &l.replay, &l.odo, &l.tv_spots, &l.fan_spots, &l.onboards, t);
     let input = export::ExportInput {
         replay: &l.replay,
         replay_name: &l.name,

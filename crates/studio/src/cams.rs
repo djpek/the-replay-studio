@@ -637,7 +637,7 @@ pub fn tv(
 /// ~105 m in, so the car comes at the camera, pans past and the shot cuts at
 /// the end of the stretch (sides alternate). The aim lags the car a little,
 /// with a slow handheld wobble; zoomed so the car is about a third of the frame.
-pub fn fan(replay: &vcr::Replay, odo: &anim::Odometers, id: u8, t: f32) -> Option<(Vec3, Quat, f32)> {
+pub fn fan(replay: &vcr::Replay, odo: &anim::Odometers, spots: &[Vec3], id: u8, t: f32) -> Option<(Vec3, Quat, f32)> {
     const SEG: f32 = 170.0;
     let car = replay.cars.get(&id)?;
     let (p, _) = car_pose(replay, odo, id, t)?;
@@ -650,7 +650,13 @@ pub fn fan(replay: &vcr::Replay, odo: &anim::Odometers, id: u8, t: f32) -> Optio
     let fwd = (sr * Vec3::Z).with_y(0.0).normalize_or(Vec3::Z);
     let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
     let side = if (k as i64).rem_euclid(2) == 0 { 1.0 } else { -1.0 };
-    let spot = sp + right * side * 22.0 + Vec3::Y * 1.6;
+    // stand at the track's TV spot nearest the stretch (they see the track;
+    // a blind sideways offset landed in pit buildings), else ~22 m off the line
+    let spot = if spots.is_empty() {
+        sp + right * side * 22.0 + Vec3::Y * 1.6
+    } else {
+        spots[nearest(spots, sp)]
+    };
     let lag = car_pose(replay, odo, id, t - 0.12).map(|(q, _)| q).unwrap_or(p);
     let aim = lag.lerp(p, 0.6) + Vec3::Y * 0.6;
     let tf = Transform::from_translation(spot).looking_at(aim, Vec3::Y);
@@ -668,6 +674,7 @@ pub fn live(
     replay: &vcr::Replay,
     odo: &anim::Odometers,
     spots: &[Vec3],
+    fan_spots: &[Vec3],
     onb: &Onboards,
     t: f32,
     start: f32,
@@ -679,7 +686,7 @@ pub fn live(
             orbit(replay, odo, car, t, yaw, pitch, dist).map(|(p, r)| (p, r, None))
         }
         KeyCam::Tv { car } => tv(replay, odo, spots, car, t, start).map(|(p, r, f)| (p, r, Some(f))),
-        KeyCam::Fan { car } => fan(replay, odo, car, t).map(|(p, r, f)| (p, r, Some(f))),
+        KeyCam::Fan { car } => fan(replay, odo, fan_spots, car, t).map(|(p, r, f)| (p, r, Some(f))),
         // onboard keys keep the FOV they were keyed with (slider or the camera's own)
         KeyCam::Onboard { car, view } => onboard(replay, odo, onb, car, view, t).map(|(p, r, _)| (p, r, None)),
         KeyCam::Relative { car, pos, rot } => {
@@ -695,13 +702,14 @@ pub fn path_pose(
     replay: &vcr::Replay,
     odo: &anim::Odometers,
     spots: &[Vec3],
+    fan_spots: &[Vec3],
     onb: &Onboards,
     t: f32,
 ) -> Option<(Vec3, Quat, f32)> {
     if let Some(i) = path.segment(t) {
         let k = path.keys[i];
         if k.cam.is_live() {
-            if let Some((p, r, f)) = live(&k.cam, replay, odo, spots, onb, t, k.t) {
+            if let Some((p, r, f)) = live(&k.cam, replay, odo, spots, fan_spots, onb, t, k.t) {
                 return Some((p, r, f.unwrap_or(k.fov)));
             }
         }
