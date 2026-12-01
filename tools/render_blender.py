@@ -2956,7 +2956,9 @@ def dirty_windscreen(root):
     in (its outer windscreen material gets a per-object copy)."""
     if WINDSCREEN_DIRT <= 0:
         return 0
-    pat = re.compile(r"WINDSHIELD_?OUT|WINDSCREEN_?OUT", re.I)
+    # both glass surfaces: from the cockpit the outer one is a culled back
+    # face, so the inner one is what the onboard camera looks through
+    pat = re.compile(r"WINDSHIELD_?(OUT|IN)\b|WINDSCREEN_?(OUT|IN)\b", re.I)
     made, n = {}, 0
     for o in descendants(root):
         for slot in getattr(o, "material_slots", []):
@@ -2984,11 +2986,11 @@ def dirty_windscreen(root):
                 vor = N("ShaderNodeTexVoronoi"); vor.inputs["Scale"].default_value = 22.0
                 L(mix_v.outputs[0], vor.inputs["Vector"])
                 spot = N("ShaderNodeMapRange")
-                spot.inputs["From Min"].default_value = 0.05; spot.inputs["From Max"].default_value = 0.2
+                spot.inputs["From Min"].default_value = 0.07; spot.inputs["From Max"].default_value = 0.27
                 spot.inputs["To Min"].default_value = 1.0; spot.inputs["To Max"].default_value = 0.0
                 L(vor.outputs["Distance"], spot.inputs["Value"])
                 sel = N("ShaderNodeSeparateColor"); L(vor.outputs["Color"], sel.inputs[0])
-                few = N("ShaderNodeMath"); few.operation = "GREATER_THAN"; few.inputs[1].default_value = 0.8
+                few = N("ShaderNodeMath"); few.operation = "GREATER_THAN"; few.inputs[1].default_value = 0.74
                 L(sel.outputs[0], few.inputs[0])
                 splat = N("ShaderNodeMath"); splat.operation = "MULTIPLY"
                 L(spot.outputs[0], splat.inputs[0]); L(few.outputs[0], splat.inputs[1])
@@ -2996,8 +2998,8 @@ def dirty_windscreen(root):
                 sp = N("ShaderNodeTexNoise"); sp.inputs["Scale"].default_value = 320.0; sp.inputs["Detail"].default_value = 1.0
                 L(tc.outputs["Object"], sp.inputs["Vector"])
                 spm = N("ShaderNodeMapRange")
-                spm.inputs["From Min"].default_value = 0.66; spm.inputs["From Max"].default_value = 0.74
-                spm.inputs["To Max"].default_value = 0.55
+                spm.inputs["From Min"].default_value = 0.71; spm.inputs["From Max"].default_value = 0.77
+                spm.inputs["To Max"].default_value = 0.4
                 L(sp.outputs["Fac"], spm.inputs["Value"])
                 # faint smears, stretched up the screen (airflow / wiper)
                 sm_v = N("ShaderNodeMapping"); sm_v.inputs["Scale"].default_value = (1.0, 0.25, 1.0)
@@ -3010,8 +3012,16 @@ def dirty_windscreen(root):
                 L(sm.outputs["Fac"], smm.inputs["Value"])
                 a1 = N("ShaderNodeMath"); a1.operation = "MAXIMUM"; L(splat.outputs[0], a1.inputs[0]); L(spm.outputs[0], a1.inputs[1])
                 a2 = N("ShaderNodeMath"); a2.operation = "MAXIMUM"; L(a1.outputs[0], a2.inputs[0]); L(smm.outputs[0], a2.inputs[1])
+                # dirt builds up low on the screen (bugs, spray), less up top
+                sz = N("ShaderNodeSeparateXYZ"); L(tc.outputs["Object"], sz.inputs[0])
+                low = N("ShaderNodeMapRange")
+                low.inputs["From Min"].default_value = 0.65; low.inputs["From Max"].default_value = 1.0
+                low.inputs["To Min"].default_value = 1.0; low.inputs["To Max"].default_value = 0.3
+                L(sz.outputs["Z"], low.inputs["Value"])
+                lowd = N("ShaderNodeMath"); lowd.operation = "MULTIPLY"
+                L(a2.outputs[0], lowd.inputs[0]); L(low.outputs[0], lowd.inputs[1])
                 film = N("ShaderNodeMath"); film.operation = "ADD"; film.inputs[1].default_value = 0.035
-                L(a2.outputs[0], film.inputs[0])
+                L(lowd.outputs[0], film.inputs[0])
                 amt = N("ShaderNodeMath"); amt.operation = "MULTIPLY"; amt.use_clamp = True
                 amt.inputs[1].default_value = 0.85 * WINDSCREEN_DIRT
                 L(film.outputs[0], amt.inputs[0])
@@ -3395,7 +3405,7 @@ def main():
         # process, same arguments) and build the scene again.
         if not spray_alive(scene, shot, out, previewing):
             tries = int(os.environ.get("LMU_SPRAY_RETRY", "0"))
-            if tries < 2:
+            if tries < int(os.environ.get("LMU_SPRAY_RETRIES", "3")):
                 print(f"spray volumes didn't load: restarting Blender (retry {tries + 1})", flush=True)
                 say("STAGE", "restarting (spray)")
                 os.environ["LMU_SPRAY_RETRY"] = str(tries + 1)
