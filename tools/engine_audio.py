@@ -170,6 +170,33 @@ def outside_engine(snd):
     return best, shifts
 
 
+INSIDE_LAYERS = LAYERS + ("transmission",)
+
+
+def inside_engine(snd):
+    """Loops of the cockpit bank ('inside': engine recorded in the car,
+    gearbox whine, inside wind) and its shift samples, or None."""
+    for ev in snd.get("events", []):
+        bank = ev.get("bank", {})
+        if str(bank.get("name", "")).lower() != "inside":
+            continue
+        loops, sh = [], {}
+        for e in bank.get("events", []):
+            if not isinstance(e, dict):
+                continue
+            node = next(iter(e.values()), None)
+            name = node.get("name") if isinstance(node, dict) else None
+            if name in INSIDE_LAYERS:
+                engine_loops(e, loops)
+            elif name in ("shiftUp", "shiftDown"):
+                found = []
+                engine_bursts(e, found)
+                sh[name] = found
+        if loops:
+            return loops, sh
+    return None
+
+
 def engine_bursts(node, out):
     if isinstance(node, list):
         for n in node:
@@ -504,7 +531,12 @@ MIC_EQ = [("lowshelf", 140.0, 19.0, 0.7), ("peak", 50.0, 6.0, 0.8), ("peak", 190
           ("low", 11000.0, 0.0, 0.6)]
 
 
-def onboard_mic(mix, speed):
+# the game's cockpit recording already has the boom: lighter low end, duller top
+MIC_EQ_COCKPIT = [("lowshelf", 140.0, 12.0, 0.7), ("peak", 200.0, 9.0, 0.8), ("peak", 400.0, 2.0, 1.0),
+                  ("highshelf", 2500.0, -3.0, 0.7), ("low", 7500.0, 0.0, 0.6)]
+
+
+def onboard_mic(mix, speed, cockpit=False):
     """Colour the stereo mix like an onboard camera microphone. `speed` (m/s
     per output sample) drives the body / road rumble."""
     from scipy.signal import lfilter
@@ -517,7 +549,7 @@ def onboard_mic(mix, speed):
     rum = lfilter(b, a, lfilter(b, a, rum))
     rum *= ref * 0.18 / (np.sqrt(np.mean(rum ** 2)) + 1e-9) * np.clip(speed / 70.0, 0.1, 1.3)
     out = out + rum[:, None]
-    for kind, f0, g, q in MIC_EQ:
+    for kind, f0, g, q in (MIC_EQ_COCKPIT if cockpit else MIC_EQ):
         b, a = _biquad(kind, f0, g, q)
         out = lfilter(b, a, out, axis=0)
     # camera AGC-style compression (RMS envelope, ~3:1 above threshold) + soft clip
@@ -553,23 +585,35 @@ def main():
     snd_cache = {}
     used = 0
     onboard_speed = None
+    cockpit_bank = False
     for car in shot["cars"]:
         car_dir = find_car_dir(car)
         if not car_dir:
             continue
         if car_dir not in snd_cache:
             js = sorted(glob.glob(os.path.join(car_dir, "Extracted", "**", "*-snd.json"), recursive=True))
-            loops = None
+            loops = inside = None
             if js:
                 try:
-                    loops = outside_engine(load_json_loose(js[-1]))
+                    bank = load_json_loose(js[-1])
+                    loops = outside_engine(bank)
+                    inside = inside_engine(bank)
                 except Exception as e:  # noqa: BLE001
                     print(f"  {js[-1]}: {e}")
-            snd_cache[car_dir] = loops
-        loops, shifts = snd_cache[car_dir] if snd_cache[car_dir] else ([], {})
+            snd_cache[car_dir] = (loops, inside)
+        loops, inside_bank = snd_cache[car_dir]
+        loops, shifts = loops if loops else ([], {})
+        # the camera rides in this car: the cockpit recording, not the outside one
+        frames = car["frames"]
+        _pres = [f is not None for f in frames]
+        _pos = np.array([f[0:3] if f is not None else [1e6, 1e6, 1e6] for f in frames], dtype=np.float64)
+        _rides = np.array(_pres).any() and (np.linalg.norm(_pos - cam, axis=1)[np.array(_pres)] < 3.0).mean() > 0.5
+        if _rides and inside_bank and os.environ.get("LMU_MIC") != "off":
+            loops, shifts = inside_bank
+            cockpit_bank = True
+            print(f"  car {car.get('id', '?')}: cockpit sound bank ({len(loops)} loops)")
         if not loops:
             continue
-        frames = car["frames"]
         eng = car.get("engine") or [[0, 0, 0]] * nf
         present = np.array([f is not None for f in frames])
         if not present.any():
@@ -678,7 +722,7 @@ def main():
     mix = np.stack([L, R], axis=1) if onboard else reverb(np.stack([L, R], axis=1))
     if onboard:
         spd_mic = onboard_speed[1] if onboard_speed is not None else np.full(len(mix), 50.0)
-        mix = onboard_mic(mix, spd_mic)
+        mix = onboard_mic(mix, spd_mic, cockpit=cockpit_bank)
         print("  onboard mic colouring")
     level = float(shot.get("wind_noise", 0.0) or 0.0)
     if level > 0:
