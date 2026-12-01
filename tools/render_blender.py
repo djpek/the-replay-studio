@@ -1254,6 +1254,119 @@ def wet_track(objs, rain):
     print(f"wet track: {len(done)} road materials", flush=True)
 
 
+SPRAY_DENSITY = float(os.environ.get("LMU_SPRAY", "2.5"))
+
+
+def add_spray(scene, shot, rain, car_paths, frames):
+    """Wet-track spray: a misty volume plume behind every car, thick at speed
+    and in heavy rain, thin when slow, rolling (animated noise) and fading
+    out behind the car and upwards - the 'rooster tail' of real wet races."""
+    fps = float(shot["fps"])
+    mat0 = bpy.data.materials.new("SPRAY")
+    mat0.use_nodes = True
+    nt = mat0.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    vol = nt.nodes.new("ShaderNodeVolumePrincipled")
+    # fine droplets scatter almost all light: a bright white plume (WEC wet
+    # race footage), glowing where the sun or tail lights shine through
+    vol.inputs["Color"].default_value = (0.96, 0.97, 0.98, 1.0)
+    vol.inputs["Anisotropy"].default_value = 0.25
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(tc.outputs["Object"], sep.inputs[0])
+    # along the plume (local z: -1 at the car, +1 at the tail) and up (local y)
+    along = nt.nodes.new("ShaderNodeMapRange")
+    along.inputs["From Min"].default_value = -8.0   # object space: the cone is 16 m long
+    along.inputs["From Max"].default_value = 8.0
+    along.inputs["To Min"].default_value = 1.0
+    along.inputs["To Max"].default_value = 0.0
+    nt.links.new(sep.outputs["Z"], along.inputs["Value"])
+    radial = nt.nodes.new("ShaderNodeVectorMath")
+    radial.operation = "LENGTH"
+    comb = nt.nodes.new("ShaderNodeCombineXYZ")
+    nt.links.new(sep.outputs["X"], comb.inputs["X"])
+    nt.links.new(sep.outputs["Y"], comb.inputs["Y"])
+    nt.links.new(comb.outputs[0], radial.inputs[0])
+    edge = nt.nodes.new("ShaderNodeMapRange")
+    edge.inputs["From Min"].default_value = 0.5
+    edge.inputs["From Max"].default_value = 2.6
+    edge.inputs["To Min"].default_value = 1.0
+    edge.inputs["To Max"].default_value = 0.0
+    nt.links.new(radial.outputs["Value"], edge.inputs["Value"])
+    noise = nt.nodes.new("ShaderNodeTexNoise")
+    noise.noise_dimensions = "4D"
+    noise.inputs["Scale"].default_value = 3.0
+    noise.inputs["Detail"].default_value = 6.0
+    noise.inputs["Roughness"].default_value = 0.6
+    nt.links.new(tc.outputs["Object"], noise.inputs["Vector"])
+    nmap = nt.nodes.new("ShaderNodeMapRange")
+    nmap.inputs["From Min"].default_value = 0.45
+    nmap.inputs["From Max"].default_value = 0.80
+    nt.links.new(noise.outputs["Fac"], nmap.inputs["Value"])
+    speed = nt.nodes.new("ShaderNodeValue")
+    speed.name = "speed"
+    m1 = nt.nodes.new("ShaderNodeMath")
+    m1.operation = "MULTIPLY"
+    m2 = nt.nodes.new("ShaderNodeMath")
+    m2.operation = "MULTIPLY"
+    m3 = nt.nodes.new("ShaderNodeMath")
+    m3.operation = "MULTIPLY"
+    m4 = nt.nodes.new("ShaderNodeMath")
+    m4.operation = "MULTIPLY"
+    nt.links.new(along.outputs[0], m1.inputs[0])
+    nt.links.new(edge.outputs[0], m1.inputs[1])
+    nt.links.new(m1.outputs[0], m2.inputs[0])
+    nt.links.new(nmap.outputs[0], m2.inputs[1])
+    nt.links.new(m2.outputs[0], m3.inputs[0])
+    nt.links.new(speed.outputs[0], m3.inputs[1])
+    nt.links.new(m3.outputs[0], m4.inputs[0])
+    m4.inputs[1].default_value = SPRAY_DENSITY * min(1.0, 0.35 + rain)
+    nt.links.new(m4.outputs[0], vol.inputs["Density"])
+    nt.links.new(vol.outputs[0], out.inputs["Volume"])
+    made = 0
+    for k, (root, car) in enumerate(CAR_ROOTS):
+        if k >= len(car_paths) or len(car_paths[k]) < 2:
+            continue
+        pth = car_paths[k]
+        # speed per frame (m/s), smoothed; spray needs ~60 km/h to build up
+        sp = []
+        for i in range(len(pth)):
+            a, b = pth[max(0, i - 1)], pth[min(len(pth) - 1, i + 1)]
+            n = max(1, min(len(pth) - 1, i + 1) - max(0, i - 1))
+            sp.append((b - a).length * fps / n)
+        sm = []
+        acc = sp[0] if sp else 0.0
+        for v in sp:
+            acc += (v - acc) * 0.15
+            sm.append(acc)
+        if max(sm) < 12.0:
+            continue
+        f = [min(1.0, max(0.0, (v - 12.0) / 45.0)) ** 1.3 for v in sm]
+        bpy.ops.mesh.primitive_cone_add(vertices=24, radius1=0.8, radius2=3.2, depth=16.0)
+        cone = bpy.context.object
+        cone.name = f"spray_{car['id']}"
+        for c in list(cone.users_collection):
+            c.objects.unlink(cone)
+        scene.collection.objects.link(cone)
+        cone.parent = root
+        # cone axis (local z) towards the car's rear (+Y), rising ~9 degrees:
+        # the plume starts low at the rear tyres and climbs as it spreads
+        tilt = math.radians(9.0)
+        cone.rotation_euler = (math.radians(-90.0) + tilt, 0.0, 0.0)
+        cone.location = Vector((0.0, 2.0 + 8.0 * math.cos(tilt), 0.6 + 8.0 * math.sin(tilt)))
+        cone.scale = (1.0, 0.8, 1.0)
+        m = mat0.copy()
+        cone.data.materials.append(m)
+        cone.visible_shadow = False
+        animate(m.node_tree, 'nodes["speed"].outputs[0].default_value', [f], frames)
+        # rolling mist: move through the noise as the car drives
+        w = [i * 0.9 / fps for i in range(len(frames))]
+        animate(m.node_tree, f'nodes["{noise.name}"].inputs[1].default_value', [w], frames)
+        made += 1
+    print(f"spray: {made} car(s)", flush=True)
+
+
 def add_rain(scene, shot, rain):
     """Falling rain around the camera: thin streaks in a box that follows the
     camera (world-vertical), falling and wrapping seamlessly (two stacked
@@ -2284,6 +2397,7 @@ def build(shot):
         try:
             wet_track(track_objs, rain)
             add_rain(scene, shot, rain)
+            add_spray(scene, shot, rain, car_paths, frames)
         except Exception as e:  # noqa: BLE001
             print(f"rain failed: {e}", flush=True)
     print(f"conditions: sun {el:.0f} deg, clouds {clouds:.2f}, rain {rain:.2f}", flush=True)
