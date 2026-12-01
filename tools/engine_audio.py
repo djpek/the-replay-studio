@@ -193,6 +193,10 @@ def inside_engine(snd):
                 engine_bursts(e, found)
                 sh[name] = found
         if loops:
+            # the gearbox whine sits further back in real onboard footage
+            tg = float(os.environ.get("LMU_WHINE", "0.4"))
+            loops = [(sm, list(v) + [tg] if "tranny" in sm.lower() or "transmission" in sm.lower() else v, p, ls)
+                     for sm, v, p, ls in loops]
             return loops, sh
     return None
 
@@ -748,7 +752,17 @@ def main():
         d_s = np.interp(ts, tf, dist)
         t_emit = np.clip(ts - d_s / SPEED_OF_SOUND, 0, tf[-1])
         rpm = np.interp(t_emit, tf, rpm_f)
-        thr = np.interp(t_emit, tf, thr_f)
+        # the replay's throttle is coarse (steps of ~1/3) and flickers frame to
+        # frame: drive the sound from a filtered throttle like the game's
+        # 'filteredThrottle' (no 1-2 frame blips, ~150 ms in / ~100 ms out)
+        thr_s = medfilt(thr_f, 5)
+        a_up = 1.0 - math.exp(-1.0 / (fps * float(os.environ.get("LMU_THR_ATTACK", "0.22"))))
+        a_dn = 1.0 - math.exp(-1.0 / (fps * float(os.environ.get("LMU_THR_RELEASE", "0.10"))))
+        acc_t = float(thr_s[0])
+        for i in range(len(thr_s)):
+            acc_t += (thr_s[i] - acc_t) * (a_up if thr_s[i] > acc_t else a_dn)
+            thr_s[i] = acc_t
+        thr = np.interp(t_emit, tf, thr_s)
         # lateral acceleration from the path (speed x yaw rate)
         pv = np.where(present[:, None], pos, np.nan)
         vel = np.gradient(pv, axis=0) * fps
