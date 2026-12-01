@@ -632,6 +632,36 @@ pub fn tv(
     Some((tf.translation, tf.rotation, fov))
 }
 
+/// A trackside fan with a handheld telephoto (real spectator footage): stands
+/// ~22 m off the line, the lap split into 170 m stretches with one spot each
+/// ~105 m in, so the car comes at the camera, pans past and the shot cuts at
+/// the end of the stretch (sides alternate). The aim lags the car a little,
+/// with a slow handheld wobble; zoomed so the car is about a third of the frame.
+pub fn fan(replay: &vcr::Replay, odo: &anim::Odometers, id: u8, t: f32) -> Option<(Vec3, Quat, f32)> {
+    const SEG: f32 = 170.0;
+    let car = replay.cars.get(&id)?;
+    let (p, _) = car_pose(replay, odo, id, t)?;
+    let d = odo.at(car, t);
+    let k = (d / SEG).floor();
+    let odov = odo.0.get(&id)?;
+    let i = odov.partition_point(|x| *x < k * SEG + 105.0).min(car.samples.len().saturating_sub(1));
+    let ts = car.samples.get(i)?.t;
+    let (sp, sr) = car_pose(replay, odo, id, ts)?;
+    let fwd = (sr * Vec3::Z).with_y(0.0).normalize_or(Vec3::Z);
+    let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+    let side = if (k as i64).rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+    let spot = sp + right * side * 22.0 + Vec3::Y * 1.6;
+    let lag = car_pose(replay, odo, id, t - 0.12).map(|(q, _)| q).unwrap_or(p);
+    let aim = lag.lerp(p, 0.6) + Vec3::Y * 0.6;
+    let tf = Transform::from_translation(spot).looking_at(aim, Vec3::Y);
+    let yaw = 0.004 * ((t * 1.3).sin() + 0.5 * (t * 3.7 + 1.0).sin() + 0.25 * (t * 9.1 + 2.0).sin());
+    let pitch = 0.003 * ((t * 1.1 + 0.5).sin() + 0.5 * (t * 4.1 + 2.0).sin() + 0.25 * (t * 8.3).sin());
+    let rot = tf.rotation * Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    let dist = spot.distance(p).max(1.0);
+    let fov = (2.0 * (2.4 / dist).atan()).clamp(2f32.to_radians(), 38f32.to_radians()).to_degrees();
+    Some((spot, rot, fov))
+}
+
 /// Pose and FOV (degrees, None = use the key's) of a live keyframe camera.
 pub fn live(
     cam: &KeyCam,
@@ -649,6 +679,7 @@ pub fn live(
             orbit(replay, odo, car, t, yaw, pitch, dist).map(|(p, r)| (p, r, None))
         }
         KeyCam::Tv { car } => tv(replay, odo, spots, car, t, start).map(|(p, r, f)| (p, r, Some(f))),
+        KeyCam::Fan { car } => fan(replay, odo, car, t).map(|(p, r, f)| (p, r, Some(f))),
         // onboard keys keep the FOV they were keyed with (slider or the camera's own)
         KeyCam::Onboard { car, view } => onboard(replay, odo, onb, car, view, t).map(|(p, r, _)| (p, r, None)),
         KeyCam::Relative { car, pos, rot } => {

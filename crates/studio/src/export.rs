@@ -414,6 +414,8 @@ struct Shot<'a> {
     /// cockpit track-map sticker for this track (trackmap.rs)
     #[serde(skip_serializing_if = "Option::is_none")]
     trackmap: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    camera_style: Option<&'static str>,
 }
 
 /// Everything the export needs from the app, gathered by the caller.
@@ -437,6 +439,8 @@ pub struct ExportInput<'a> {
     pub repo: PathBuf,
     /// Photo mode: (replay time, camera transform, vertical fov degrees).
     pub still: Option<(f32, Transform, f32)>,
+    /// "fan": trackside handheld telephoto (catch fence, shallow focus, pan blur)
+    pub camera_style: Option<&'static str>,
     /// dash screens: per-car lap/gear stats and car id -> layout key
     pub dash: Option<(
         &'a std::collections::HashMap<u8, crate::dash_hud::CarStats>,
@@ -713,6 +717,7 @@ pub fn export_and_render(
             let p = input.repo.join("models/lmu/trackmaps").join(format!("{stem}.png"));
             p.exists().then(|| p.to_string_lossy().into_owned())
         },
+        camera_style: input.camera_style,
     };
     let shot_path = out_dir.join("shot.json");
     let text = serde_json::to_string(&shot).map_err(|e| e.to_string())?;

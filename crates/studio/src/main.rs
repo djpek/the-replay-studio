@@ -101,6 +101,7 @@ fn parse_args() -> Args {
                     "onboard" => Some(CamMode::Onboard),
                     "relative" => Some(CamMode::Relative),
                     "tv" => Some(CamMode::Tv),
+                    "fan" => Some(CamMode::Fan),
                     "path" => Some(CamMode::Path),
                     _ => None,
                 })
@@ -287,6 +288,8 @@ enum CamMode {
     Relative,
     /// Follow the keyframed camera path.
     Path,
+    /// Trackside fan with a handheld telephoto behind the catch fence.
+    Fan,
 }
 
 #[derive(Resource, Default)]
@@ -344,6 +347,7 @@ fn key_for(cam: &CamState, t: f32, tf: &Transform, fov: f32) -> path::Key {
             CamMode::Chase => path::KeyCam::Chase { car },
             CamMode::Orbit => path::KeyCam::Orbit { car, yaw: cam.yaw, pitch: cam.pitch, dist: cam.orbit_dist },
             CamMode::Tv => path::KeyCam::Tv { car },
+            CamMode::Fan => path::KeyCam::Fan { car },
             CamMode::Onboard => path::KeyCam::Onboard { car, view: cam.onboard_view },
             CamMode::Relative => path::KeyCam::Relative {
                 car,
@@ -1609,6 +1613,7 @@ fn keyboard(
         (KeyCode::Digit4, CamMode::Tv),
         (KeyCode::Digit5, CamMode::Onboard),
         (KeyCode::Digit6, CamMode::Relative),
+        (KeyCode::Digit7, CamMode::Fan),
     ] {
         if keys.just_pressed(k) {
             cam.mode = m;
@@ -1896,6 +1901,15 @@ fn camera_control(
                 }
             }
         }
+        CamMode::Fan => {
+            if let (Some(car), Some(l)) = (cam.car, loaded.as_ref()) {
+                if let Some((p, r, f)) = cams::fan(&l.replay, &l.odo, car, playback.t) {
+                    tf.translation = p;
+                    tf.rotation = r;
+                    fov = f.to_radians();
+                }
+            }
+        }
         CamMode::Tv => {
             if let (Some((p, _)), Some(l)) = (target, loaded.as_ref()) {
                 if !l.tv_spots.is_empty() {
@@ -2034,7 +2048,7 @@ fn ui(
     if !flags.egui_keyboard && !clean {
         if keys.just_pressed(KeyCode::KeyK) {
             if let Ok(tf) = cam_tf.single() {
-                let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard) {
+                let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard | CamMode::Fan) {
                     cur_fov
                 } else if cam.fov > 1.0 {
                     cam.fov
@@ -2077,7 +2091,7 @@ fn ui(
             let now = (cam.mode, cam.car, cam.onboard_view);
             if cam.mode != CamMode::Path && cam.rec_last != Some(now) {
                 if let Ok(tf) = cam_tf.single() {
-                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard) {
+                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard | CamMode::Fan) {
                         cur_fov
                     } else if cam.fov > 1.0 {
                         cam.fov
@@ -2197,6 +2211,7 @@ fn ui(
                     (CamMode::Tv, "4 TV"),
                     (CamMode::Onboard, "5 Onboard"),
                     (CamMode::Relative, "6 Relative"),
+                    (CamMode::Fan, "7 Fan"),
                     (CamMode::Path, "P Path"),
                 ] {
                     ui.selectable_value(&mut cam.mode, m, label);
@@ -2622,6 +2637,10 @@ fn go_to_key(
             cam.mode = CamMode::Tv;
             cam.car = Some(car);
         }
+        path::KeyCam::Fan { car } => {
+            cam.mode = CamMode::Fan;
+            cam.car = Some(car);
+        }
         path::KeyCam::Onboard { car, view } => {
             cam.mode = CamMode::Onboard;
             cam.car = Some(car);
@@ -2674,7 +2693,7 @@ fn path_panel(
             if ui.button("➕ Keyframe  [K]").on_hover_text("keyframe the camera on screen; chase / orbit / TV / onboard keep following the car").clicked() {
                 if let Ok(tf) = cam_tf.single() {
                     let fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
-                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard) { cur_fov } else { fov };
+                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard | CamMode::Fan) { cur_fov } else { fov };
                     cam_path.add(key_for(cam, playback.t, tf, fov));
                 }
             }
@@ -2745,6 +2764,7 @@ fn path_panel(
                     let car_no = match k.cam {
                         path::KeyCam::Chase { car }
                         | path::KeyCam::Tv { car }
+                        | path::KeyCam::Fan { car }
                         | path::KeyCam::Orbit { car, .. }
                         | path::KeyCam::Onboard { car, .. }
                         | path::KeyCam::Relative { car, .. } => {
@@ -3150,6 +3170,7 @@ fn run_export(
     cam_q: Query<(&Transform, &Projection), With<MainCam>>,
     cond: Res<conditions::Conditions>,
     hud: Res<dash_hud::Hud>,
+    cam: Res<CamState>,
 ) {
     let photo = req.1.take();
     if !req.0 && photo.is_none() {
@@ -3236,6 +3257,9 @@ fn run_export(
             .unwrap_or(Vec3::new(-0.5, -0.7, -0.5)),
         repo: repo_dir(),
         still,
+        camera_style: (cam.mode == CamMode::Fan
+            || cam_path.keys.iter().any(|k| matches!(k.cam, path::KeyCam::Fan { .. })))
+        .then_some("fan"),
     };
     if let Err(e) = export::export_and_render(input, &settings, &job) {
         let mut s = job.0.lock().unwrap();

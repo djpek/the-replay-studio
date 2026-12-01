@@ -1548,13 +1548,28 @@ def add_spray(scene, shot, rain, car_paths, frames):
         w = [i * 0.9 / fps for i in range(len(frames))]
         animate(m.node_tree, f'nodes["{noise.name}"].inputs[1].default_value', [w], frames)
         animate(m.node_tree, 'nodes["billow"].inputs[1].default_value', [[x * 0.35 for x in w]], frames)
+        # the spray leaves each rear tyre as a low, wide fan at road level and
+        # rolls up into the big plume further back (front view: a wall of mist
+        # behind the car at wheel height). Same mesh + material, scaled down.
+        for side in (-1.0, 1.0):
+            fan = bpy.data.objects.new(f"spray_{car['id']}_fan{'L' if side < 0 else 'R'}", cone.data)
+            scene.collection.objects.link(fan)
+            fan.parent = root
+            ft = math.radians(5.0)
+            fan.rotation_euler = (math.radians(-90.0) + ft, 0.0, 0.0)
+            fan.scale = (0.85, 0.5, 0.55)
+            fan.location = Vector((side * 0.8, 1.2 + 4.4 * math.cos(ft), 0.45 + 4.4 * math.sin(ft)))
+            fan.visible_shadow = False
         made += 1
     if made:
         scene["lmu_spray"] = 1
         # finer volume grid so the billows / wisps don't smear into haze
         ee = scene.eevee
         # (volume shadows are per light: far too slow with track lights on 8 GB)
-        for k, v in (("volumetric_tile_size", "4"), ("volumetric_samples", 96)):
+        # Tile 4 / 96 slices at full HD sometimes failed to allocate on the 8 GB
+        # card (spray silently missing in about half the renders): coarser grid.
+        for k, v in (("volumetric_tile_size", os.environ.get("LMU_VOL_TILE", "8")),
+                     ("volumetric_samples", int(os.environ.get("LMU_VOL_SAMPLES", "64")))):
             if hasattr(ee, k):
                 try:
                     setattr(ee, k, v)
@@ -2492,6 +2507,13 @@ def build(shot):
     # Depth of field can track the nearest car in frame or use a fixed focus.
     cam_data.dof.use_dof = True
     cam_data.dof.aperture_fstop = max(0.1, float(shot.get("aperture_fstop", 4.0)))
+    if shot.get("camera_style") == "fan":
+        # handheld telephoto from behind the catch fence: car sharp, fence a blur
+        cam_data.dof.aperture_fstop = float(os.environ.get("LMU_FAN_FSTOP", "4.5"))
+        try:
+            add_fan_fence(scene, shot)
+        except Exception as e:  # noqa: BLE001
+            print(f"catch fence failed: {e}", flush=True)
     # onboard: camera sits inside a car -> game-like deep focus (cockpit and road sharp)
     inside = 0
     for i in range(0, len(cl), max(1, len(cl) // 20)):
@@ -2512,6 +2534,10 @@ def build(shot):
                     best = (m, k)
         if best is not None and best[0] < 3.0:
             MIRROR_HOST[0] = CAR_ROOTS[best[1]]
+            try:
+                dirty_windscreen(MIRROR_HOST[0][0])
+            except Exception as e:  # noqa: BLE001
+                print(f"windscreen dirt failed: {e}", flush=True)
     if shot.get("autofocus", True):
         focus, cur = [], None
         for i in range(len(cl)):
@@ -2739,7 +2765,8 @@ def build(shot):
                 shadow_ray_count=2, shadow_step_count=8, use_fast_gi=True,
                 fast_gi_method="GLOBAL_ILLUMINATION", fast_gi_distance=20.0,
                 use_volumetric_shadows=False, shadow_resolution_scale=1.0,
-                shadow_pool_size="1024")
+                # leave GPU memory for the spray volumes on an 8 GB card
+                shadow_pool_size="512" if scene.get("lmu_spray") else "1024")
             if hasattr(ee, "ray_tracing_options"):
                 opt(ee.ray_tracing_options, resolution_scale="1", use_denoise=True,
                     screen_trace_quality=0.5, trace_max_roughness=0.6)
@@ -2918,6 +2945,203 @@ def _render_stats(stats):
 
 if _render_stats not in bpy.app.handlers.render_stats:
     bpy.app.handlers.render_stats.append(_render_stats)
+
+
+WINDSCREEN_DIRT = float(os.environ.get("LMU_WINDSCREEN_DIRT", "1.0"))
+
+
+def dirty_windscreen(root):
+    """A raced windscreen (onboard reference footage): bug splats, fine
+    specks, faint smears and a light film. Only on the car the camera rides
+    in (its outer windscreen material gets a per-object copy)."""
+    if WINDSCREEN_DIRT <= 0:
+        return 0
+    pat = re.compile(r"WINDSHIELD_?OUT|WINDSCREEN_?OUT", re.I)
+    made, n = {}, 0
+    for o in descendants(root):
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or not m.node_tree or not pat.search(m.name):
+                continue
+            if m.name not in made:
+                c = m.copy()
+                c.name = m.name + "_DIRTY"
+                nt = c.node_tree
+                out = next((x for x in nt.nodes if x.type == "OUTPUT_MATERIAL" and x.is_active_output), None) \
+                    or next((x for x in nt.nodes if x.type == "OUTPUT_MATERIAL"), None)
+                if out is None or not out.inputs["Surface"].is_linked:
+                    continue
+                orig = out.inputs["Surface"].links[0].from_socket
+                N = nt.nodes.new
+                L = nt.links.new
+                tc = N("ShaderNodeTexCoord")
+                # splats: sparse round-ish Voronoi cells with ragged edges
+                warp = N("ShaderNodeTexNoise"); warp.inputs["Scale"].default_value = 60.0
+                mix_v = N("ShaderNodeVectorMath"); mix_v.operation = "MULTIPLY_ADD"
+                mix_v.inputs[1].default_value = (0.012, 0.012, 0.012)
+                L(warp.outputs["Color"], mix_v.inputs[0]); L(tc.outputs["Object"], mix_v.inputs[2])
+                L(tc.outputs["Object"], warp.inputs["Vector"])
+                vor = N("ShaderNodeTexVoronoi"); vor.inputs["Scale"].default_value = 22.0
+                L(mix_v.outputs[0], vor.inputs["Vector"])
+                spot = N("ShaderNodeMapRange")
+                spot.inputs["From Min"].default_value = 0.05; spot.inputs["From Max"].default_value = 0.2
+                spot.inputs["To Min"].default_value = 1.0; spot.inputs["To Max"].default_value = 0.0
+                L(vor.outputs["Distance"], spot.inputs["Value"])
+                sel = N("ShaderNodeSeparateColor"); L(vor.outputs["Color"], sel.inputs[0])
+                few = N("ShaderNodeMath"); few.operation = "GREATER_THAN"; few.inputs[1].default_value = 0.8
+                L(sel.outputs[0], few.inputs[0])
+                splat = N("ShaderNodeMath"); splat.operation = "MULTIPLY"
+                L(spot.outputs[0], splat.inputs[0]); L(few.outputs[0], splat.inputs[1])
+                # fine specks
+                sp = N("ShaderNodeTexNoise"); sp.inputs["Scale"].default_value = 320.0; sp.inputs["Detail"].default_value = 1.0
+                L(tc.outputs["Object"], sp.inputs["Vector"])
+                spm = N("ShaderNodeMapRange")
+                spm.inputs["From Min"].default_value = 0.66; spm.inputs["From Max"].default_value = 0.74
+                spm.inputs["To Max"].default_value = 0.55
+                L(sp.outputs["Fac"], spm.inputs["Value"])
+                # faint smears, stretched up the screen (airflow / wiper)
+                sm_v = N("ShaderNodeMapping"); sm_v.inputs["Scale"].default_value = (1.0, 0.25, 1.0)
+                L(tc.outputs["Object"], sm_v.inputs["Vector"])
+                sm = N("ShaderNodeTexNoise"); sm.inputs["Scale"].default_value = 7.0; sm.inputs["Detail"].default_value = 4.0
+                L(sm_v.outputs[0], sm.inputs["Vector"])
+                smm = N("ShaderNodeMapRange")
+                smm.inputs["From Min"].default_value = 0.5; smm.inputs["From Max"].default_value = 0.72
+                smm.inputs["To Max"].default_value = 0.22
+                L(sm.outputs["Fac"], smm.inputs["Value"])
+                a1 = N("ShaderNodeMath"); a1.operation = "MAXIMUM"; L(splat.outputs[0], a1.inputs[0]); L(spm.outputs[0], a1.inputs[1])
+                a2 = N("ShaderNodeMath"); a2.operation = "MAXIMUM"; L(a1.outputs[0], a2.inputs[0]); L(smm.outputs[0], a2.inputs[1])
+                film = N("ShaderNodeMath"); film.operation = "ADD"; film.inputs[1].default_value = 0.035
+                L(a2.outputs[0], film.inputs[0])
+                amt = N("ShaderNodeMath"); amt.operation = "MULTIPLY"; amt.use_clamp = True
+                amt.inputs[1].default_value = 0.85 * WINDSCREEN_DIRT
+                L(film.outputs[0], amt.inputs[0])
+                dirt = N("ShaderNodeBsdfPrincipled")
+                dirt.inputs["Base Color"].default_value = (0.2, 0.17, 0.12, 1.0)
+                dirt.inputs["Roughness"].default_value = 0.85
+                mx = N("ShaderNodeMixShader")
+                L(amt.outputs[0], mx.inputs["Fac"]); L(orig, mx.inputs[1]); L(dirt.outputs[0], mx.inputs[2])
+                L(mx.outputs[0], out.inputs["Surface"])
+                made[m.name] = c
+            slot.link = "OBJECT"
+            slot.material = made[m.name]
+            n += 1
+    if n:
+        print(f"windscreen dirt: {n} slot(s) ({', '.join(made)})", flush=True)
+    return n
+
+
+def spray_alive(scene, shot, out, previewing):
+    """True unless a spray volume is clearly in view and yet doesn't render."""
+    sprays = [o for o in scene.objects if o.name.startswith("spray_")]
+    if not sprays:
+        return True
+    still = shot.get("still_frame") or scene.frame_start
+    scene.frame_set(still)
+    cam = scene.camera
+    inv = cam.matrix_world.inverted()
+    in_view = False
+    for o in sprays:
+        p = inv @ o.matrix_world.translation
+        if -60.0 < p.z < -1.0 and abs(p.x) < -p.z * 1.2 + 3 and abs(p.y) < -p.z * 0.8 + 3:
+            in_view = True
+            break
+    if not in_view:
+        return True
+    rr = scene.render
+    keep = (rr.resolution_percentage, scene.eevee.taa_render_samples, rr.filepath, rr.use_compositing)
+    imgs = []
+    try:
+        # full size: the volumes failed only at full resolution (GPU memory)
+        scene.eevee.taa_render_samples = 1
+        rr.use_compositing = False
+        previewing[0] = True
+        say("STAGE", "checking spray")
+        for k, hide in enumerate((False, True)):
+            for o in sprays:
+                o.hide_render = hide
+            path = os.path.join(out, f"spray_check_{k}.png")
+            rr.filepath = path
+            bpy.ops.render.render(write_still=True)
+            im = bpy.data.images.load(path)
+            imgs.append(np.array(im.pixels[:], dtype=np.float32))
+            bpy.data.images.remove(im)
+    except Exception as e:  # noqa: BLE001
+        print(f"spray check failed: {e}", flush=True)
+        return True
+    finally:
+        for o in sprays:
+            o.hide_render = False
+        previewing[0] = False
+        rr.resolution_percentage, scene.eevee.taa_render_samples, rr.filepath, rr.use_compositing = keep
+        say("STAGE", "rendering")
+    diff = float(np.abs(imgs[0] - imgs[1]).mean()) if len(imgs) == 2 else 1.0
+    print(f"spray check: in view, difference {diff:.5f}", flush=True)
+    return diff > 0.0015
+
+
+def add_fan_fence(scene, shot):
+    """Fan camera: a chain-link catch fence ~2.2 m in front of each spot the
+    camera stands at, facing the track (fixed in the world, so the camera
+    pans behind it). Shallow focus turns it into a soft foreground layer."""
+    cf = shot["camera"]
+    spots, start = [], 0
+    for i in range(1, len(cf) + 1):
+        if i == len(cf) or (Vector(cf[i][0:3]) - Vector(cf[start][0:3])).length > 0.05:
+            spots.append((start, i - 1))
+            start = i
+    mat = bpy.data.materials.new("catch_fence")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes.new, nt.links.new
+    out = N("ShaderNodeOutputMaterial")
+    tc = N("ShaderNodeTexCoord")
+    sep = N("ShaderNodeSeparateXYZ")
+    L(tc.outputs["Object"], sep.inputs[0])
+    wires = []
+    for sign in (1.0, -1.0):
+        m1 = N("ShaderNodeMath"); m1.operation = "MULTIPLY_ADD"; m1.inputs[1].default_value = sign
+        L(sep.outputs["Z"], m1.inputs[0]); L(sep.outputs["X"], m1.inputs[2])
+        d = N("ShaderNodeMath"); d.operation = "DIVIDE"; d.inputs[1].default_value = 0.055
+        L(m1.outputs[0], d.inputs[0])
+        f = N("ShaderNodeMath"); f.operation = "FRACT"; L(d.outputs[0], f.inputs[0])
+        w = N("ShaderNodeMath"); w.operation = "LESS_THAN"; w.inputs[1].default_value = 0.09
+        L(f.outputs[0], w.inputs[0])
+        wires.append(w)
+    mx = N("ShaderNodeMath"); mx.operation = "MAXIMUM"
+    L(wires[0].outputs[0], mx.inputs[0]); L(wires[1].outputs[0], mx.inputs[1])
+    metal = N("ShaderNodeBsdfPrincipled")
+    metal.inputs["Base Color"].default_value = (0.07, 0.09, 0.08, 1.0)
+    metal.inputs["Metallic"].default_value = 0.6
+    metal.inputs["Roughness"].default_value = 0.45
+    clear = N("ShaderNodeBsdfTransparent")
+    mix = N("ShaderNodeMixShader")
+    L(mx.outputs[0], mix.inputs["Fac"]); L(clear.outputs[0], mix.inputs[1]); L(metal.outputs[0], mix.inputs[2])
+    L(mix.outputs[0], out.inputs["Surface"])
+    set_blend(mat, "CLIP")  # writes depth, so depth of field blurs it
+    made = 0
+    for a, b in spots:
+        c = cf[(a + b) // 2]
+        pos = cv(c[0:3])
+        fwd = cam_q(c[3:7]) @ Vector((0, 0, -1))
+        fwd.z = 0
+        if fwd.length < 1e-3:
+            continue
+        fwd.normalize()
+        bpy.ops.mesh.primitive_plane_add(size=1.0)
+        pl = bpy.context.object
+        for col in list(pl.users_collection):
+            col.objects.unlink(pl)
+        scene.collection.objects.link(pl)
+        pl.name = f"catch_fence_{made}"
+        pl.scale = (26.0, 3.6, 1.0)
+        pl.location = pos + fwd * 2.2 + Vector((0, 0, 0.3))
+        # plane's normal (local z) faces the camera, local y up
+        pl.rotation_euler = (-fwd).to_track_quat("Z", "Y").to_euler()
+        pl.data.materials.append(mat)
+        pl.visible_shadow = False
+        made += 1
+    print(f"fan camera: catch fence at {made} spot(s)", flush=True)
 
 
 CAR_ROOTS = []
@@ -3164,25 +3388,20 @@ def main():
 
     bpy.app.handlers.render_write.append(on_write)
     if scene.render.engine != "CYCLES" and scene.get("lmu_spray") and not os.environ.get("LMU_NO_WARMUP"):
-        # EEVEE can start the real render before the spray's volume shader
-        # is compiled (the plume randomly missing): a tiny throwaway render
-        # compiles every shader first
-        rr = scene.render
-        keep = (rr.resolution_percentage, scene.eevee.taa_render_samples, rr.filepath)
-        try:
-            scene.frame_set(shot.get("still_frame") or scene.frame_start)
-            rr.resolution_percentage = 10
-            scene.eevee.taa_render_samples = 1
-            rr.filepath = os.path.join(out, "warmup.png")
-            previewing[0] = True
-            say("STAGE", "compiling shaders")
-            bpy.ops.render.render(write_still=False)
-        except Exception as e:  # noqa: BLE001
-            print(f"warmup failed: {e}", flush=True)
-        finally:
-            previewing[0] = False
-            rr.resolution_percentage, scene.eevee.taa_render_samples, rr.filepath = keep
-            say("STAGE", "rendering")
+        # EEVEE sometimes renders a whole session without the spray volumes
+        # (random, about every other run of the full scene; same scene data;
+        # never in small scenes). Check with two tiny renders, spray on / off:
+        # if spray is in view but changes nothing, restart Blender (same
+        # process, same arguments) and build the scene again.
+        if not spray_alive(scene, shot, out, previewing):
+            tries = int(os.environ.get("LMU_SPRAY_RETRY", "0"))
+            if tries < 2:
+                print(f"spray volumes didn't load: restarting Blender (retry {tries + 1})", flush=True)
+                say("STAGE", "restarting (spray)")
+                os.environ["LMU_SPRAY_RETRY"] = str(tries + 1)
+                sys.stdout.flush()
+                os.execv(bpy.app.binary_path, [bpy.app.binary_path] + sys.argv[1:])
+            print("spray volumes still missing after retries", flush=True)
     if shot.get("still_frame"):
         scene.frame_set(shot["still_frame"])
         try:
@@ -3199,6 +3418,54 @@ def main():
                           f"visible {oe.visible_get()} hide_render {o.hide_render} "
                           f"mat {o.material_slots[0].material.name if o.material_slots else None} link {o.material_slots[0].link if o.material_slots else None}",
                           flush=True)
+            ee = scene.eevee
+            vl = bpy.context.view_layer
+            print("spray debug eevee:", {k: getattr(ee, k, None) for k in (
+                "volumetric_start", "volumetric_end", "volumetric_tile_size", "volumetric_samples",
+                "volumetric_sample_distribution", "use_volumetric_shadows", "volumetric_ray_depth",
+                "shadow_pool_size", "taa_render_samples")}, "view_layer use_volumes", getattr(vl, "use_volumes", None),
+                "vram", vram_total_free(), flush=True)
+            for o in scene.objects:
+                if o.name.startswith("spray_"):
+                    m = o.material_slots[0].material
+                    nt = m.node_tree
+                    sig = sorted((nd.bl_idname, tuple(round(i.default_value, 3) if isinstance(getattr(i, "default_value", None), float) else 0
+                                                      for i in nd.inputs)) for nd in nt.nodes)
+                    links = sorted(f"{l.from_node.bl_idname}.{l.from_socket.identifier}>{l.to_node.bl_idname}.{l.to_socket.identifier}" for l in nt.links)
+                    outn = [nd for nd in nt.nodes if nd.type == "OUTPUT_MATERIAL"]
+                    print(f"spray debug {o.name} flags cam={o.visible_camera} vol={getattr(o, 'visible_volume_scatter', None)} "
+                          f"shadow={o.visible_shadow} display={o.display_type} hide_vp={o.hide_viewport} "
+                          f"coll={[c.name for c in o.users_collection]} excl={[lc.exclude for lc in vl.layer_collection.children]} "
+                          f"verts={len(o.data.vertices)} scale={tuple(round(v, 2) for v in o.matrix_world.to_scale())} "
+                          f"outputs={[(x.name, x.target, x.is_active_output, x.inputs['Volume'].is_linked) for x in outn]} "
+                          f"blend={getattr(m, 'surface_render_method', None)} vol_int={getattr(m, 'volume_intersection_method', None)} "
+                          f"links={len(links)}", flush=True)
+                    with open(os.path.join(shot["out_dir"], f"{o.name}_sig.txt"), "w") as fh:
+                        for nd in sorted(nt.nodes, key=lambda z: z.name):
+                            vals = []
+                            for i in nd.inputs:
+                                v = getattr(i, "default_value", None)
+                                try:
+                                    v = tuple(round(x, 4) for x in v)
+                                except TypeError:
+                                    v = round(v, 4) if isinstance(v, float) else v
+                                vals.append((i.identifier, v, i.is_linked))
+                            props = {k: str(getattr(nd, k)) for k in ("operation", "noise_dimensions", "data_type",
+                                                                    "interpolation_type", "clamp", "use_clamp", "target")
+                                     if hasattr(nd, k)}
+                            fh.write(f"{nd.name} {nd.bl_idname} {props} {vals}\n")
+                        for l in links:
+                            fh.write(l + "\n")
+                        ad = nt.animation_data
+                        if ad and ad.action:
+                            fcs = getattr(ad.action, "fcurves", None)
+                            if fcs is None:
+                                try:
+                                    fcs = ad.action.layers[0].strips[0].channelbag(ad.action_slot).fcurves
+                                except Exception:  # noqa: BLE001
+                                    fcs = []
+                            for fc in fcs:
+                                fh.write(f"fcurve {fc.data_path} {len(fc.keyframe_points)} {round(fc.evaluate(scene.frame_current), 4)}\n")
         except Exception as e:  # noqa: BLE001
             print(f"spray debug failed: {e}", flush=True)
         photo = os.path.join(out, "photo.png")
@@ -3220,6 +3487,12 @@ def main():
                 print(f"preview failed: {e}", flush=True)
         scene.render.filepath = photo
         render_safely(write_still=True)
+        # debug: render the same still again in this session (missing-spray hunt)
+        for k in range(1, int(os.environ.get("LMU_REPEAT", "1"))):
+            scene.render.filepath = os.path.join(out, f"photo_r{k}.png")
+            render_safely(write_still=True)
+            print(f"repeat render {k} done", flush=True)
+        scene.render.filepath = photo
         vf, _ = finish_look(shot.get("look", "clean"), shot.get("look_params"))
         if vf and os.path.exists(photo):
             tmp = photo + ".look.png"
