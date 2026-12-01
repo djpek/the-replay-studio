@@ -533,8 +533,101 @@ MIC_EQ = [("lowshelf", 140.0, 19.0, 0.7), ("peak", 50.0, 6.0, 0.8), ("peak", 190
 
 # the game's cockpit recording already has the boom; matched to real 720S
 # onboard (IMSA Road Atlanta 2026): tight low end, punchy 120-250 Hz
-MIC_EQ_COCKPIT = [("lowshelf", 115.0, -15.0, 0.7), ("peak", 190.0, 7.0, 0.9),
-                  ("low", 7500.0, 0.0, 0.6)]
+MIC_EQ_COCKPIT = [("lowshelf", 115.0, -15.0, 0.7), ("peak", 190.0, 5.5, 0.9),
+                  ("highshelf", 2200.0, 4.5, 0.7), ("low", 9000.0, 0.0, 0.6)]
+
+
+def _velvet(ms, seed, tau_ms, density=2000.0):
+    """Sparse random +-1 impulse response with an exponential decay: a cheap,
+    smooth decorrelator (each seed gives an independent 'cabin')."""
+    rng = np.random.default_rng(seed)
+    N = int(SR * ms / 1000)
+    taps = np.sort(rng.choice(N, max(8, int(N / SR * density)), replace=False))
+    ir = np.zeros(N)
+    ir[taps] = rng.choice([-1.0, 1.0], len(taps)) * np.exp(-taps / (SR * tau_ms / 1000))
+    return ir / np.sqrt((ir ** 2).sum())
+
+
+def stereo_cabin(x):
+    """Mono -> stereo like a stereo camera mic in a hard cockpit (target band
+    L/R correlations from real 720S onboard: ~0.85 bass, ~0.43 mids, ~0 highs).
+    Mid/side per band: L,R = a*b +- c*d with d a decorrelated copy, so the
+    correlation is exactly a^2 - c^2 and the bass stays solid."""
+    from scipy.signal import butter, sosfilt, fftconvolve
+    bands = [(sosfilt(butter(4, 250, "low", fs=SR, output="sos"), x), 0.92),
+             (sosfilt(butter(4, [250, 1000], "band", fs=SR, output="sos"), x), 0.45),
+             (sosfilt(butter(4, 1000, "high", fs=SR, output="sos"), x), -0.05)]
+    L = np.zeros(len(x))
+    R = np.zeros(len(x))
+    for k, (b, corr) in enumerate(bands):
+        rho = (1.0 + corr) / 2.0
+        d = fftconvolve(b, _velvet(30, 11 + k, 9))[: len(x)]
+        L += math.sqrt(rho) * b + math.sqrt(1 - rho) * d
+        R += math.sqrt(rho) * b - math.sqrt(1 - rho) * d
+    return L.astype(np.float32), R.astype(np.float32)
+
+
+# cockpit panel / cage / dash modes (Hz, Q, pan): they ring when an engine
+# harmonic sweeps through them with the revs
+CABIN_MODES = [(88, 14, 0.0), (141, 18, 0.05), (226, 22, -0.1), (312, 20, 0.15), (455, 26, -0.35),
+               (680, 30, 0.5), (1040, 28, -0.7), (1580, 24, 0.3), (2350, 20, -0.4)]
+
+
+def cabin_resonance(x, level=0.3):
+    """Parallel high-Q band-passes on the engine: things resonating in the car."""
+    from scipy.signal import lfilter
+    L = np.zeros(len(x))
+    R = np.zeros(len(x))
+    for f0, q, pan in CABIN_MODES:
+        w = 2 * math.pi * f0 / SR
+        al = math.sin(w) / (2 * q)
+        b = np.array([al, 0.0, -al]) / (1 + al)
+        a = np.array([1 + al, -2 * math.cos(w), 1 - al]) / (1 + al)
+        y = lfilter(b, a, x)
+        L += y * math.sqrt(0.5 * (1 - pan))
+        R += y * math.sqrt(0.5 * (1 + pan))
+    k = level * (np.sqrt(np.mean(x ** 2)) + 1e-9) / (np.sqrt(np.mean((L + R) ** 2) / 2) + 1e-9)
+    return (L * k).astype(np.float32), (R * k).astype(np.float32)
+
+
+def cabin_rattles(speed, kerb, level, n, seed=7):
+    """Little things moving in the cockpit: short ticks / rattles / creaks at
+    random spots in the stereo field, busier with speed and on kerbs, plus a
+    low thump on kerb hits."""
+    rng = np.random.default_rng(seed)
+    L = np.zeros(n, dtype=np.float32)
+    R = np.zeros(n, dtype=np.float32)
+    rate = (0.6 + 3.5 * np.clip(speed / 60.0, 0, 1.5) + 20.0 * kerb) / SR
+    hits = np.where(rng.random(n) < rate)[0]
+    for k in hits:
+        dur = rng.uniform(0.003, 0.025)
+        m = int(SR * dur)
+        if k + m >= n:
+            continue
+        t = np.arange(m) / SR
+        f0 = rng.uniform(1200, 5000)
+        burst = band(noise(m), f0 * 0.7, min(f0 * 1.4, SR / 2 - 100)) * np.exp(-t / (dur * 0.35))
+        if rng.random() < 0.25:  # a rattle: a few quick repeats
+            rep_ = int(SR * rng.uniform(0.008, 0.02))
+            burst = np.concatenate([burst, np.zeros(rep_ * 3)])
+            for r in range(1, 4):
+                burst[r * rep_: r * rep_ + m] += burst[:m] * (0.6 ** r)
+        amp = level * rng.lognormal(0, 0.6)
+        pan = np.clip(rng.normal(0, 0.55), -1, 1)
+        e = min(n, k + len(burst))
+        L[k:e] += (burst[: e - k] * amp * math.sqrt(0.5 * (1 - pan))).astype(np.float32)
+        R[k:e] += (burst[: e - k] * amp * math.sqrt(0.5 * (1 + pan))).astype(np.float32)
+    # kerb thumps (chassis)
+    on = np.where(np.diff((kerb > 0.5).astype(int)) == 1)[0]
+    for k in on:
+        m = int(SR * 0.08)
+        if k + m >= n:
+            continue
+        t = np.arange(m) / SR
+        th = np.sin(2 * np.pi * rng.uniform(55, 90) * t) * np.exp(-t / 0.025) * level * 6
+        L[k:k + m] += th.astype(np.float32)
+        R[k:k + m] += th.astype(np.float32)
+    return L, R
 
 
 def onboard_mic(mix, speed, cockpit=False):
@@ -671,15 +764,17 @@ def main():
             tt = t_emit[m]
             r0 = float(np.interp(w0, tf, rpm_f))
             before = r0 + (pre - r0) * np.clip((tt - w0) / max(te - w0, 1e-3), 0, 1)
-            after = post + (pre - post) * np.exp(-np.clip(tt - te, 0, None) / 0.012)
+            after = post + (pre - post) * np.exp(-np.clip(tt - te, 0, None) / 0.022)
             rpm[m] = np.where(tt < te, before, after)
             # the replay's own throttle drop at the shift (one 30 Hz frame,
             # stretched to ~66 ms) made the gap too long: hold the throttle,
             # then a short real-GT3-like ~25 ms cut
             thr[m] = float(thr_f[max(0, i - 4):i + 4].max())
-            g = np.clip((tt - (te - 0.004)) / 0.004, 0, 1) * np.clip(1 - (tt - (te + 0.018)) / 0.008, 0, 1)
-            cut[m] = 1.0 - 0.9 * g
-            thr[m] = np.where(g > 0.5, 0.05, thr[m])
+            # a soft dip, not a mute: raised-cosine ~35 ms, about half volume
+            u = np.clip((tt - (te - 0.012)) / 0.035, 0, 1)
+            g = 0.5 - 0.5 * np.cos(2 * np.pi * u)
+            cut[m] = 1.0 - 0.5 * g
+            thr[m] = thr[m] * (1.0 - 0.6 * g)
         for i in downs:
             te = tf[i]
             m = (t_emit >= te) & (t_emit < te + 0.35)
@@ -696,6 +791,11 @@ def main():
             "engineRPM": rpm, "filteredThrottle": thr, "throttle": thr,
             "velocity": spd, "brake": brk,
             "wheelRPM_Avg": spd / (2 * math.pi * 0.34) * 60.0,
+            # gearbox whine keys (cockpit banks): output shaft ~ wheels x final
+            # drive, torque + on power / - on the overrun. Missing, the whine
+            # played at a fixed pitch (a steady ~2.3 kHz whistle)
+            "transmissionRPM": spd / (2 * math.pi * 0.34) * 60.0 * 3.6,
+            "transmissionTorque": thr * 110.0 - (1.0 - thr) * 35.0 * (spd > 5.0),
             "slipSpeedAvg": slip,
             "availForceAvg": 6000.0 + spd ** 2 * 1.2,
             "suspensionMax": np.full(n, 0.3),
@@ -703,7 +803,24 @@ def main():
             "dirtAvg": np.zeros(n), "waterDepthAvg": np.zeros(n),
             "tractionControlCut": np.zeros(n), "pitLimiterCut": np.zeros(n),
         }
-        mono = synth_car(loops, car_dir, env, n) * cut
+        side_l = side_r = None
+        if cockpit_bank and _rides:
+            # the game's separate left / right inside-wind recordings keep their sides
+            nm = lambda l: os.path.basename(l[0].replace("\\", "/")).lower()
+            ll = [l for l in loops if re.search(r"_l_in|_left", nm(l))]
+            rr = [l for l in loops if re.search(r"_r_in|_right", nm(l))]
+            center = [l for l in loops if l not in ll and l not in rr]
+            side_l, side_r = synth_car(ll, car_dir, env, n), synth_car(rr, car_dir, env, n)
+            # low wind rumble reaches both sides of the mic alike: share it
+            from scipy.signal import butter as _bt, sosfilt as _sf
+            _lo = _bt(4, 300, "low", fs=SR, output="sos")
+            low_l, low_r = _sf(_lo, side_l), _sf(_lo, side_r)
+            shared = (low_l + low_r) * 0.5
+            side_l = (side_l - low_l + shared).astype(np.float32)
+            side_r = (side_r - low_r + shared).astype(np.float32)
+            mono = synth_car(center, car_dir, env, n) * cut
+        else:
+            mono = synth_car(loops, car_dir, env, n) * cut
         mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n, down_at=down_at)
         # Doppler pitch: resample the mono signal along emitted time
         src = t_emit * SR
@@ -714,8 +831,18 @@ def main():
         gain = np.interp(ts, tf, np.where(present, 1.0 / np.maximum(dist, 4.0) * 4.0, 0.0)).astype(np.float32)
         side = np.einsum("ij,ij->i", (pos - cam) / np.maximum(dist, 1e-3)[:, None], right)
         pan = np.interp(ts, tf, np.clip(side, -1, 1))
-        L += mono * gain * np.sqrt(0.5 * (1 - pan)).astype(np.float32)
-        R += mono * gain * np.sqrt(0.5 * (1 + pan)).astype(np.float32)
+        if side_l is not None:
+            # riding in the car: a stereo cabin instead of a panned point source
+            cl, cr = stereo_cabin(mono)
+            lvl = float(np.sqrt(np.mean(mono ** 2))) * 0.1
+            rl, rr_ = cabin_rattles(spd, kerb_f_emit, lvl, n)
+            ml, mr = cabin_resonance(mono)
+            L += (cl + side_l + rl + ml) * gain
+            R += (cr + side_r + rr_ + mr) * gain
+            print("  stereo cabin, rattles, panel resonances")
+        else:
+            L += mono * gain * np.sqrt(0.5 * (1 - pan)).astype(np.float32)
+            R += mono * gain * np.sqrt(0.5 * (1 + pan)).astype(np.float32)
         used += 1
         # the camera rides in this car? (onboard mic colouring below)
         inside = (dist[present] < 3.0).mean() if present.any() else 0.0
