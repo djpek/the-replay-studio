@@ -2821,11 +2821,14 @@ def shrink_far_textures(cam_points, frames_n):
                     if n.type == "TEX_IMAGE" and n.image:
                         best[n.image.name] = min(best.get(n.image.name, 1e9), d)
     shrunk = 0
+    tight = bool(scene.get("lmu_spray")) and os.environ.get("LMU_TEX_TIGHT", "0") == "1"
     for name, d in best.items():
         im = bpy.data.images.get(name)
         if im is None or im.size[0] * im.size[1] == 0:
             continue
         cap = 2048 if d < 25 else 1024 if d < 120 else 512 if d < 500 else 256
+        if tight and d >= 25:
+            cap //= 2  # spray volumes need GPU memory too (8 GB card ran full)
         w, h = im.size
         if max(w, h) > cap:
             k = cap / max(w, h)
