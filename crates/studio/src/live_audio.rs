@@ -42,7 +42,17 @@ struct Pack {
     rpms: Vec<f32>,
     on: Vec<Arc<Vec<f32>>>,
     off: Vec<Arc<Vec<f32>>>,
+    /// cockpit-bank loops with the onboard mic EQ (camera riding in the car)
+    on_in: Option<Vec<Arc<Vec<f32>>>>,
+    off_in: Option<Vec<Arc<Vec<f32>>>>,
 }
+
+/// Throttle easing like the game's filteredThrottle (s): the replay's
+/// throttle is coarse and flickers, so the sound followed every jump.
+const THR_ATTACK: f32 = 0.22;
+const THR_RELEASE: f32 = 0.10;
+/// Onboard cameras sit left of centre: real onboard audio is ~6 dB left-heavy.
+const ONBOARD_RIGHT: f32 = 0.51;
 
 #[derive(Resource)]
 pub struct LiveAudio {
@@ -58,6 +68,7 @@ pub struct LiveAudio {
     wind_data: Option<Arc<Vec<f32>>>,
     last_cam: Option<Vec3>,
     cam_vel: Vec3,
+    thr: HashMap<u8, f32>,
 }
 
 impl Default for LiveAudio {
@@ -74,6 +85,7 @@ impl Default for LiveAudio {
             wind_data: None,
             last_cam: None,
             cam_vel: Vec3::ZERO,
+            thr: default(),
         }
     }
 }
@@ -106,7 +118,16 @@ fn load_pack(car: &str) -> Option<Arc<Pack>> {
         on.push(read_wav(&d.join(format!("r{}_on.wav", *r as i32)))?);
         off.push(read_wav(&d.join(format!("r{}_off.wav", *r as i32)))?);
     }
-    Some(Arc::new(Pack { rpms, on, off }))
+    let (mut on_in, mut off_in) = (None, None);
+    if meta["inside"].as_bool() == Some(true) {
+        let a: Option<Vec<_>> = rpms.iter().map(|r| read_wav(&d.join(format!("r{}_on_in.wav", *r as i32)))).collect();
+        let b: Option<Vec<_>> = rpms.iter().map(|r| read_wav(&d.join(format!("r{}_off_in.wav", *r as i32)))).collect();
+        if a.is_some() && b.is_some() {
+            on_in = a;
+            off_in = b;
+        }
+    }
+    Some(Arc::new(Pack { rpms, on, off, on_in, off_in }))
 }
 
 /// Start the mixer thread feeding pw-cat.
@@ -250,12 +271,24 @@ pub fn live_audio(
             };
             let vcar = if vcar.length() > 150.0 { Vec3::ZERO } else { vcar };
             let rpm = if s.rpm > 100.0 { s.rpm } else { 2500.0 + vcar.length() * 80.0 };
-            let thr = s.throttle.clamp(0.0, 1.0);
+            let raw = s.throttle.clamp(0.0, 1.0);
+            let gdt = dt * speed;
+            let st = la.thr.entry(id).or_insert(raw);
+            let tau = if raw > *st { THR_ATTACK } else { THR_RELEASE };
+            *st += (raw - *st) * (1.0 - (-gdt / tau).exp());
+            let thr = *st;
+            // riding in this car: its cockpit recording, no falloff / Doppler,
+            // left-heavy like a real onboard camera
+            let onboard = dist < 3.0 && pack.on_in.is_some();
             let dir = (p - cp).normalize_or_zero();
-            let doppler = ((343.0 + dir.dot(la.cam_vel)) / (343.0 + dir.dot(vcar))).clamp(0.5, 2.0);
+            let doppler = if onboard { 1.0 } else { ((343.0 + dir.dot(la.cam_vel)) / (343.0 + dir.dot(vcar))).clamp(0.5, 2.0) };
             let att = 6.0 / dist.max(6.0);
             let side = dir.dot(right).clamp(-1.0, 1.0);
-            let (pl, pr) = ((0.5 * (1.0 - side)).sqrt(), (0.5 * (1.0 + side)).sqrt());
+            let (pl, pr) = if onboard {
+                (0.8, 0.8 * ONBOARD_RIGHT)
+            } else {
+                ((0.5 * (1.0 - side)).sqrt(), (0.5 * (1.0 + side)).sqrt())
+            };
             // crossfade between the rpm points
             let n = pack.rpms.len();
             let mut w = vec![0f32; n];
@@ -272,9 +305,13 @@ pub fn live_audio(
                     }
                 }
             }
+            let (on_set, off_set, base) = match (onboard, &pack.on_in, &pack.off_in) {
+                (true, Some(a), Some(b)) => (a, b, 100usize),
+                _ => (&pack.on, &pack.off, 0usize),
+            };
             for i in 0..n {
-                for (j, (data, tw)) in [(&pack.on[i], thr.sqrt()), (&pack.off[i], (1.0 - thr).sqrt())].into_iter().enumerate() {
-                    let key = (id, (i * 2 + j) as u8);
+                for (j, (data, tw)) in [(&on_set[i], thr.sqrt()), (&off_set[i], (1.0 - thr).sqrt())].into_iter().enumerate() {
+                    let key = (id, (base + i * 2 + j) as u8);
                     let g = la.volume * att * w[i] * tw;
                     let rate = (rpm / pack.rpms[i] * speed * doppler).clamp(0.25, 4.0);
                     targets.insert(key, (g * pl, g * pr, rate));

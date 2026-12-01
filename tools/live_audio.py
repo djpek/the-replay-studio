@@ -9,6 +9,8 @@ as tools/engine_audio.py) at a few engine speeds, on and off throttle:
   models/lmu/audio/<car>/meta.json                        {"rpms": [...]}
 plus models/lmu/audio/wind.wav (a wind loop). The studio crossfades them by
 the replay's rpm and throttle and pitches them in between.
+Cars with a cockpit ('inside') bank also get r<rpm>_on_in.wav / _off_in.wav
+(the cockpit recording with the onboard camera mic EQ) for onboard cameras.
 """
 import glob
 import json
@@ -49,16 +51,8 @@ def seamless(x):
     return np.concatenate([head, seg[f:n]])
 
 
-def render_car(car_dir):
-    name = os.path.basename(car_dir)
-    js = sorted(glob.glob(os.path.join(car_dir, "Extracted", "**", "*-snd.json"), recursive=True))
-    if not js:
-        return False
-    loops, _ = ea.outside_engine(ea.load_json_loose(js[-1]))
-    if not loops:
-        return False
-    d = os.path.join(OUT, name)
-    os.makedirs(d, exist_ok=True)
+def _loops(loops, car_dir, eq=None):
+    from scipy.signal import lfilter
     n = int((LOOP + FADE + 0.5) * SR)
     out = {}
     for rpm in RPMS:
@@ -70,12 +64,46 @@ def render_car(car_dir):
                 "slipSpeedAvg": c(0.0), "availForceAvg": c(6000.0), "suspensionMax": c(0.3),
                 "kerb": c(0.0), "dirtAvg": c(0.0), "waterDepthAvg": c(0.0),
                 "tractionControlCut": c(0.0), "pitLimiterCut": c(0.0),
+                # gearbox whine at a mid road speed (cockpit banks)
+                "transmissionRPM": c(rpm * 0.8), "transmissionTorque": c(110.0 if thr else -35.0),
             }
-            out[(rpm, thr)] = seamless(ea.synth_car(loops, car_dir, env, n))
+            x = ea.synth_car(loops, car_dir, env, n).astype(np.float64)
+            for kind, f0, g, q in (eq or []):
+                if kind == "low" and f0 >= SR / 2:
+                    continue
+                b, a = ea._biquad(kind, f0, g, q)
+                x = lfilter(b, a, x)
+            out[(rpm, thr)] = seamless(x.astype(np.float32))
+    return out
+
+
+def _write_set(d, out, suffix=""):
     peak = max(float(np.abs(x).max()) for x in out.values()) or 1.0
     for (rpm, thr), x in out.items():
-        write(os.path.join(d, f"r{rpm}_{'on' if thr else 'off'}.wav"), x / peak * 0.9)
-    json.dump({"rpms": list(RPMS)}, open(os.path.join(d, "meta.json"), "w"))
+        write(os.path.join(d, f"r{rpm}_{'on' if thr else 'off'}{suffix}.wav"), x / peak * 0.9)
+
+
+def render_car(car_dir, inside_only=False):
+    name = os.path.basename(car_dir)
+    js = sorted(glob.glob(os.path.join(car_dir, "Extracted", "**", "*-snd.json"), recursive=True))
+    if not js:
+        return False
+    bank = ea.load_json_loose(js[-1])
+    loops, _ = ea.outside_engine(bank)
+    if not loops:
+        return False
+    d = os.path.join(OUT, name)
+    os.makedirs(d, exist_ok=True)
+    if not inside_only:
+        _write_set(d, _loops(loops, car_dir))
+    ins = ea.inside_engine(bank)
+    has_in = False
+    if ins and ins[0]:
+        # engine + whine only (wind comes from the studio's own wind loop)
+        il = [l for l in ins[0] if "wind" not in l[0].lower()]
+        _write_set(d, _loops(il, car_dir, ea.MIC_EQ_COCKPIT), "_in")
+        has_in = True
+    json.dump({"rpms": list(RPMS), "inside": has_in}, open(os.path.join(d, "meta.json"), "w"))
     return True
 
 
@@ -102,10 +130,14 @@ def main():
     done = 0
     for nm in names:
         d = os.path.join(VEH, nm)
-        if os.path.exists(os.path.join(OUT, nm, "meta.json")):
-            continue
+        meta = os.path.join(OUT, nm, "meta.json")
+        inside_only = False
+        if os.path.exists(meta):
+            if "inside" in json.load(open(meta)):
+                continue
+            inside_only = True  # older pack: add the cockpit loops only
         try:
-            if render_car(d):
+            if render_car(d, inside_only):
                 done += 1
                 print(f"  {nm}", flush=True)
         except Exception as e:  # noqa: BLE001
