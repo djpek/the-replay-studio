@@ -1033,7 +1033,9 @@ def light_scale(prop, is_lamp, mat=""):
         # a bright LED that cuts through spray in daylight
         return (4.0 + 1.0 * night) * wetb
     if prop == "brakelights":
-        return (1.5 + 1.0 * night) * wetb
+        # light units scale emission by the lens albedo's brightness (made
+        # for white LEDs): a dark red tail lens came out at ~1/10th
+        return (6.0 + 3.0 * night) * wetb
     return 1.0
 
 
@@ -3161,6 +3163,26 @@ def main():
             say("FRAME", f"{sc.frame_current} {n} {time.time() - t0:.1f}")
 
     bpy.app.handlers.render_write.append(on_write)
+    if scene.render.engine != "CYCLES" and scene.get("lmu_spray") and not os.environ.get("LMU_NO_WARMUP"):
+        # EEVEE can start the real render before the spray's volume shader
+        # is compiled (the plume randomly missing): a tiny throwaway render
+        # compiles every shader first
+        rr = scene.render
+        keep = (rr.resolution_percentage, scene.eevee.taa_render_samples, rr.filepath)
+        try:
+            scene.frame_set(shot.get("still_frame") or scene.frame_start)
+            rr.resolution_percentage = 10
+            scene.eevee.taa_render_samples = 1
+            rr.filepath = os.path.join(out, "warmup.png")
+            previewing[0] = True
+            say("STAGE", "compiling shaders")
+            bpy.ops.render.render(write_still=False)
+        except Exception as e:  # noqa: BLE001
+            print(f"warmup failed: {e}", flush=True)
+        finally:
+            previewing[0] = False
+            rr.resolution_percentage, scene.eevee.taa_render_samples, rr.filepath = keep
+            say("STAGE", "rendering")
     if shot.get("still_frame"):
         scene.frame_set(shot["still_frame"])
         photo = os.path.join(out, "photo.png")
