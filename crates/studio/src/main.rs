@@ -2214,8 +2214,16 @@ fn ui(
                     .on_hover_text("Live sound preview: engines of the nearby cars + wind (M). Renders get the full mix.");
                 if sound.enabled {
                     ui.add(egui::Slider::new(&mut sound.volume, 0.0..=1.5).show_value(false))
-                        .on_hover_text("volume");
+                        .on_hover_text("engine volume");
                     ui.checkbox(&mut sound.wind, "wind");
+                    if sound.wind {
+                        ui.add(
+                            egui::Slider::new(&mut sound.wind_volume, 0.0..=3.0)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                .custom_parser(|t| t.trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
+                        )
+                        .on_hover_text("wind volume, on its own (up to 300%)");
+                    }
                 }
                 if matches!(cam.mode, CamMode::Onboard | CamMode::Relative | CamMode::Path) {
                     ui.toggle_value(&mut cam.shake_win, "📳 Shake")
@@ -2959,7 +2967,10 @@ fn path_panel(
                     .on_hover_text("Wind on the camera's mic, growing with the camera's speed: best on relative, orbit and onboard cameras");
                 ui.add_enabled(
                     settings.wind_noise,
-                    egui::Slider::new(&mut settings.wind_level, 0.1..=3.0).step_by(0.05).suffix("×"),
+                    egui::Slider::new(&mut settings.wind_level, 0.1..=3.0)
+                        .step_by(0.05)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .custom_parser(|t| t.trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
                 );
             });
             ui.end_row();

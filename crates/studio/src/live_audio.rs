@@ -49,6 +49,8 @@ pub struct LiveAudio {
     pub enabled: bool,
     pub volume: f32,
     pub wind: bool,
+    /// wind loudness on its own (1 = 100%, up to 3 = 300%)
+    pub wind_volume: f32,
     mix: Arc<Mutex<Mix>>,
     started: bool,
     failed: bool,
@@ -64,6 +66,7 @@ impl Default for LiveAudio {
             enabled: false,
             volume: 0.7,
             wind: true,
+            wind_volume: 1.0,
             mix: default(),
             started: false,
             failed: false,
@@ -282,7 +285,7 @@ pub fn live_audio(
         if la.wind {
             if let Some(wd) = la.wind_data.clone() {
                 let v = la.cam_vel.length();
-                let g = la.volume * 0.35 * ((v / 70.0).powi(2)).min(2.0);
+                let g = la.wind_volume * 0.35 * ((v / 70.0).powi(2)).min(2.0);
                 targets.insert((255, 0), (g * 0.7, g * 0.7, 1.0));
                 new_data.push(((255, 0), wd));
             }
