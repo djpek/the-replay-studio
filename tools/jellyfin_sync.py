@@ -18,11 +18,34 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 RENDERS = os.path.join(REPO, "renders")
 DEST = os.environ.get("LMU_JELLYFIN_DIR", os.path.expanduser("~/Videos/LMU Replay Studio"))
+# Moonfin (iOS) can't show Jellyfin photo albums ("Playback failed"): photos go
+# in as short still videos by default. LMU_JELLYFIN_PHOTOS=png keeps the PNGs.
+PHOTO_MODE = os.environ.get("LMU_JELLYFIN_PHOTOS", "video")
+PHOTO_SECONDS = 8
+
+
+def photo_clip(src, dst):
+    """A still photo as an 8 s H.264 clip (plays everywhere, tiny file)."""
+    if os.path.exists(dst):
+        return False
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".part.mp4"
+    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-framerate", "30", "-i", src,
+                        "-t", str(PHOTO_SECONDS), "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                        "-c:v", "libx264", "-preset", "medium", "-tune", "stillimage", "-crf", "16",
+                        "-profile:v", "high", "-movflags", "+faststart", tmp])
+    if r.returncode != 0:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return False
+    os.replace(tmp, dst)
+    return True
 
 
 def link(src, dst):
@@ -64,9 +87,12 @@ def sync_one(d):
     for f, sub, suffix in (("video.mp4", "Videos", ""), ("video_telemetry.mp4", "Videos", " - telemetry"),
                            ("photo.png", "Photos", "")):
         src = os.path.join(d, f)
-        if os.path.isfile(src) and os.path.getsize(src) > 0:
-            ext = os.path.splitext(f)[1]
-            n += link(src, os.path.join(DEST, sub, track, f"{title}{suffix}{ext}"))
+        if not (os.path.isfile(src) and os.path.getsize(src) > 0):
+            continue
+        if f == "photo.png" and PHOTO_MODE != "png":
+            n += photo_clip(src, os.path.join(DEST, sub, track, f"{title}.mp4"))
+        else:
+            n += link(src, os.path.join(DEST, sub, track, f"{title}{suffix}{os.path.splitext(f)[1]}"))
     return n
 
 
