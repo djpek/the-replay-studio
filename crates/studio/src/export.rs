@@ -290,7 +290,7 @@ impl Default for ExportSettings {
             flash: 0,
             flash_all: false,
             rain_light: 0,
-            tab: 0,
+            tab: std::env::var("LMU_UI_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             light_sync: true,
             mirrors: std::env::var("LMU_MIRRORS")
                 .ok()
