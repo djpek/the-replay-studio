@@ -1719,18 +1719,34 @@ def flash_starts(car, n, fps, mode, rh):
     return []
 
 
-def headlight_series(car, n, fps):
+def car_lights(car):
+    """This car's lights: the Lights window's own settings for it, else the
+    'All cars' ones."""
     L = LIGHTS
+    per = (L.get("per_car") or {}).get(str(car.get("id")))
+    e = {k: L.get(k, d) for k, d in (("headlights", 1.0), ("tail", 1.0), ("brake", 1.0), ("rain", "auto"),
+                                      ("flash", "off"), ("sync", False))}
+    e["flashes"] = bool(L.get("flash_all")) or car.get("id") in (L.get("flash_cars") or [])
+    if per:
+        e.update(per)
+        e["flashes"] = True
+    return e
+
+
+def headlight_series(car, n, fps, E=None):
+    L = LIGHTS
+    E = E or car_lights(car)
     cid = car.get("id")
+    k_head = float(E["headlights"])
     rh = L.get("replay_headlights")
     base = [1.0] * n
-    if L.get("sync") and rh and rh[0] == cid and rh[1]:
+    if E["sync"] and rh and rh[0] == cid and rh[1]:
         vals = list(rh[1][:n]) + [rh[1][-1]] * max(0, n - len(rh[1]))
         base = [1.0 if v > 0.5 else 0.0 for v in vals]
         print(f"lights: car {cid} headlights synced to the replay ({sum(base) / n:.0%} on)", flush=True)
-    mode = L.get("flash", "off")
-    if mode == "off" or not (L.get("flash_all") or cid in (L.get("flash_cars") or [])):
-        return base
+    mode = E["flash"]
+    if mode == "off" or not E["flashes"]:
+        return [v * k_head for v in base]
     starts = flash_starts(car, n, fps, mode, rh)
     out = list(base)
     # a double high-beam flash: 0.12 s bright, 0.1 s normal, 0.12 s bright
@@ -1741,14 +1757,14 @@ def headlight_series(car, n, fps):
                 out[i] = 2.6
     if starts:
         print(f"lights: car {cid} flashes {len(starts)}x ({mode})", flush=True)
-    return out
+    return [v * k_head for v in out]
 
 
 def light_series(car, frames_n, fps):
     """Per-frame values for the car's light switches, from the replay and
     the studio's Lights tab."""
-    L = LIGHTS
-    tail_k, brake_k = float(L.get("tail", 1.0)), float(L.get("brake", 1.0))
+    E = car_lights(car)
+    tail_k, brake_k = float(E["tail"]), float(E["brake"])
     brake = list(car.get("brake") or [0.0] * frames_n)
     # race cars run their tail lights all the time; the brake lights the same
     # LEDs at full (the game blends only switch them on with the brake)
@@ -1758,9 +1774,11 @@ def light_series(car, frames_n, fps):
         g = min(1.0, g + b * 0.5 / fps) if b > 0.25 else max(0.0, g - 0.12 / fps)
         glow.append(g * brake_k)
     # the rear rain light: on whenever the track is wet (FIA: wet races), or forced
-    rmode = L.get("rain", "auto")
+    rmode = E["rain"]
     rl = 1.0 if rmode == "on" else 0.0 if rmode == "off" else (1.0 if RAIN_LEVEL > 0 or WETNESS > 0.08 else 0.0)
-    return {"headlights": headlight_series(car, frames_n, fps), "brakelights": brake_on,
+    if E is not LIGHTS and (LIGHTS.get("per_car") or {}).get(str(car.get("id"))):
+        print(f"lights: car {car.get('id')} has its own lights {({k: E[k] for k in ('headlights', 'tail', 'brake', 'rain', 'flash', 'sync')})}", flush=True)
+    return {"headlights": headlight_series(car, frames_n, fps, E), "brakelights": brake_on,
             "rainlight": [rl] * frames_n, "brake_glow": glow, "cockpit": [0.0] * frames_n}
 
 
@@ -2372,7 +2390,11 @@ def build(shot):
     LIGHTS.clear()
     LIGHTS.update(shot.get("lights") or {})
     SHOT_CARS[:] = shot.get("cars") or []
-    HEADLIGHTS[0] = float(os.environ.get("LMU_HEADLIGHTS") or LIGHTS.get("headlights", shot.get("headlights", 1.0)))
+    # per-car headlight brightness is baked into each car's light values
+    # (car_lights); LMU_HEADLIGHTS scales every car on top
+    HEADLIGHTS[0] = float(os.environ.get("LMU_HEADLIGHTS") or 1.0)
+    if "headlights" not in LIGHTS and "headlights" in shot:
+        LIGHTS["headlights"] = shot["headlights"]
     global RAIN_LEVEL, DAYLIGHT, WETNESS
     RAIN_LEVEL = float(shot.get("rain", 0.0) or 0.0)
     WETNESS = float(shot.get("wetness") or 0.0)

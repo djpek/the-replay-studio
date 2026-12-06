@@ -63,6 +63,8 @@ pub struct ExportSettings {
     pub tab: u8,
     /// headlights of the player car follow the replay's telemetry (on/off, flashes)
     pub light_sync: bool,
+    /// per-car light overrides (Lights window); other cars use the fields above
+    pub car_lights: std::collections::HashMap<u8, LightSet>,
     /// Only cars that come within this distance of the camera are exported.
     pub car_radius: f32,
     /// Wind noise on the camera mic (grows with the camera's speed), and its level.
@@ -236,6 +238,51 @@ impl ExportSettings {
     }
 }
 
+/// One car's lights (Lights window).
+#[derive(Clone, Copy, PartialEq, Serialize)]
+pub struct LightSet {
+    pub headlights: f32,
+    pub tail: f32,
+    pub brake: f32,
+    /// index into RAIN_LIGHT_MODES
+    pub rain: u8,
+    /// index into FLASH_MODES
+    pub flash: u8,
+    pub sync: bool,
+}
+
+impl ExportSettings {
+    /// The "All cars" lights.
+    pub fn default_lights(&self) -> LightSet {
+        LightSet {
+            headlights: self.headlights,
+            tail: self.tail_lights,
+            brake: self.brake_lights,
+            rain: self.rain_light,
+            flash: self.flash,
+            sync: self.light_sync,
+        }
+    }
+    pub fn set_default_lights(&mut self, l: LightSet) {
+        self.headlights = l.headlights;
+        self.tail_lights = l.tail;
+        self.brake_lights = l.brake;
+        self.rain_light = l.rain;
+        self.flash = l.flash;
+        self.light_sync = l.sync;
+    }
+}
+
+#[derive(Serialize)]
+struct ShotCarLights {
+    headlights: f32,
+    tail: f32,
+    brake: f32,
+    rain: &'static str,
+    flash: &'static str,
+    sync: bool,
+}
+
 pub const FLASH_MODES: [&str; 4] = ["Off", "From replay (your flashes)", "Auto (closing on a car)", "Pulse"];
 const FLASH_KEYS: [&str; 4] = ["off", "replay", "auto", "pulse"];
 pub const RAIN_LIGHT_MODES: [&str; 3] = ["Auto (when wet)", "On", "Off"];
@@ -252,6 +299,8 @@ struct ShotLights {
     flash_all: bool,
     rain: &'static str,
     sync: bool,
+    /// per-car overrides (car id -> lights)
+    per_car: std::collections::HashMap<u8, ShotCarLights>,
     /// "From replay": the player car's telemetry headlight state per frame
     #[serde(skip_serializing_if = "Option::is_none")]
     replay_headlights: Option<(u8, Vec<f32>)>,
@@ -292,6 +341,7 @@ impl Default for ExportSettings {
             rain_light: 0,
             tab: std::env::var("LMU_UI_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             light_sync: true,
+            car_lights: Default::default(),
             mirrors: std::env::var("LMU_MIRRORS")
                 .ok()
                 .and_then(|v| MIRROR_KEYS.iter().position(|k| k.eq_ignore_ascii_case(&v)))
@@ -815,7 +865,23 @@ pub fn export_and_render(
             flash_all: settings.flash_all,
             rain: RAIN_LIGHT_KEYS[settings.rain_light as usize % RAIN_LIGHT_KEYS.len()],
             sync: settings.light_sync,
-            replay_headlights: (settings.flash == 1 || settings.light_sync)
+            per_car: settings
+                .car_lights
+                .iter()
+                .map(|(id, l)| {
+                    (*id, ShotCarLights {
+                        headlights: l.headlights,
+                        tail: l.tail,
+                        brake: l.brake,
+                        rain: RAIN_LIGHT_KEYS[l.rain as usize % RAIN_LIGHT_KEYS.len()],
+                        flash: FLASH_KEYS[l.flash as usize % FLASH_KEYS.len()],
+                        sync: l.sync,
+                    })
+                })
+                .collect(),
+            replay_headlights: (settings.flash == 1
+                || settings.light_sync
+                || settings.car_lights.values().any(|l| l.flash == 1 || l.sync))
                 .then(|| crate::dash_hud::telemetry_channel("headlights", &times))
                 .flatten(),
         },

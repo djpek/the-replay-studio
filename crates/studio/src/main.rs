@@ -24,6 +24,7 @@ mod dash_hud;
 mod trackmap;
 mod export;
 mod focus;
+mod carlights;
 mod ground;
 mod path;
 mod track;
@@ -225,6 +226,9 @@ fn main() {
         .add_systems(Update, conditions::apply_conditions.after(load_pending))
         .add_systems(EguiContextPass, conditions::conditions_ui)
         .init_resource::<focus::FocusTap>()
+        .init_resource::<carlights::CarLightsUi>()
+        .add_systems(Update, carlights::right_click_car)
+        .add_systems(EguiContextPass, carlights::car_lights_ui.after(ui))
         .add_systems(Update, focus::tap_focus)
         .add_systems(EguiContextPass, focus::focus_overlay.after(ui))
         .add_systems(Update, live_audio::live_audio.after(camera_control))
