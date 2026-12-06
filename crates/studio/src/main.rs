@@ -23,6 +23,7 @@ mod standins;
 mod dash_hud;
 mod trackmap;
 mod export;
+mod focus;
 mod ground;
 mod path;
 mod track;
@@ -223,6 +224,9 @@ fn main() {
         .add_systems(PostUpdate, standins::apply_standins)
         .add_systems(Update, conditions::apply_conditions.after(load_pending))
         .add_systems(EguiContextPass, conditions::conditions_ui)
+        .init_resource::<focus::FocusTap>()
+        .add_systems(Update, focus::tap_focus)
+        .add_systems(EguiContextPass, focus::focus_overlay.after(ui))
         .add_systems(Update, live_audio::live_audio.after(camera_control))
         .add_systems(PostUpdate, mips::generate_mips)
         .add_systems(
@@ -2395,20 +2399,37 @@ fn render_paused_overlay(ctx: &egui::Context, state: &export::JobState, job: &ex
                     ui.add_space(30.0);
                 }
                 ui.add_space(8.0);
-                // progress counts samples inside the current frame too
+                let in_mirrors = state.stage.starts_with("rendering mirrors");
+                // progress counts samples inside the current frame too (not
+                // the mirror pass's samples: those aren't frame progress)
                 let (sn, sm) = state.sample.unwrap_or((0, 1));
-                let within = if state.stage == "rendering" || state.done > 0 { sn as f32 / sm.max(1) as f32 } else { 0.0 };
+                let within = if !in_mirrors && (state.stage == "rendering" || state.done > 0) { sn as f32 / sm.max(1) as f32 } else { 0.0 };
                 let total = state.total.max(1) as f32;
                 let fraction = ((state.done as f32 + within) / total).clamp(0.0, 1.0);
-                let text = match state.sample {
-                    Some((n, m)) => format!("frame {}/{}  ·  sample {n}/{m}", (state.done + 1).min(state.total), state.total),
-                    None => format!("{}/{} frames", state.done, state.total),
-                };
-                ui.add(egui::ProgressBar::new(fraction).desired_width(w).text(text));
+                let mut left = None;
+                if let (true, Some((md, mt, ms))) = (in_mirrors, state.mirror) {
+                    let mf = md as f32 / mt.max(1) as f32;
+                    ui.add(egui::ProgressBar::new(mf).desired_width(w).text(format!("mirrors {md}/{mt}")));
+                    if md > 0 {
+                        left = Some(ms / md as f32 * (mt - md.min(mt)) as f32);
+                    }
+                } else {
+                    let text = match (state.sample, in_mirrors) {
+                        (Some((n, m)), false) => format!("frame {}/{}  ·  sample {n}/{m}", (state.done + 1).min(state.total), state.total),
+                        _ => format!("{}/{} frames", state.done, state.total),
+                    };
+                    ui.add(egui::ProgressBar::new(fraction).desired_width(w).text(text));
+                    // time per frame from Blender's frame clock (scene build and the
+                    // mirror pass don't count, so the estimate doesn't jump)
+                    if state.done > 0 && state.frame_secs > 0.0 {
+                        let per = state.frame_secs / state.done as f32;
+                        left = Some(per * (state.total.saturating_sub(state.done) as f32 - within).max(0.0));
+                    }
+                }
                 ui.horizontal(|ui| {
                     if let Some(started) = state.started {
                         let el = started.elapsed().as_secs_f32();
-                        let left = if fraction > 0.01 { format!("  ·  ~{} left", fmt_dur(el / fraction * (1.0 - fraction))) } else { String::new() };
+                        let left = left.map(|l| format!("  ·  ~{} left{}", fmt_dur(l), if in_mirrors { " (mirrors)" } else { "" })).unwrap_or_default();
                         ui.label(format!("Elapsed {}{left}", fmt_dur(el)));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2961,6 +2982,30 @@ fn path_panel(
             ui.label("Motion blur");
             ui.checkbox(&mut settings.motion_blur, "");
             ui.end_row();
+            ui.label("Headlights");
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut settings.headlights, 0.0..=4.0).step_by(0.05).suffix("×"))
+                    .on_hover_text("headlight brightness: beams and the lamp glass (0 = off)");
+                if ui.small_button("↺").clicked() {
+                    settings.headlights = 1.0;
+                }
+            });
+            ui.end_row();
+            ui.label("Mirrors");
+            egui::ComboBox::from_id_salt("mirrors_engine")
+                .selected_text(export::MIRROR_MODES[settings.mirrors as usize % export::MIRROR_MODES.len()])
+                .show_ui(ui, |ui| {
+                    for (i, m) in export::MIRROR_MODES.iter().enumerate() {
+                        ui.selectable_value(&mut settings.mirrors, i as u8, *m);
+                    }
+                })
+                .response
+                .on_hover_text("mirrors / rear-view screen of the car the camera rides in: a second render of every frame from the driver's eye. Viewport is fast and flat-lit; Cycles is slow.");
+            ui.end_row();
+            ui.label("Telemetry overlay");
+            ui.checkbox(&mut settings.telemetry_overlay, "")
+                .on_hover_text("Burn speed, gear, RPM, throttle, brake, and lap into the exported video. Requires matching replay telemetry.");
+            ui.end_row();
             ui.label("Aperture");
             ui.horizontal(|ui| {
                 ui.label(format!("f/{:.1}", settings.aperture_fstop));
@@ -2972,7 +3017,7 @@ fn path_panel(
             ui.end_row();
             ui.label("Focus");
             ui.horizontal(|ui| {
-                ui.checkbox(&mut settings.autofocus, "Auto").on_hover_text("track the nearest car near the center of frame");
+                ui.checkbox(&mut settings.autofocus, "Auto").on_hover_text("track the car nearest the center of frame (click a car or the ground in the viewport to lock focus there, like tapping on a phone; Esc to clear)");
                 if !settings.autofocus {
                     ui.add(egui::Slider::new(&mut settings.focus_distance, 1.0..=500.0).suffix(" m"));
                 }
@@ -3192,6 +3237,7 @@ fn run_export(
     cond: Res<conditions::Conditions>,
     hud: Res<dash_hud::Hud>,
     cam: Res<CamState>,
+    tap: Res<focus::FocusTap>,
 ) {
     let photo = req.1.take();
     if !req.0 && photo.is_none() {
@@ -3278,6 +3324,8 @@ fn run_export(
             .unwrap_or(Vec3::new(-0.5, -0.7, -0.5)),
         repo: repo_dir(),
         still,
+        focus_car: tap.car,
+        focus_point: tap.point,
         camera_style: (cam.mode == CamMode::Fan
             || cam_path.keys.iter().any(|k| matches!(k.cam, path::KeyCam::Fan { .. })))
         .then_some("fan"),

@@ -1016,6 +1016,15 @@ def light_scale(prop, is_lamp, mat=""):
     headlight glass at 150x clipped to flat white blobs) and the headlight
     lamps weakly (~28 W). Glass: much lower, a bit more at night (bloom does
     the glow). Lamps: real beams at night."""
+    if prop == "headlights":
+        return HEADLIGHTS[0] * _light_scale(prop, is_lamp, mat)
+    return _light_scale(prop, is_lamp, mat)
+
+
+HEADLIGHTS = [1.0]   # shot["headlights"] (studio slider), LMU_HEADLIGHTS overrides
+
+
+def _light_scale(prop, is_lamp, mat=""):
     night = 1.0 - DAYLIGHT
     # wet: tail / rain lights are what you see of a car in spray (onboard
     # footage: sharp red dots with a halo), so they burn brighter
@@ -2274,6 +2283,7 @@ def build(shot):
         objs = [o for o in bpy.data.objects if o not in before]
         generated_track_materials(objs)
     track_objs = list(objs)
+    HEADLIGHTS[0] = float(os.environ.get("LMU_HEADLIGHTS") or shot.get("headlights", 1.0) or 0.0)
     global RAIN_LEVEL, DAYLIGHT, WETNESS
     RAIN_LEVEL = float(shot.get("rain", 0.0) or 0.0)
     WETNESS = float(shot.get("wetness") or 0.0)
@@ -2508,8 +2518,14 @@ def build(shot):
     cam_data.dof.use_dof = True
     cam_data.dof.aperture_fstop = max(0.1, float(shot.get("aperture_fstop", 4.0)))
     if shot.get("camera_style") == "fan":
-        # handheld telephoto from behind the catch fence: car sharp, fence a blur
-        cam_data.dof.aperture_fstop = float(os.environ.get("LMU_FAN_FSTOP", "4.5"))
+        # a fan's phone (iPhone 15 Pro class), as full-frame equivalents:
+        # main camera 24 mm f/1.78 on a ~3.6x crop sensor = f/6.4, cropped
+        # (2x-4x zoom) it scales up; the 5x tele 120 mm f/2.8 on a ~7.7x crop
+        # = f/21, digital zoom past it scales up again
+        def iphone_fstop(f35):
+            return 6.4 * max(1.0, f35 / 24.0) if f35 < 120.0 else 21.4 * (f35 / 120.0)
+        animate(cam_data, "dof.aperture_fstop", [[iphone_fstop(l) for l in lens]], frames)
+        print(f"fan camera: phone aperture f/{iphone_fstop(lens[0]):.0f} at {lens[0]:.0f} mm", flush=True)
         try:
             add_fan_fence(scene, shot)
         except Exception as e:  # noqa: BLE001
@@ -2523,41 +2539,80 @@ def build(shot):
     if onboard:
         cam_data.dof.aperture_fstop = max(cam_data.dof.aperture_fstop, 16.0)
         print("onboard camera: deep focus", flush=True)
-        # the car the camera rides in: its mirrors / rear-view screen get a live feed
-        step = max(1, len(cl) // 20)
-        best = None
-        for k, pth in enumerate(car_paths):
-            ds = [(pth[i] - cl[i]).length for i in range(0, min(len(cl), len(pth)), step)]
-            if ds:
-                m = sum(ds) / len(ds)
-                if best is None or m < best[0]:
-                    best = (m, k)
-        if best is not None and best[0] < 3.0:
-            MIRROR_HOST[0] = CAR_ROOTS[best[1]]
-            try:
-                dirty_windscreen(MIRROR_HOST[0][0])
-            except Exception as e:  # noqa: BLE001
-                print(f"windscreen dirt failed: {e}", flush=True)
-    if shot.get("autofocus", True):
-        focus, cur = [], None
+    # the car the camera rides in (for any real part of the shot, e.g. an
+    # onboard segment of a cut-up video): its mirrors / rear-view screen get a
+    # live feed and its windscreen the dirt
+    step = max(1, len(cl) // 40)
+    samples = list(range(0, len(cl), step))
+    best = None
+    for k, pth in enumerate(car_paths):
+        n_in = sum(1 for i in samples if i < len(pth) and (pth[i] - cl[i]).length < 3.0)
+        if n_in and (best is None or n_in > best[0]):
+            best = (n_in, k)
+    if best is not None and best[0] >= max(1, len(samples) // 10):
+        MIRROR_HOST[0] = CAR_ROOTS[best[1]]
+        pth = car_paths[best[1]]
+        ins = [i for i in range(min(len(cl), len(pth))) if (pth[i] - cl[i]).length < 3.0]
+        if ins:
+            MIRROR_RANGE[0] = (ins[0] + 1, ins[-1] + 1)
+        print(f"camera rides in car {CAR_ROOTS[best[1]][1].get('id')} for {best[0]}/{len(samples)} samples", flush=True)
+        try:
+            dirty_windscreen(MIRROR_HOST[0][0])
+        except Exception as e:  # noqa: BLE001
+            print(f"windscreen dirt failed: {e}", flush=True)
+    aspect = float(shot.get("width", 16)) / max(1.0, float(shot.get("height", 9)))
+    ids = [c.get("id") for _, c in CAR_ROOTS]
+    tap_car, tap_pt = shot.get("focus_car"), shot.get("focus_point")
+    if tap_car is not None and tap_car in ids and ids.index(tap_car) < len(car_paths):
+        # tapped a car in the studio: keep it sharp all shot
+        pth = car_paths[ids.index(tap_car)]
+        focus = [max(0.3, ((pth[min(i, len(pth) - 1)] + Vector((0, 0, 0.6))) - cl[i]).length) for i in range(len(cl))]
+        print(f"focus: tapped car {tap_car}", flush=True)
+    elif tap_pt is not None:
+        p = cv(tap_pt)
+        focus = [max(0.3, (p - cl[i]).length) for i in range(len(cl))]
+        print("focus: tapped point", flush=True)
+    elif shot.get("autofocus", True):
+        # phone-style continuous AF: the car most in the frame (near the
+        # centre, bigger when closer), anywhere in the picture, never the
+        # fence in front of the lens; between cars it holds, it doesn't drift
+        # to a fixed distance
+        raw = []
         for i in range(len(cl)):
-            fwd = cr[i] @ Vector((0, 0, -1))
+            q = cr[i]
+            fwd = q @ Vector((0, 0, -1))
+            half_v = math.radians(cf[i][7]) / 2.0
+            half_h = math.atan(math.tan(half_v) * aspect)
             best = None
-            for path in car_paths:
-                if i >= len(path):
+            for pth in car_paths:
+                if i >= len(pth):
                     continue
-                v = path[i] - cl[i]
+                v = pth[i] + Vector((0, 0, 0.6)) - cl[i]
                 dist = v.length
-                if dist < 3.0 or dist > 250.0:  # < 3 m: the car we're sitting in
+                if dist < 3.0 or dist > 500.0:  # < 3 m: the car we're sitting in
                     continue
-                ang = fwd.angle(v, math.pi)
-                if ang < math.radians(20) and (best is None or ang < best[0]):
-                    best = (ang, dist)
-            target = best[1] if best else (cur or float(shot.get("focus_distance", 30.0)))
-            cur = target if cur is None else cur + (target - cur) * 0.25
+                loc = q.inverted() @ v
+                if loc.z >= 0:
+                    continue
+                ax = abs(math.atan2(loc.x, -loc.z)) / half_h
+                ay = abs(math.atan2(loc.y, -loc.z)) / half_v
+                if ax > 1.05 or ay > 1.05:
+                    continue
+                score = max(ax, ay) + dist / 300.0
+                if best is None or score < best[0]:
+                    best = (score, dist)
+            raw.append(best[1] if best else None)
+        first = next((d for d in raw if d is not None), float(shot.get("focus_distance", 30.0)))
+        focus, cur = [], first
+        for d in raw:
+            if d is not None:
+                cur = cur + (d - cur) * 0.35
             focus.append(cur)
     else:
         focus = [max(0.1, float(shot.get("focus_distance", 30.0)))] * len(cl)
+    if shot.get("look") == "gopro":
+        # action cameras: tiny sensor, wide lens - everything in focus
+        cam_data.dof.use_dof = False
     if onboard:
         # the dash is ~0.7 m away: no aperture keeps it and the road sharp, and
         # the game's onboards have no depth of field either
@@ -3159,6 +3214,8 @@ def add_fan_fence(scene, shot):
 
 CAR_ROOTS = []
 MIRROR_HOST = [None]
+MIRROR_RANGE = [None]
+SHOT_MIRRORS = [None]   # shot["mirrors"]: off | eevee | cycles | viewport   # (first, last) frame the camera rides in the host car
 MIRROR_RES = (1280, 128)   # LMU's mirror target is one wide (~10:1) rear view
 
 
@@ -3170,6 +3227,10 @@ def render_mirrors(scene, out, still):
     material of the camera's car shows it (flipped, like a mirror)."""
     host = MIRROR_HOST[0]
     if host is None:
+        return
+    mode = str(SHOT_MIRRORS[0] or "eevee").lower()
+    if mode == "off":
+        print("mirrors: off", flush=True)
         return
     root, car = host
     objs = [o for o in descendants(root)]
@@ -3207,6 +3268,14 @@ def render_mirrors(scene, out, still):
     r = scene.render
     keep = (scene.camera, r.resolution_x, r.resolution_y, r.resolution_percentage, r.filepath,
             r.use_compositing, r.use_motion_blur, r.use_overwrite)
+    main_engine = r.engine
+    r.engine = {"cycles": "CYCLES", "viewport": "BLENDER_WORKBENCH"}.get(mode, "BLENDER_EEVEE")
+    if r.engine == "BLENDER_WORKBENCH":
+        sh = scene.display.shading
+        sh.light = "STUDIO"
+        sh.color_type = "TEXTURE"
+        scene.display.render_aa = "OFF"
+    print(f"mirrors: {mode} ({r.engine})", flush=True)
     smp = None
     if r.engine == "CYCLES":
         smp = scene.cycles.samples
@@ -3229,12 +3298,43 @@ def render_mirrors(scene, out, still):
         else:
             r.filepath = os.path.join(mdir, "m_#####")
             r.use_overwrite = False
-            bpy.ops.render.render(animation=True)
+            # only the frames the camera actually rides in the car (a cut-up
+            # video's onboard part); the rest reuse the nearest rendered one
+            fs, fe = scene.frame_start, scene.frame_end
+            a, b = MIRROR_RANGE[0] or (fs, fe)
+            scene.frame_start, scene.frame_end = max(fs, a), min(fe, b)
+            total = scene.frame_end - scene.frame_start + 1
+            print(f"mirrors: rendering frames {scene.frame_start}-{scene.frame_end} of {fs}-{fe}", flush=True)
+            t_m = time.time()
+            done = [0]
+
+            def mirror_progress(sc, *_):
+                done[0] += 1
+                el = time.time() - t_m
+                left = el / done[0] * (total - done[0])
+                say("STAGE", f"rendering mirrors {done[0]}/{total} (~{int(left // 60)}m {int(left % 60):02d}s left)")
+                say("MIRROR", f"{done[0]} {total} {el:.1f}")
+
+            bpy.app.handlers.render_write.append(mirror_progress)
+            try:
+                bpy.ops.render.render(animation=True)
+            finally:
+                bpy.app.handlers.render_write.remove(mirror_progress)
+                scene.frame_start, scene.frame_end = fs, fe
+            import shutil
+            have = sorted(int(f[2:7]) for f in os.listdir(mdir) if f.startswith("m_") and f.endswith(".png"))
+            if have:
+                for f in range(fs, fe + 1):
+                    dst = os.path.join(mdir, f"m_{f:05d}.png")
+                    if not os.path.exists(dst):
+                        near = min(have, key=lambda h: abs(h - f))
+                        shutil.copyfile(os.path.join(mdir, f"m_{near:05d}.png"), dst)
     finally:
         (scene.camera, r.resolution_x, r.resolution_y, r.resolution_percentage, r.filepath,
          r.use_compositing, r.use_motion_blur, r.use_overwrite) = keep
+        mirror_engine, r.engine = r.engine, main_engine
         if smp is not None:
-            if r.engine == "CYCLES":
+            if mirror_engine == "CYCLES":
                 scene.cycles.samples = smp
             else:
                 scene.eevee.taa_render_samples = smp
@@ -3387,6 +3487,7 @@ def main():
     scene = bpy.context.scene
     n = shot["frame_count"]
     try:
+        SHOT_MIRRORS[0] = os.environ.get("LMU_MIRRORS") or shot.get("mirrors", "eevee")
         render_mirrors(scene, out, shot.get("still_frame"))
     except Exception as e:  # noqa: BLE001
         print(f"mirrors failed: {e}", flush=True)
@@ -3535,15 +3636,38 @@ def main():
         print(f"engine audio failed: {e}", flush=True)
     say("STAGE", "encoding video")
     video = os.path.join(out, "video.mp4")
+    hud_dir = None
+    if shot.get("telemetry_hud"):
+        say("STAGE", "drawing telemetry overlay")
+        hud_dir = os.path.join(out, "telemetry_hud")
+        tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telemetry_frames.py")
+        r = subprocess.run(["python3", tool, shot_path, hud_dir], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("telemetry HUD frames failed: " + r.stderr.strip()[-400:])
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error", "-framerate", str(shot["fps"]),
         "-i", os.path.join(out, "frames", "f_%05d.png"),
     ]
+    if hud_dir:
+        cmd += ["-framerate", str(shot["fps"]), "-i", os.path.join(hud_dir, "hud_%05d.png")]
+    audio_index = 2 if hud_dir else 1
     if os.path.exists(audio):
-        cmd += ["-i", audio, "-c:a", "aac", "-b:a", "256k", "-shortest"]
+        cmd += ["-i", audio]
     vf, enc = finish_look(shot.get("look", "clean"), shot.get("look_params"))
-    if vf:
-        cmd += ["-vf", vf]
+    if hud_dir:
+        margin = int(24 * max(1.0, shot["width"] / 1920.0))
+        chain = f"[0:v][1:v]overlay=main_w-overlay_w-{margin}:main_h-overlay_h-{margin}:format=auto"
+        if vf:
+            chain += "," + vf
+        cmd += ["-filter_complex", chain + "[v]", "-map", "[v]"]
+    else:
+        cmd += ["-map", "0:v:0"]
+        if vf:
+            cmd += ["-vf", vf]
+    if os.path.exists(audio):
+        cmd += ["-map", f"{audio_index}:a:0?", "-c:a", "aac", "-b:a", "256k", "-shortest"]
+    else:
+        cmd += ["-an"]
     cmd += ["-c:v", "libx264"] + enc + [video]
     res = subprocess.run(cmd)
     if res.returncode == 0:

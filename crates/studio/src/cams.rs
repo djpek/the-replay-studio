@@ -580,7 +580,13 @@ pub fn onboard(
             &generic
         }
     };
-    let v = &views[view as usize % views.len()];
+    // view 200+: the added mounts by name (scripted paths: 200 = helmet GoPro,
+    // 201 = cage TV, 202 = dash TV) wherever they sit in this car's list
+    let by_mount = (view >= 200)
+        .then(|| MOUNT_NAMES.get((view - 200) as usize))
+        .flatten()
+        .and_then(|n| views.iter().find(|v| v.name == *n));
+    let v = by_mount.unwrap_or(&views[view as usize % views.len()]);
     let (shake_pos, shake_rot) = shake_offset(replay, id, t, &v.name, v.vib, v.head);
     let look = v.look * shake_rot;
     let dir = r * (look * Vec3::Z);

@@ -46,6 +46,10 @@ pub struct ExportSettings {
     /// Sun lamp exposure in stops, with Blender's light normalisation off
     /// (9.5 looks right with the game sky).
     pub sun_exposure: f32,
+    /// index into MIRROR_MODES
+    pub mirrors: u8,
+    /// Headlight brightness multiplier (beams and lamp glass), 1 = as tuned.
+    pub headlights: f32,
     /// Only cars that come within this distance of the camera are exported.
     pub car_radius: f32,
     /// Wind noise on the camera mic (grows with the camera's speed), and its level.
@@ -53,6 +57,8 @@ pub struct ExportSettings {
     pub wind_level: f32,
     /// Hide the generated track / track model (cars only, e.g. for testing).
     pub preview_frames: bool,
+    /// Burn a telemetry HUD into the exported video frames.
+    pub telemetry_overlay: bool,
     /// camera look for renders: 0 clean, 1 GoPro (driver's eye), 2 TV onboard, 3 custom
     pub look: u8,
     /// the knobs of the custom look (saved in models/lmu/custom_look.json)
@@ -217,6 +223,9 @@ impl ExportSettings {
     }
 }
 
+pub const MIRROR_MODES: [&str; 4] = ["Off", "EEVEE", "Cycles", "Viewport (fast)"];
+const MIRROR_KEYS: [&str; 4] = ["off", "eevee", "cycles", "viewport"];
+
 fn env_num(k: &str) -> Option<u32> {
     std::env::var(k).ok().and_then(|v| v.parse().ok())
 }
@@ -240,7 +249,12 @@ impl Default for ExportSettings {
             eevee_samples: env_num("LMU_EEVEE_SAMPLES").unwrap_or(15),
             cycles_samples: env_num("LMU_CYCLES_SAMPLES").unwrap_or(50),
             denoise: std::env::var("LMU_DENOISE").is_ok_and(|v| v == "1"),
-            motion_blur: true,
+            motion_blur: std::env::var("LMU_MOTION_BLUR").map_or(true, |v| v != "0"),
+            headlights: std::env::var("LMU_HEADLIGHTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            mirrors: std::env::var("LMU_MIRRORS")
+                .ok()
+                .and_then(|v| MIRROR_KEYS.iter().position(|k| k.eq_ignore_ascii_case(&v)))
+                .unwrap_or(1) as u8,
             aperture_fstop: 4.0,
             autofocus: true,
             focus_distance: 30.0,
@@ -250,6 +264,7 @@ impl Default for ExportSettings {
             wind_noise: false,
             wind_level: 1.0,
             preview_frames: false,
+            telemetry_overlay: false,
             look: std::env::var("LMU_CAMLOOK")
                 .ok()
                 .map(|v| match v.as_str() { "gopro" => 1, "tv" => 2, "custom" => 3, _ => 0 })
@@ -277,6 +292,11 @@ pub struct JobState {
     pub sample: Option<(u32, u32)>,
     /// Newest finished image (frame or photo), for the live preview.
     pub preview: Option<PathBuf>,
+    /// Mirror pre-pass: (done, total, seconds) while it runs.
+    pub mirror: Option<(u32, u32, f32)>,
+    /// Seconds spent on the frames rendered so far (Blender's own clock,
+    /// from the first frame: scene build and mirrors don't count).
+    pub frame_secs: f32,
 }
 
 /// Shared with the Blender reader thread.
@@ -425,6 +445,16 @@ struct Shot<'a> {
     trackmap: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     camera_style: Option<&'static str>,
+    /// "off" | "eevee" | "cycles" | "viewport": how the mirrors are rendered
+    mirrors: &'static str,
+    headlights: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus_car: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus_point: Option<[f32; 3]>,
+    /// Per-video-frame [speed km/h, rpm, gear, throttle %, brake %, steering %, lap, lap elapsed seconds].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    telemetry_hud: Option<Vec<[f32; 8]>>,
 }
 
 /// Everything the export needs from the app, gathered by the caller.
@@ -448,6 +478,9 @@ pub struct ExportInput<'a> {
     pub repo: PathBuf,
     /// Photo mode: (replay time, camera transform, vertical fov degrees).
     pub still: Option<(f32, Transform, f32)>,
+    /// tap to focus: keep this car / point sharp (None = autofocus setting)
+    pub focus_car: Option<u8>,
+    pub focus_point: Option<Vec3>,
     /// "fan": trackside handheld telephoto (catch fence, shallow focus, pan blur)
     pub camera_style: Option<&'static str>,
     /// dash screens: per-car lap/gear stats and car id -> layout key
@@ -727,6 +760,13 @@ pub fn export_and_render(
             p.exists().then(|| p.to_string_lossy().into_owned())
         },
         camera_style: input.camera_style,
+        mirrors: MIRROR_KEYS[settings.mirrors as usize % MIRROR_KEYS.len()],
+        headlights: settings.headlights,
+        focus_car: input.focus_car,
+        focus_point: input.focus_point.map(|p| p.to_array()),
+        telemetry_hud: (!photo && settings.telemetry_overlay)
+            .then(|| crate::dash_hud::telemetry_hud_frames(&times))
+            .flatten(),
     };
     let shot_path = out_dir.join("shot.json");
     let text = serde_json::to_string(&shot).map_err(|e| e.to_string())?;
@@ -866,12 +906,16 @@ fn launch_blender(
                     seen += 1;
                     if let Some(rest) = line.strip_prefix("STUDIO_STAGE ") {
                         s.stage = rest.to_string();
+                    } else if let Some(rest) = line.strip_prefix("STUDIO_MIRROR ") {
+                        let v: Vec<f32> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                        if v.len() >= 3 {
+                            s.mirror = Some((v[0] as u32, v[1] as u32, v[2]));
+                        }
                     } else if let Some(rest) = line.strip_prefix("STUDIO_FRAME ") {
-                        s.done = rest
-                            .split_whitespace()
-                            .next()
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(s.done);
+                        let mut it = rest.split_whitespace();
+                        s.done = it.next().and_then(|v| v.parse().ok()).unwrap_or(s.done);
+                        s.frame_secs = it.nth(1).and_then(|v| v.parse().ok()).unwrap_or(s.frame_secs);
+                        s.mirror = None;
                         s.stage = "rendering".into();
                     } else if let Some(rest) = line.strip_prefix("STUDIO_VIDEO ") {
                         s.video = Some(PathBuf::from(rest.trim()));

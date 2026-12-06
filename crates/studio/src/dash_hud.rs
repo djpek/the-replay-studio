@@ -489,6 +489,49 @@ pub fn telemetry_car() -> Option<u8> {
     TELEM.lock().ok().and_then(|g| g.as_ref().map(|t| t.car))
 }
 
+/// Values for the screen-space HUD baked into rendered video frames.
+/// Units/order: speed km/h, rpm, gear, throttle %, brake %, steering %, lap, elapsed lap seconds.
+pub fn telemetry_hud_frames(times: &[f32]) -> Option<Vec<[f32; 8]>> {
+    let g = TELEM.lock().ok()?;
+    let tel = g.as_ref()?;
+    if tel.t.is_empty() {
+        return None;
+    }
+    let channel = |name: &str, i: usize| -> f32 {
+        tel.ch.get(name)
+            .and_then(|v| v.get(i))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32
+    };
+    let frames: Vec<[f32; 8]> = times.iter().map(|&time| {
+        let lap_values = tel.ch.get("lap");
+        let mut i = tel.t.partition_point(|&t| t <= time).saturating_sub(1).min(tel.t.len() - 1);
+        if i + 1 < tel.t.len() && tel.t[i + 1] - time <= 0.05 {
+            let here = lap_values.and_then(|v| v.get(i)).and_then(|v| v.as_f64());
+            let next = lap_values.and_then(|v| v.get(i + 1)).and_then(|v| v.as_f64());
+            if here != next { i += 1; }
+        }
+        let lap = lap_values.and_then(|v| v.get(i)).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let mut lap_start = i;
+        while lap_start > 0 {
+            let prev = lap_values.and_then(|v| v.get(lap_start - 1)).and_then(|v| v.as_f64());
+            if prev == Some(lap as f64) { lap_start -= 1; } else { break; }
+        }
+        let lap_time = (time - tel.t[lap_start]).max(0.0);
+        [
+            channel("speed", i),
+            channel("rpm", i),
+            channel("gear", i),
+            channel("throttle", i),
+            channel("brake", i),
+            channel("steer", i),
+            lap,
+            lap_time,
+        ]
+    }).collect();
+    Some(frames)
+}
+
 fn telem_file(replay_path: &std::path::Path) -> std::path::PathBuf {
     let stem = replay_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../models/telemetry/{stem}.json"))
