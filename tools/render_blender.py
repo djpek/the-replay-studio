@@ -3537,6 +3537,19 @@ def render_mirrors(scene, out, still):
     print(f"mirrors: rear view on {len(mats)} material(s), {dirt} dirt / {over} overlay layer(s), clip {cd.clip_start:.2f} m", flush=True)
 
 
+def jellyfin_sync(out):
+    """Link the finished video(s) / photo into ~/Videos/LMU Replay Studio
+    (a Jellyfin library). LMU_JELLYFIN=0 turns it off."""
+    if os.environ.get("LMU_JELLYFIN") == "0" or os.path.basename(os.path.normpath(out)).startswith("headless_"):
+        return
+    try:
+        r = subprocess.run(["python3", os.path.join(os.path.dirname(os.path.abspath(__file__)), "jellyfin_sync.py"), out],
+                           capture_output=True, text=True, timeout=120)
+        print(r.stdout.strip() or r.stderr.strip()[-300:], flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"jellyfin sync failed: {e}", flush=True)
+
+
 def gpu_crash_restart(e):
     """AMD HIP faults ('Launch failed in HIP queue', 'Illegal address') hit
     about 1 in 6 night Cycles renders on Dec 5, with settings that render
@@ -3748,6 +3761,7 @@ def main():
                                tmp]).returncode == 0:
                 os.replace(tmp, photo)
         say("FRAME", f"1 1 {time.time() - t0:.1f}")
+        jellyfin_sync(out)
         say("VIDEO", photo)
         return
     # One animation render: Blender keeps the scene loaded between frames
@@ -3817,6 +3831,7 @@ def main():
         else:
             print("telemetry version failed", flush=True)
     if ok:
+        jellyfin_sync(out)
         say("VIDEO", video)
     else:
         say("ERROR", "ffmpeg failed (frames are in the frames/ folder)")
