@@ -489,6 +489,25 @@ pub fn telemetry_car() -> Option<u8> {
     TELEM.lock().ok().and_then(|g| g.as_ref().map(|t| t.car))
 }
 
+/// One telemetry channel of the player car sampled at `times` (held value):
+/// (car id, values). None without telemetry or without that channel.
+pub fn telemetry_channel(name: &str, times: &[f32]) -> Option<(u8, Vec<f32>)> {
+    let g = TELEM.lock().ok()?;
+    let tel = g.as_ref()?;
+    let ch = tel.ch.get(name)?;
+    if tel.t.is_empty() {
+        return None;
+    }
+    let vals = times
+        .iter()
+        .map(|&time| {
+            let i = tel.t.partition_point(|&t| t <= time).saturating_sub(1).min(tel.t.len() - 1);
+            ch.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32
+        })
+        .collect();
+    Some((tel.car, vals))
+}
+
 /// Values for the screen-space HUD baked into rendered video frames.
 /// Units/order: speed km/h, rpm, gear, throttle %, brake %, steering %, lap, elapsed lap seconds.
 pub fn telemetry_hud_frames(times: &[f32]) -> Option<Vec<[f32; 8]>> {

@@ -50,6 +50,19 @@ pub struct ExportSettings {
     pub mirrors: u8,
     /// Headlight brightness multiplier (beams and lamp glass), 1 = as tuned.
     pub headlights: f32,
+    /// Lights tab: tail lights (always on) and brake lights brightness
+    pub tail_lights: f32,
+    pub brake_lights: f32,
+    /// headlight flashing: index into FLASH_MODES
+    pub flash: u8,
+    /// flash on every car, not only the one the camera follows
+    pub flash_all: bool,
+    /// rear rain light: index into RAIN_LIGHT_MODES
+    pub rain_light: u8,
+    /// which settings tab is open: 0 video, 1 photo, 2 lights
+    pub tab: u8,
+    /// headlights of the player car follow the replay's telemetry (on/off, flashes)
+    pub light_sync: bool,
     /// Only cars that come within this distance of the camera are exported.
     pub car_radius: f32,
     /// Wind noise on the camera mic (grows with the camera's speed), and its level.
@@ -223,6 +236,27 @@ impl ExportSettings {
     }
 }
 
+pub const FLASH_MODES: [&str; 4] = ["Off", "From replay (your flashes)", "Auto (closing on a car)", "Pulse"];
+const FLASH_KEYS: [&str; 4] = ["off", "replay", "auto", "pulse"];
+pub const RAIN_LIGHT_MODES: [&str; 3] = ["Auto (when wet)", "On", "Off"];
+const RAIN_LIGHT_KEYS: [&str; 3] = ["auto", "on", "off"];
+
+#[derive(Serialize)]
+struct ShotLights {
+    headlights: f32,
+    tail: f32,
+    brake: f32,
+    flash: &'static str,
+    /// cars that flash (empty with flash_all)
+    flash_cars: Vec<u8>,
+    flash_all: bool,
+    rain: &'static str,
+    sync: bool,
+    /// "From replay": the player car's telemetry headlight state per frame
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_headlights: Option<(u8, Vec<f32>)>,
+}
+
 pub const MIRROR_MODES: [&str; 4] = ["Off", "EEVEE", "Cycles", "Viewport (fast)"];
 const MIRROR_KEYS: [&str; 4] = ["off", "eevee", "cycles", "viewport"];
 
@@ -251,6 +285,13 @@ impl Default for ExportSettings {
             denoise: std::env::var("LMU_DENOISE").is_ok_and(|v| v == "1"),
             motion_blur: std::env::var("LMU_MOTION_BLUR").map_or(true, |v| v != "0"),
             headlights: std::env::var("LMU_HEADLIGHTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            tail_lights: 1.0,
+            brake_lights: 1.0,
+            flash: 0,
+            flash_all: false,
+            rain_light: 0,
+            tab: 0,
+            light_sync: true,
             mirrors: std::env::var("LMU_MIRRORS")
                 .ok()
                 .and_then(|v| MIRROR_KEYS.iter().position(|k| k.eq_ignore_ascii_case(&v)))
@@ -448,6 +489,7 @@ struct Shot<'a> {
     /// "off" | "eevee" | "cycles" | "viewport": how the mirrors are rendered
     mirrors: &'static str,
     headlights: f32,
+    lights: ShotLights,
     #[serde(skip_serializing_if = "Option::is_none")]
     focus_car: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -481,6 +523,8 @@ pub struct ExportInput<'a> {
     /// tap to focus: keep this car / point sharp (None = autofocus setting)
     pub focus_car: Option<u8>,
     pub focus_point: Option<Vec3>,
+    /// the car the camera follows (headlight flashing default)
+    pub light_car: Option<u8>,
     /// "fan": trackside handheld telephoto (catch fence, shallow focus, pan blur)
     pub camera_style: Option<&'static str>,
     /// dash screens: per-car lap/gear stats and car id -> layout key
@@ -762,6 +806,19 @@ pub fn export_and_render(
         camera_style: input.camera_style,
         mirrors: MIRROR_KEYS[settings.mirrors as usize % MIRROR_KEYS.len()],
         headlights: settings.headlights,
+        lights: ShotLights {
+            headlights: settings.headlights,
+            tail: settings.tail_lights,
+            brake: settings.brake_lights,
+            flash: FLASH_KEYS[settings.flash as usize % FLASH_KEYS.len()],
+            flash_cars: input.light_car.into_iter().collect(),
+            flash_all: settings.flash_all,
+            rain: RAIN_LIGHT_KEYS[settings.rain_light as usize % RAIN_LIGHT_KEYS.len()],
+            sync: settings.light_sync,
+            replay_headlights: (settings.flash == 1 || settings.light_sync)
+                .then(|| crate::dash_hud::telemetry_channel("headlights", &times))
+                .flatten(),
+        },
         focus_car: input.focus_car,
         focus_point: input.focus_point.map(|p| p.to_array()),
         telemetry_hud: (!photo && settings.telemetry_overlay)

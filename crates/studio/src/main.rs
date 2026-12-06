@@ -2901,12 +2901,19 @@ fn path_panel(
             .show(ui, |ui| {
         ui.heading("🎬 Render (Blender)");
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut settings.photo_tab, false, "🎬 Video");
-            ui.selectable_value(&mut settings.photo_tab, true, "📷 Photo");
+            ui.selectable_value(&mut settings.tab, 0, "🎬 Video");
+            ui.selectable_value(&mut settings.tab, 1, "📷 Photo");
+            ui.selectable_value(&mut settings.tab, 2, "💡 Lights");
         });
+        settings.photo_tab = settings.tab == 1;
         ui.add_space(4.0);
-        if settings.photo_tab {
+        if settings.tab == 2 {
+            lights_ui(ui, settings);
+        }
+        if settings.tab == 1 {
             photo_settings_ui(ui, &mut settings.photo);
+            ui.add_space(4.0);
+            camera_shared_ui(ui, settings);
             let state = job.0.lock().unwrap().clone();
             ui.add_enabled_ui(!state.running, |ui| {
                 ui.horizontal(|ui| {
@@ -2916,7 +2923,7 @@ fn path_panel(
                 });
             });
         }
-        if !settings.photo_tab {
+        if settings.tab == 0 {
         egui::Grid::new("export_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label("Resolution");
             ui.horizontal(|ui| {
@@ -2981,15 +2988,6 @@ fn path_panel(
             }
             ui.label("Motion blur");
             ui.checkbox(&mut settings.motion_blur, "");
-            ui.end_row();
-            ui.label("Headlights");
-            ui.horizontal(|ui| {
-                ui.add(egui::Slider::new(&mut settings.headlights, 0.0..=4.0).step_by(0.05).suffix("×"))
-                    .on_hover_text("headlight brightness: beams and the lamp glass (0 = off)");
-                if ui.small_button("↺").clicked() {
-                    settings.headlights = 1.0;
-                }
-            });
             ui.end_row();
             ui.label("Mirrors");
             egui::ComboBox::from_id_salt("mirrors_engine")
@@ -3116,6 +3114,81 @@ fn path_panel(
             });
         }
             });
+    });
+}
+
+/// Camera settings the photo and video share (shown on the photo tab too,
+/// so photos don't need a trip to the video tab).
+fn camera_shared_ui(ui: &mut egui::Ui, s: &mut export::ExportSettings) {
+    egui::Grid::new("photo_camera_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        ui.label("Camera look");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut s.look, 0, "Clean");
+            ui.selectable_value(&mut s.look, 1, "GoPro");
+            ui.selectable_value(&mut s.look, 2, "TV onboard");
+            ui.selectable_value(&mut s.look, 3, "Custom");
+        });
+        ui.end_row();
+        if s.look == 3 {
+            ui.label("");
+            if custom_look_ui(ui, &mut s.custom_look) {
+                s.custom_look.save();
+            }
+            ui.end_row();
+        }
+        ui.label("Mirrors");
+        egui::ComboBox::from_id_salt("photo_mirrors")
+            .selected_text(export::MIRROR_MODES[s.mirrors as usize % export::MIRROR_MODES.len()])
+            .show_ui(ui, |ui| {
+                for (i, m) in export::MIRROR_MODES.iter().enumerate() {
+                    ui.selectable_value(&mut s.mirrors, i as u8, *m);
+                }
+            });
+        ui.end_row();
+    });
+    ui.label(egui::RichText::new("Click a car in the view to focus on it (Esc clears). Lights are on the 💡 tab.").small().weak());
+}
+
+/// Lights tab (videos and photos): headlights, tail / brake / rain lights and
+/// headlight flashing.
+fn lights_ui(ui: &mut egui::Ui, s: &mut export::ExportSettings) {
+    ui.checkbox(&mut s.light_sync, "🔄 Sync with replay")
+        .on_hover_text("your car's headlights switch on / off and flash exactly as you did in the session (from the replay's telemetry); brake lights always follow the replay's brake");
+    ui.add_space(4.0);
+    egui::Grid::new("lights_grid").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
+        let mut row = |ui: &mut egui::Ui, label: &str, v: &mut f32, tip: &str| {
+            ui.label(label);
+            ui.add(egui::Slider::new(v, 0.0..=4.0).step_by(0.05).suffix("×")).on_hover_text(tip);
+            if ui.small_button("↺").clicked() {
+                *v = 1.0;
+            }
+            ui.end_row();
+        };
+        row(ui, "Headlights", &mut s.headlights, "beams and the lamp glass (0 = off)");
+        row(ui, "Tail lights", &mut s.tail_lights, "the always-on rear lights");
+        row(ui, "Brake lights", &mut s.brake_lights, "the rear lights when braking");
+        ui.label("Rain light");
+        egui::ComboBox::from_id_salt("rain_light")
+            .selected_text(export::RAIN_LIGHT_MODES[s.rain_light as usize % export::RAIN_LIGHT_MODES.len()])
+            .show_ui(ui, |ui| {
+                for (i, m) in export::RAIN_LIGHT_MODES.iter().enumerate() {
+                    ui.selectable_value(&mut s.rain_light, i as u8, *m);
+                }
+            });
+        ui.label("");
+        ui.end_row();
+        ui.label("Headlight flashing");
+        egui::ComboBox::from_id_salt("flash_mode")
+            .selected_text(export::FLASH_MODES[s.flash as usize % export::FLASH_MODES.len()])
+            .show_ui(ui, |ui| {
+                for (i, m) in export::FLASH_MODES.iter().enumerate() {
+                    ui.selectable_value(&mut s.flash, i as u8, *m);
+                }
+            })
+            .response
+            .on_hover_text("From replay: your car flashes where you flashed in the session (needs telemetry). Auto: flashes when closing up on a car ahead. Pulse: steady double-flash every 2 s.");
+        ui.checkbox(&mut s.flash_all, "all cars").on_hover_text("off: only the car the camera follows flashes");
+        ui.end_row();
     });
 }
 
@@ -3326,6 +3399,7 @@ fn run_export(
         still,
         focus_car: tap.car,
         focus_point: tap.point,
+        light_car: cam.car,
         camera_style: (cam.mode == CamMode::Fan
             || cam_path.keys.iter().any(|k| matches!(k.cam, path::KeyCam::Fan { .. })))
         .then_some("fan"),

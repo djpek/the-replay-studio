@@ -1662,20 +1662,106 @@ def add_rain(scene, shot, rain):
 TAIL_LIGHT = float(os.environ.get("LMU_TAIL", "0.6"))
 
 
+LIGHTS = {}       # shot["lights"] (studio Lights tab)
+SHOT_CARS = []    # shot["cars"], for auto flashing
+
+
+def _car_xyz(car, i):
+    fr = car.get("frames") or []
+    f = fr[i] if i < len(fr) else None
+    return Vector(f[0:3]) if f else None
+
+
+def flash_starts(car, n, fps, mode, rh):
+    """Frames where a headlight flash starts."""
+    if mode == "pulse":
+        return list(range(int(0.5 * fps), n, int(2.0 * fps)))
+    if mode == "replay":
+        if not rh or rh[0] != car.get("id"):
+            return []
+        v = [1 if x > 0.5 else 0 for x in rh[1][:n]]
+        out, i = [], 1
+        while i < len(v):
+            if v[i] != v[i - 1]:
+                j = i
+                while j < len(v) and v[j] == v[i]:
+                    j += 1
+                if j < len(v) and (j - i) < 0.9 * fps:  # toggled and back within a second: a flash
+                    out.append(i)
+                i = j
+            else:
+                i += 1
+        return out
+    if mode == "auto":
+        # closing up on a car ahead (15-70 m, in front, gaining > 3 m/s)
+        out, last = [], -10 ** 9
+        step = max(1, int(fps / 6))
+        for i in range(step, n - step, step):
+            p, p0 = _car_xyz(car, i), _car_xyz(car, i - step)
+            if p is None or p0 is None or i - last < 4 * fps:
+                continue
+            fwd = p - p0
+            if fwd.length < 0.05:
+                continue
+            fwd.normalize()
+            for o in SHOT_CARS:
+                if o is car:
+                    continue
+                q, q0 = _car_xyz(o, i), _car_xyz(o, i - step)
+                if q is None or q0 is None:
+                    continue
+                d, d0 = (q - p).length, (q0 - p0).length
+                if 15.0 < d < 70.0 and (q - p).normalized().dot(fwd) > 0.95 and (d0 - d) * fps / step > 3.0:
+                    out.append(i)
+                    last = i
+                    break
+        return out
+    return []
+
+
+def headlight_series(car, n, fps):
+    L = LIGHTS
+    cid = car.get("id")
+    rh = L.get("replay_headlights")
+    base = [1.0] * n
+    if L.get("sync") and rh and rh[0] == cid and rh[1]:
+        vals = list(rh[1][:n]) + [rh[1][-1]] * max(0, n - len(rh[1]))
+        base = [1.0 if v > 0.5 else 0.0 for v in vals]
+        print(f"lights: car {cid} headlights synced to the replay ({sum(base) / n:.0%} on)", flush=True)
+    mode = L.get("flash", "off")
+    if mode == "off" or not (L.get("flash_all") or cid in (L.get("flash_cars") or [])):
+        return base
+    starts = flash_starts(car, n, fps, mode, rh)
+    out = list(base)
+    # a double high-beam flash: 0.12 s bright, 0.1 s normal, 0.12 s bright
+    on, gap = max(1, int(0.12 * fps)), max(1, int(0.1 * fps))
+    for k in starts:
+        for a in (k, k + on + gap):
+            for i in range(a, min(n, a + on)):
+                out[i] = 2.6
+    if starts:
+        print(f"lights: car {cid} flashes {len(starts)}x ({mode})", flush=True)
+    return out
+
+
 def light_series(car, frames_n, fps):
-    """Per-frame values for the car's light switches, from the replay."""
+    """Per-frame values for the car's light switches, from the replay and
+    the studio's Lights tab."""
+    L = LIGHTS
+    tail_k, brake_k = float(L.get("tail", 1.0)), float(L.get("brake", 1.0))
     brake = list(car.get("brake") or [0.0] * frames_n)
     # race cars run their tail lights all the time; the brake lights the same
     # LEDs at full (the game blends only switch them on with the brake)
-    brake_on = [1.0 if b > 0.25 else TAIL_LIGHT for b in brake]
+    brake_on = [brake_k if b > 0.25 else TAIL_LIGHT * tail_k for b in brake]
     glow, g = [], 0.0
     for b in brake:
         g = min(1.0, g + b * 0.5 / fps) if b > 0.25 else max(0.0, g - 0.12 / fps)
-        glow.append(g)
-    # the rear rain light is on whenever the track is wet (FIA: wet races)
-    rl = 1.0 if RAIN_LEVEL > 0 or WETNESS > 0.08 else 0.0
-    return {"headlights": [1.0] * frames_n, "brakelights": brake_on, "rainlight": [rl] * frames_n,
-            "brake_glow": glow, "cockpit": [0.0] * frames_n}
+        glow.append(g * brake_k)
+    # the rear rain light: on whenever the track is wet (FIA: wet races), or forced
+    rmode = L.get("rain", "auto")
+    rl = 1.0 if rmode == "on" else 0.0 if rmode == "off" else (1.0 if RAIN_LEVEL > 0 or WETNESS > 0.08 else 0.0)
+    return {"headlights": headlight_series(car, frames_n, fps), "brakelights": brake_on,
+            "rainlight": [rl] * frames_n, "brake_glow": glow, "cockpit": [0.0] * frames_n}
 
 
 def driver_factor(fc):
@@ -2283,7 +2369,10 @@ def build(shot):
         objs = [o for o in bpy.data.objects if o not in before]
         generated_track_materials(objs)
     track_objs = list(objs)
-    HEADLIGHTS[0] = float(os.environ.get("LMU_HEADLIGHTS") or shot.get("headlights", 1.0) or 0.0)
+    LIGHTS.clear()
+    LIGHTS.update(shot.get("lights") or {})
+    SHOT_CARS[:] = shot.get("cars") or []
+    HEADLIGHTS[0] = float(os.environ.get("LMU_HEADLIGHTS") or LIGHTS.get("headlights", shot.get("headlights", 1.0)))
     global RAIN_LEVEL, DAYLIGHT, WETNESS
     RAIN_LEVEL = float(shot.get("rain", 0.0) or 0.0)
     WETNESS = float(shot.get("wetness") or 0.0)
@@ -3426,6 +3515,28 @@ def render_mirrors(scene, out, still):
     print(f"mirrors: rear view on {len(mats)} material(s), {dirt} dirt / {over} overlay layer(s), clip {cd.clip_start:.2f} m", flush=True)
 
 
+def gpu_crash_restart(e):
+    """AMD HIP faults ('Launch failed in HIP queue', 'Illegal address') hit
+    about 1 in 6 night Cycles renders on Dec 5, with settings that render
+    fine on a retry: the driver, not the scene. Restart Blender (same
+    arguments; a video keeps its finished frames) after a pause so the GPU
+    can recover, without persistent data, up to LMU_GPU_RETRIES times."""
+    msg = str(e)
+    if not any(k in msg for k in ("HIP", "Illegal address", "hipErrorIllegal", "Launch failed")):
+        return
+    tries = int(os.environ.get("LMU_GPU_RETRY", "0"))
+    if tries >= int(os.environ.get("LMU_GPU_RETRIES", "2")):
+        print(f"GPU crashed again after {tries} restarts: giving up", flush=True)
+        return
+    os.environ["LMU_GPU_RETRY"] = str(tries + 1)
+    os.environ["LMU_NO_PERSIST"] = "1"
+    say("STAGE", f"GPU driver crashed, restarting Blender (retry {tries + 1})")
+    print(f"GPU crash: {msg[:160]} -> restarting (retry {tries + 1})", flush=True)
+    sys.stdout.flush()
+    time.sleep(10)
+    os.execv(bpy.app.binary_path, [bpy.app.binary_path] + sys.argv[1:])
+
+
 def render_safely(**kw):
     """Render; if the GPU runs out of memory, retry with smaller textures/tiles."""
     scene = bpy.context.scene
@@ -3433,6 +3544,7 @@ def render_safely(**kw):
         bpy.ops.render.render(**kw)
         return
     except RuntimeError as e:
+        gpu_crash_restart(e)
         if scene.render.engine != "CYCLES" or "memory" not in str(e).lower():
             raise
     cyc = scene.cycles
@@ -3644,33 +3756,45 @@ def main():
         r = subprocess.run(["python3", tool, shot_path, hud_dir], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError("telemetry HUD frames failed: " + r.stderr.strip()[-400:])
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error", "-framerate", str(shot["fps"]),
-        "-i", os.path.join(out, "frames", "f_%05d.png"),
-    ]
-    if hud_dir:
-        cmd += ["-framerate", str(shot["fps"]), "-i", os.path.join(hud_dir, "hud_%05d.png")]
-    audio_index = 2 if hud_dir else 1
-    if os.path.exists(audio):
-        cmd += ["-i", audio]
     vf, enc = finish_look(shot.get("look", "clean"), shot.get("look_params"))
-    if hud_dir:
-        margin = int(24 * max(1.0, shot["width"] / 1920.0))
-        chain = f"[0:v][1:v]overlay=main_w-overlay_w-{margin}:main_h-overlay_h-{margin}:format=auto"
-        if vf:
-            chain += "," + vf
-        cmd += ["-filter_complex", chain + "[v]", "-map", "[v]"]
-    else:
-        cmd += ["-map", "0:v:0"]
-        if vf:
-            cmd += ["-vf", vf]
-    if os.path.exists(audio):
-        cmd += ["-map", f"{audio_index}:a:0?", "-c:a", "aac", "-b:a", "256k", "-shortest"]
-    else:
-        cmd += ["-an"]
-    cmd += ["-c:v", "libx264"] + enc + [video]
-    res = subprocess.run(cmd)
-    if res.returncode == 0:
+
+    def encode(dst, hud):
+        """One video: the camera look first, then (optionally) the HUD on top
+        of it, so a GoPro lens warp doesn't bend the telemetry panel."""
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(shot["fps"]),
+               "-i", os.path.join(out, "frames", "f_%05d.png")]
+        if hud:
+            cmd += ["-framerate", str(shot["fps"]), "-i", os.path.join(hud_dir, "hud_%05d.png")]
+        a_idx = 2 if hud else 1
+        if os.path.exists(audio):
+            cmd += ["-i", audio]
+        if hud:
+            margin = int(24 * max(1.0, shot["width"] / 1920.0))
+            chain = f"[0:v]{vf or 'null'}[base];[base][1:v]overlay=main_w-overlay_w-{margin}:main_h-overlay_h-{margin}:format=auto[v]"
+            cmd += ["-filter_complex", chain, "-map", "[v]"]
+        else:
+            cmd += ["-map", "0:v:0"]
+            if vf:
+                cmd += ["-vf", vf]
+        if os.path.exists(audio):
+            cmd += ["-map", f"{a_idx}:a:0?", "-c:a", "aac", "-b:a", "256k", "-shortest"]
+        else:
+            cmd += ["-an"]
+        cmd += ["-c:v", "libx264"] + enc + [dst]
+        return subprocess.run(cmd).returncode == 0
+
+    # always a clean video; with the overlay on, a second one with telemetry
+    # next to it (pick afterwards)
+    ok = encode(video, False)
+    if hud_dir and ok:
+        say("STAGE", "encoding telemetry version")
+        tvid = os.path.join(out, "video_telemetry.mp4")
+        if encode(tvid, True):
+            print(f"telemetry version: {tvid}", flush=True)
+            say("VIDEO_TELEMETRY", tvid)
+        else:
+            print("telemetry version failed", flush=True)
+    if ok:
         say("VIDEO", video)
     else:
         say("ERROR", "ffmpeg failed (frames are in the frames/ folder)")
