@@ -229,8 +229,17 @@ fn main() {
         .init_resource::<carlights::CarLightsUi>()
         .add_systems(Update, carlights::right_click_car)
         .add_systems(EguiContextPass, carlights::car_lights_ui.after(ui))
+        .init_resource::<focus::FocusClick>()
         .add_systems(Update, focus::tap_focus)
         .add_systems(EguiContextPass, focus::focus_overlay.after(ui))
+        .add_systems(
+            EguiContextPass,
+            focus::focus_click_gate
+                .after(ui)
+                .after(focus::focus_overlay)
+                .after(carlights::car_lights_ui)
+                .after(conditions::conditions_ui),
+        )
         .add_systems(Update, live_audio::live_audio.after(camera_control))
         .add_systems(PostUpdate, mips::generate_mips)
         .add_systems(

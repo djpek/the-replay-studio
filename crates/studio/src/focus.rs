@@ -30,9 +30,31 @@ impl FocusTap {
     }
 }
 
+/// A left click egui didn't use (set after the whole UI is built, so a
+/// click on any panel, window or button never reaches the viewport).
+#[derive(Resource, Default)]
+pub struct FocusClick(pub bool);
+
+/// Runs last in the egui pass: a left click (press + release without a drag)
+/// that landed outside every panel and window is a focus tap.
+pub fn focus_click_gate(mut contexts: bevy_egui::EguiContexts, mut click: ResMut<FocusClick>) {
+    let ctx = contexts.ctx_mut();
+    let (clicked, pos) = ctx.input(|i| (i.pointer.primary_clicked(), i.pointer.interact_pos()));
+    if !clicked {
+        return;
+    }
+    let over_ui = pos.is_none_or(|p| ctx.layer_id_at(p).is_some())
+        || ctx.is_using_pointer()
+        || ctx.wants_pointer_input()
+        || ctx.is_pointer_over_area();
+    if !over_ui {
+        click.0 = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn tap_focus(
-    buttons: Res<ButtonInput<MouseButton>>,
+    mut click: ResMut<FocusClick>,
     keys: Res<ButtonInput<KeyCode>>,
     flags: Res<crate::UiFlags>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -44,7 +66,7 @@ pub fn tap_focus(
     if keys.just_pressed(KeyCode::Escape) && !flags.egui_keyboard {
         *tap = FocusTap::default();
     }
-    if !buttons.just_pressed(MouseButton::Left) || flags.egui_pointer {
+    if !std::mem::take(&mut click.0) {
         return;
     }
     let (Ok(win), Ok((camera, gt)), Some(l)) = (windows.single(), cam.single(), loaded) else {
