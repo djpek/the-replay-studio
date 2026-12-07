@@ -3251,8 +3251,8 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
         }
         ui.label("Shutter");
         ui.horizontal(|ui| {
-            const STOPS: [f32; 16] = [0.0, 8000.0, 4000.0, 2000.0, 1000.0, 500.0, 250.0, 125.0,
-                                      60.0, 30.0, 15.0, 8.0, 4.0, 2.0, 1.0, 0.5];
+            const STOPS: [f32; 14] = [0.0, 8000.0, 4000.0, 2000.0, 1000.0, 500.0, 250.0, 125.0,
+                                      60.0, 30.0, 15.0, 8.0, 4.0, 2.0];
             let name = |d: f32| if d == 0.0 { "Off (frozen)".to_string() }
                 else if d >= 1.0 { format!("1/{d:.0} s") } else { format!("{:.0} s", 1.0 / d) };
             let cur = if p.shutter > 0.0 { 1.0 / p.shutter } else { 0.0 };
