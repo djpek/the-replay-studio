@@ -39,6 +39,10 @@ pub struct Conditions {
     pub open: bool,
     /// set when changed, so the sun is updated
     pub dirty: bool,
+    /// the replay itself said when the session started
+    pub hour_from_replay: bool,
+    /// LMU telemetry's weather has been applied
+    pub telem_done: bool,
 }
 
 impl Default for Conditions {
@@ -53,6 +57,8 @@ impl Default for Conditions {
             source: String::new(),
             open: false,
             dirty: true,
+            hour_from_replay: false,
+            telem_done: false,
         }
     }
 }
@@ -144,9 +150,12 @@ fn track_info(location: &str, scene: &str) -> Option<(f32, f32, Option<f32>)> {
     Some((lat, day, start))
 }
 
-/// Pre-fill from the player's LMU settings (they describe the last session
-/// set up for this track, which usually is the replay's).
-pub fn from_lmu(info: &vcr::TrackInfo) -> Conditions {
+/// Session time of day and clock speed from the replay itself; for sessions
+/// set up on this PC (not online) the player's LMU settings and the track's
+/// .wet file fill in the weather. LMU's telemetry of the session, when there is
+/// one, then gives the actual weather (see apply_conditions).
+/// `replay_start`: session time (s) of the replay's first frame.
+pub fn from_lmu(info: &vcr::TrackInfo, replay_start: f32) -> Conditions {
     let mut c = Conditions::default();
     let mut src = vec![];
     let session = serde_json::from_str::<serde_json::Value>(&info.event_json)
@@ -161,8 +170,9 @@ pub fn from_lmu(info: &vcr::TrackInfo) -> Conditions {
         }
         src.push("track date/latitude");
     }
-    if let Some(v) = std::fs::read_to_string(lmu_dir().join("player/Settings.JSON"))
-        .ok()
+    // an online session's conditions come from the server, not this PC's settings
+    let local = !info.hosted;
+    if let Some(v) = local.then(|| std::fs::read_to_string(lmu_dir().join("player/Settings.JSON")).ok()).flatten()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
     {
         let find = |key: &str| -> Option<f64> {
@@ -195,15 +205,15 @@ pub fn from_lmu(info: &vcr::TrackInfo) -> Conditions {
                 c.time_scale = s as f32;
             }
         }
-        // quick-race weather (used when the track has no .wet file)
-        if let Some(w) = find("Weather").filter(|w| (0.0..=10.0).contains(w)) {
-            c.sky = w as usize;
+        // quick-race weather: 0 sun, 1 clouds, 2 rain (3 default / 4 scripted: the .wet file)
+        if let Some(sky) = find("Weather").and_then(|w| match w as i64 { 0 => Some(0), 1 => Some(2), 2 => Some(6), _ => None }) {
+            c.sky = sky;
             src.push("LMU weather setting");
         }
     }
     // weather: Settings/<track>/<scene>s.wet, block for this session, first slot
     let stem = info.scene.trim_end_matches(".scn").trim_end_matches(".SCN").to_lowercase();
-    if let Ok(rd) = std::fs::read_dir(lmu_dir().join("player/Settings")) {
+    if let Some(rd) = local.then(|| std::fs::read_dir(lmu_dir().join("player/Settings")).ok()).flatten() {
         'outer: for d in rd.flatten() {
             if let Ok(files) = std::fs::read_dir(d.path()) {
                 for f in files.flatten() {
@@ -231,6 +241,18 @@ pub fn from_lmu(info: &vcr::TrackInfo) -> Conditions {
             }
         }
     }
+    // the replay records the session's start time and time scale
+    if let Some(s) = info.time_scale {
+        c.time_scale = s as f32;
+        src.push("replay time scale");
+    }
+    if let Some(m) = info.start_minutes {
+        c.hour = m as f32 / 60.0;
+        c.hour_from_replay = true;
+        src.push("replay start time");
+    }
+    // c.hour is the session's start; the replay starts `replay_start` s in
+    c.hour = (c.hour + replay_start * c.time_scale / 3600.0).rem_euclid(24.0);
     // overrides (testing / scripted renders)
     if let Some(h) = std::env::var("LMU_HOUR").ok().and_then(|v| v.parse::<f32>().ok()) {
         c.hour = h.rem_euclid(24.0);
@@ -256,6 +278,27 @@ pub fn apply_conditions(
     mut clear: ResMut<ClearColor>,
     mut last: Local<f32>,
 ) {
+    if let Some(l) = loaded.as_ref().filter(|_| !cond.telem_done) {
+        if let Some((name, tod)) = crate::dash_hud::telemetry_weather(&l.path) {
+            cond.telem_done = true;
+            let n = name.to_lowercase();
+            if let Some(i) = SKIES.iter().position(|s| s.to_lowercase() == n)
+                .or_else(|| SKIES.iter().position(|s| n.starts_with(&s.to_lowercase())))
+            {
+                cond.sky = i;
+                cond.source.push_str(&format!(", LMU telemetry weather ({name})"));
+            } else {
+                info!("telemetry weather {name:?}: no matching sky");
+            }
+            // the session's actual time of day (the replay's settings block holds
+            // the race's start, which other sessions of the event don't share)
+            if let Some((h, at)) = tod {
+                cond.hour = (h - (at - l.replay.start_time) * cond.time_scale / 3600.0).rem_euclid(24.0);
+                cond.source.push_str(", LMU telemetry time");
+            }
+            cond.dirty = true;
+        }
+    }
     let t = loaded.as_ref().map(|l| playback.t - l.replay.start_time).unwrap_or(0.0);
     if !cond.dirty && (t - *last).abs() < 2.0 {
         return;
@@ -344,8 +387,8 @@ pub fn conditions_ui(
             });
             let t = playback.t - l.replay.start_time;
             ui.label(egui::RichText::new(format!("sun {:.0}° above the horizon now", cond.elevation_deg(t))).small());
-            if ui.button("↺ From LMU settings").clicked() {
-                let mut c = from_lmu(&l.replay.track);
+            if ui.button("↺ From the replay / LMU").clicked() {
+                let mut c = from_lmu(&l.replay.track, l.replay.start_time);
                 c.open = true;
                 *cond = c;
             }

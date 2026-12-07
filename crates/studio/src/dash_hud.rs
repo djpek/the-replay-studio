@@ -453,6 +453,15 @@ pub struct Telem {
     t: Vec<f32>,
     ch: HashMap<String, Vec<serde_json::Value>>,
     rev: f32,
+    /// (WeatherConditions, time of day in hours at session time `.2`)
+    weather: Option<(String, Option<(f32, f32)>)>,
+    replay: std::path::PathBuf,
+}
+
+/// LMU's recorded weather name and (hour of day, at session time) from the
+/// player's telemetry, once it has loaded.
+pub fn telemetry_weather(replay: &std::path::Path) -> Option<(String, Option<(f32, f32)>)> {
+    TELEM.lock().ok()?.as_ref().filter(|t| t.replay == replay)?.weather.clone()
 }
 
 static TELEM: std::sync::Mutex<Option<Telem>> = std::sync::Mutex::new(None);
@@ -596,9 +605,16 @@ pub fn start_telemetry(replay_path: std::path::PathBuf, drivers: Vec<(u8, String
             }
         }
         let rev = v["rev_limit"].as_f64().unwrap_or(0.0) as f32;
+        let tod = v["session_time"].as_str().and_then(|s| {
+            let p: Vec<f32> = s.split(':').filter_map(|x| x.trim().parse().ok()).collect();
+            (p.len() >= 2).then(|| p[0] + p[1] / 60.0 + p.get(2).copied().unwrap_or(0.0) / 3600.0)
+        });
+        let weather = v["weather"].as_str().filter(|w| !w.is_empty()).map(|w| {
+            (w.to_string(), tod.zip(v["session_time_at"].as_f64().map(|x| x as f32)))
+        });
         info!("telemetry: {} channels for car {car} ({})", ch.len(), v["file"].as_str().unwrap_or(""));
         if let Ok(mut g) = TELEM.lock() {
-            *g = Some(Telem { car, t, ch, rev });
+            *g = Some(Telem { car, t, ch, rev, weather, replay: replay_path });
         }
     });
 }

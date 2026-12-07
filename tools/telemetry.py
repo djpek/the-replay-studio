@@ -38,6 +38,8 @@ EVENTS = {
     "ABS": "abs_active", "Last Sector1": "last_s1", "Last Sector2": "last_s2", "Best LapTime": "best",
     # track water on the racing line (%), drives the wet look and the spray
     "Minimum Path Wetness": "wetness", "OffpathWetness": "offpath_wet",
+    # cloud darkness (%): the sky
+    "CloudDarkness": "clouds",
 }
 
 
@@ -108,7 +110,10 @@ def export(f, t0, t1, dest):
         return False
     grid = [round(lo + i / HZ, 3) for i in range(int((hi - lo) * HZ) + 1)]
     out = {"file": os.path.basename(f), "driver": md.get("DriverName", ""), "car": md.get("CarName", ""),
-           "class": md.get("CarClass", ""), "hz": HZ, "t": grid}
+           "class": md.get("CarClass", ""), "hz": HZ, "t": grid,
+           # the session's weather and time of day (SessionTime at the first sample)
+           "weather": md.get("WeatherConditions", ""), "session_time": md.get("SessionTime", ""),
+           "session_time_at": round(float(gps[0]), 3)}
     for tab, name in {**SAMPLED, **EVENTS}.items():
         if tab not in tabs:
             continue

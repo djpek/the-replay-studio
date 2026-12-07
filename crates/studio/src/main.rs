@@ -1393,7 +1393,7 @@ fn load_pending(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let odo = anim::Odometers::build(&replay);
-    commands.insert_resource(conditions::from_lmu(&replay.track));
+    commands.insert_resource(conditions::from_lmu(&replay.track, replay.start_time));
     cam_path.load_for(&path, repo_dir().join("paths"));
     let mut onboards = cams::Onboards::new();
     for id in replay.cars.keys() {

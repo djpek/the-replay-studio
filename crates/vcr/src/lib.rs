@@ -156,6 +156,14 @@ pub struct TrackInfo {
     pub location: String,
     pub version: String,
     pub install_path: String,
+    /// Session start time of day (minutes after midnight), from the settings
+    /// block after the install path; None = the track's default.
+    pub start_minutes: Option<u16>,
+    /// Session time scale (1 = real time).
+    pub time_scale: Option<u8>,
+    /// eventType from the event JSON is "Hosted" (online: the local game
+    /// settings don't describe it).
+    pub hosted: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -430,6 +438,13 @@ fn parse_trailer(t: &[u8], replay: &mut Replay) {
         Ok(())
     })();
     if ok.is_ok() {
+        // settings block: [+2] u16 start minutes (0xFFFF = default), [+45] u8 time scale
+        if let Some(b) = t.get(r.p..r.p + 46) {
+            let m = u16::from_le_bytes([b[2], b[3]]);
+            info.start_minutes = (m < 1440).then_some(m);
+            info.time_scale = (1..=60).contains(&b[45]).then_some(b[45]);
+        }
+        info.hosted = info.event_json.contains("\"eventType\":\"Hosted\"");
         replay.track = info;
     }
     // The settings block between the path and the driver list isn't decoded
