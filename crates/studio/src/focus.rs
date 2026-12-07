@@ -43,7 +43,10 @@ pub fn focus_click_gate(mut contexts: bevy_egui::EguiContexts, mut click: ResMut
     if !clicked {
         return;
     }
-    let over_ui = pos.is_none_or(|p| ctx.layer_id_at(p).is_some())
+    // is_pointer_over_area counts side panels only once they've been laid
+    // out this pass (the background layer covers the whole screen; its free
+    // centre is the 3D view), which is why this runs after all the UI
+    let over_ui = pos.is_none()
         || ctx.is_using_pointer()
         || ctx.wants_pointer_input()
         || ctx.is_pointer_over_area();
