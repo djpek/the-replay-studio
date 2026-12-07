@@ -3249,6 +3249,29 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
             }
             ui.end_row();
         }
+        ui.label("Shutter");
+        ui.horizontal(|ui| {
+            const STOPS: [f32; 16] = [0.0, 8000.0, 4000.0, 2000.0, 1000.0, 500.0, 250.0, 125.0,
+                                      60.0, 30.0, 15.0, 8.0, 4.0, 2.0, 1.0, 0.5];
+            let name = |d: f32| if d == 0.0 { "Off (frozen)".to_string() }
+                else if d >= 1.0 { format!("1/{d:.0} s") } else { format!("{:.0} s", 1.0 / d) };
+            let cur = if p.shutter > 0.0 { 1.0 / p.shutter } else { 0.0 };
+            egui::ComboBox::from_id_salt("photo_shutter")
+                .selected_text(name(cur))
+                .show_ui(ui, |ui| {
+                    for d in STOPS {
+                        let v = if d == 0.0 { 0.0 } else { 1.0 / d };
+                        ui.selectable_value(&mut p.shutter, v, name(d));
+                    }
+                })
+                .response
+                .on_hover_text("Motion blur from the cars moving while the shutter is open. \
+                                1/1000 freezes a car; 1/60–1/15 blurs the wheels and fast cars.");
+        });
+        if ui.small_button("↺").clicked() {
+            p.shutter = d.shutter;
+        }
+        ui.end_row();
         ui.label("Aperture");
         ui.horizontal(|ui| {
             ui.label(format!("f/{:.1}", p.aperture_fstop));

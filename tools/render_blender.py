@@ -2907,7 +2907,9 @@ def build(shot):
                                "set LMU_CYCLES_CPU=1 to allow it)")
         say("STAGE", f"Cycles on {device}")
         r.use_motion_blur = shot["motion_blur"]
-        r.motion_blur_shutter = 0.5
+        r.motion_blur_shutter = shutter_frames(shot)
+        if shot.get("shutter_s"):
+            photo_motion_steps(scene, shot)
     else:
         engines = {e.identifier for e in r.bl_rna.properties["engine"].enum_items}
         r.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in engines else "BLENDER_EEVEE"
@@ -2940,11 +2942,43 @@ def build(shot):
         else:
             opt(ee, use_gtao=True, gtao_distance=1.5, use_bloom=True, bloom_intensity=0.03,
                 use_ssr=True, use_ssr_refraction=True, use_soft_shadows=True, shadow_cascade_size="4096")
-        opt(ee, use_motion_blur=shot["motion_blur"], motion_blur_shutter=0.5, motion_blur_steps=2)
-        opt(r, use_motion_blur=shot["motion_blur"], motion_blur_shutter=0.5)
+        sh = shutter_frames(shot)
+        steps = min(16, max(2, math.ceil(sh))) if shot.get("shutter_s") else 2
+        opt(ee, use_motion_blur=shot["motion_blur"], motion_blur_shutter=sh, motion_blur_steps=steps)
+        opt(r, use_motion_blur=shot["motion_blur"], motion_blur_shutter=sh)
+    if shot.get("shutter_s"):
+        opt2 = getattr(r, "motion_blur_position", None)
+        if opt2 is not None:
+            r.motion_blur_position = "CENTER"
+        say("STAGE", f"shutter 1/{1 / shot['shutter_s']:.0f} s ({shutter_frames(shot):.1f} frames at {shot['fps']} fps)")
     r.image_settings.file_format = "PNG"
     r.image_settings.color_mode = "RGB"
     r.film_transparent = False
+
+
+def shutter_frames(shot):
+    """Motion blur shutter in frames: half a frame for video, or the photo's
+    shutter speed (the export picks the frame rate so it spans several frames)."""
+    sh = shot.get("shutter_s")
+    return float(sh) * shot["fps"] if sh else 0.5
+
+
+def photo_motion_steps(scene, shot):
+    """Cycles samples an object's motion at 2^(n-1)+1 points across the shutter;
+    give animated objects enough that curved paths and spinning wheels blur
+    along their arc instead of a straight smear."""
+    frames = shutter_frames(shot)
+    n = max(1, min(7, math.ceil(math.log2(max(frames, 1.0))) + 1))
+    moved = 0
+    for ob in scene.objects:
+        c = getattr(ob, "cycles", None)
+        if c is None:
+            continue
+        animated = ob.animation_data is not None or (ob.parent is not None and ob.parent.animation_data is not None)
+        if animated and hasattr(c, "motion_steps"):
+            c.motion_steps = n
+            moved += 1
+    print(f"shutter: {frames:.1f} frames, motion steps {n} on {moved} objects", flush=True)
 
 
 def shrink_far_textures(cam_points, frames_n):

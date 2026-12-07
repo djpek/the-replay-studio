@@ -37,6 +37,8 @@ pub struct ExportSettings {
     /// Cycles: OpenImageDenoise on the GPU
     pub denoise: bool,
     pub motion_blur: bool,
+    /// Photo shutter speed in seconds (0 = off, no motion blur).
+    pub shutter: f32,
     /// Camera depth of field controls. Focus distance is in metres.
     pub aperture_fstop: f32,
     pub autofocus: bool,
@@ -191,6 +193,8 @@ pub struct PhotoSettings {
     pub eevee_samples: u32,
     pub cycles_samples: u32,
     pub denoise: bool,
+    /// shutter speed in seconds, 0 = off (frozen, no motion blur)
+    pub shutter: f32,
     pub aperture_fstop: f32,
     pub autofocus: bool,
     pub focus_distance: f32,
@@ -207,6 +211,7 @@ impl Default for PhotoSettings {
             eevee_samples: 15,
             cycles_samples: 50,
             denoise: false,
+            shutter: 0.0,
             aperture_fstop: 2.8,
             autofocus: true,
             focus_distance: 30.0,
@@ -232,8 +237,9 @@ impl ExportSettings {
         s.focus_distance = p.focus_distance;
         s.exposure = p.exposure;
         s.sun_exposure = p.sun_exposure;
-        // the camera is held still for a photo, so blur would smear the car
-        s.motion_blur = false;
+        // blur only from the shutter speed (camera held still, cars move)
+        s.shutter = p.shutter;
+        s.motion_blur = p.shutter > 0.0;
         s
     }
 }
@@ -333,6 +339,7 @@ impl Default for ExportSettings {
             cycles_samples: env_num("LMU_CYCLES_SAMPLES").unwrap_or(50),
             denoise: std::env::var("LMU_DENOISE").is_ok_and(|v| v == "1"),
             motion_blur: std::env::var("LMU_MOTION_BLUR").map_or(true, |v| v != "0"),
+            shutter: 0.0,
             headlights: std::env::var("LMU_HEADLIGHTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
             tail_lights: 1.0,
             brake_lights: 1.0,
@@ -500,6 +507,9 @@ struct Shot<'a> {
     samples: u32,
     denoise: bool,
     motion_blur: bool,
+    /// Photo shutter speed in seconds (motion blur spans it, centred on the moment).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shutter_s: Option<f32>,
     aperture_fstop: f32,
     autofocus: bool,
     focus_distance: f32,
@@ -590,6 +600,18 @@ pub fn export_and_render(
     job: &RenderJob,
 ) -> Result<PathBuf, String> {
     let photo = input.still.is_some();
+    // Photo shutter: render at a finer frame rate so the shutter spans
+    // `steps` frames; `still_k` frames each side of the moment.
+    let shutter = (photo && settings.motion_blur && settings.shutter > 0.0).then_some(settings.shutter);
+    let (fps, still_k) = match shutter {
+        Some(sh) => {
+            // ~40 wheel turns a second flat out: keep each step under ~1/4 turn
+            let steps = (sh * 40.0 * 4.0).ceil().clamp(4.0, 64.0);
+            let f = ((steps / sh).ceil() as u32).clamp(settings.fps, 24000);
+            (f, ((sh * f as f32) / 2.0).ceil() as usize + 1)
+        }
+        None => (settings.fps, 1),
+    };
     let stem = Path::new(input.replay_name)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -602,11 +624,17 @@ pub fn export_and_render(
     ));
 
     let (times, camera): (Vec<f32>, Vec<[f32; 8]>) = if let Some((t, tf, fov)) = input.still {
-        // three frames around the moment so motion blur has something to work with
-        let dt = 1.0 / settings.fps as f32;
+        // frames around the moment so motion blur has something to work with;
+        // with a shutter speed they're spaced finely enough that a spinning
+        // wheel turns well under a quarter turn per step
+        let dt = 1.0 / fps as f32;
         let (p, r) = (tf.translation, tf.rotation);
         let c = [p.x, p.y, p.z, r.x, r.y, r.z, r.w, fov];
-        (vec![t - dt, t, t + dt], vec![c; 3])
+        let times: Vec<f32> = (0..2 * still_k + 1)
+            .map(|i| t + (i as f32 - still_k as f32) * dt)
+            .collect();
+        let m = times.len();
+        (times, vec![c; m])
     } else {
         let (t0, t1) = input
             .path
@@ -816,7 +844,7 @@ pub fn export_and_render(
         version: 1,
         replay: input.replay_name.to_string(),
         track_name: input.replay.track.location.clone(),
-        fps: settings.fps,
+        fps,
         width: settings.width,
         height: settings.height,
         engine: settings.engine,
@@ -826,6 +854,7 @@ pub fn export_and_render(
         },
         denoise: settings.denoise,
         motion_blur: settings.motion_blur,
+        shutter_s: shutter,
         aperture_fstop: settings.aperture_fstop,
         exposure: settings.exposure,
         sun_exposure: settings.sun_exposure,
@@ -846,7 +875,7 @@ pub fn export_and_render(
         track,
         camera,
         cars: &cars,
-        still_frame: photo.then_some(2),
+        still_frame: photo.then_some(still_k + 1),
         look: match settings.look { 1 => "gopro", 2 => "tv", 3 => "custom", _ => "clean" },
         look_params: (settings.look == 3).then(|| settings.custom_look.clone()),
         trackmap: {
