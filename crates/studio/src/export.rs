@@ -313,7 +313,7 @@ struct ShotLights {
 }
 
 pub const MIRROR_MODES: [&str; 4] = ["Off", "EEVEE", "Cycles", "Viewport (fast)"];
-const MIRROR_KEYS: [&str; 4] = ["off", "eevee", "cycles", "viewport"];
+pub(crate) const MIRROR_KEYS: [&str; 4] = ["off", "eevee", "cycles", "viewport"];
 
 fn env_num(k: &str) -> Option<u32> {
     std::env::var(k).ok().and_then(|v| v.parse().ok())
@@ -498,6 +498,8 @@ struct ShotHands {
 #[derive(Serialize)]
 struct Shot<'a> {
     version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_path: Option<String>,
     replay: String,
     track_name: String,
     fps: u32,
@@ -563,6 +565,8 @@ struct Shot<'a> {
 pub struct ExportInput<'a> {
     pub replay: &'a vcr::Replay,
     pub replay_name: &'a str,
+    /// the replay file, so the shot.json can reopen it
+    pub replay_path: Option<&'a Path>,
     pub odo: &'a crate::anim::Odometers,
     pub path: &'a crate::path::CamPath,
     /// Camera at a replay time (path incl. live TV / onboard / chase keys).
@@ -843,6 +847,7 @@ pub fn export_and_render(
     let shot = Shot {
         version: 1,
         replay: input.replay_name.to_string(),
+        replay_path: input.replay_path.map(|p| p.to_string_lossy().into_owned()),
         track_name: input.replay.track.location.clone(),
         fps,
         width: settings.width,

@@ -24,6 +24,7 @@ mod dash_hud;
 mod trackmap;
 mod export;
 mod focus;
+mod shotfile;
 mod carlights;
 mod ground;
 mod path;
@@ -59,6 +60,9 @@ struct Args {
     photo: Option<export::Engine>,
     /// onboard view index (with --cam onboard)
     view: Option<u8>,
+    /// a render's shot.json to open at
+    shot_open: Option<shotfile::ShotOpen>,
+    shot_err: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -108,6 +112,13 @@ fn parse_args() -> Args {
                     _ => None,
                 })
             }
+            _ if shotfile::is_shot(std::path::Path::new(&arg)) => match shotfile::read(std::path::Path::new(&arg)) {
+                Ok(s) => {
+                    a.replay = Some(s.replay.clone());
+                    a.shot_open = Some(s);
+                }
+                Err(e) => a.shot_err = Some(e),
+            },
             _ => a.replay = Some(PathBuf::from(arg)),
         }
     }
@@ -115,7 +126,8 @@ fn parse_args() -> Args {
 }
 
 fn main() {
-    let args = parse_args();
+    let mut args = parse_args();
+    let shot_open = shotfile::PendingShot { shot: args.shot_open.take(), err: args.shot_err.take() };
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.55, 0.70, 0.88)))
         .insert_resource(AmbientLight {
@@ -149,6 +161,8 @@ fn main() {
             enable_multipass_for_primary_context: true,
         })
         .insert_resource(Pending(args.replay.clone()))
+        .insert_resource(shot_open)
+        .add_systems(Update, shotfile::apply_shot.after(load_pending))
         .insert_resource(AutoExport(args.export, 0, args.photo))
         .insert_resource(Capture {
             path: args.shot.clone(),
@@ -1139,10 +1153,24 @@ fn setup(mut commands: Commands) {
 
 // ---------------------------------------------------------------- loading
 
-fn drag_and_drop(mut events: EventReader<FileDragAndDrop>, mut pending: ResMut<Pending>) {
+fn drag_and_drop(
+    mut events: EventReader<FileDragAndDrop>,
+    mut pending: ResMut<Pending>,
+    mut shot: ResMut<shotfile::PendingShot>,
+) {
     for e in events.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = e {
-            pending.0 = Some(path_buf.clone());
+            if shotfile::is_shot(path_buf) {
+                match shotfile::read(path_buf) {
+                    Ok(s) => {
+                        pending.0 = Some(s.replay.clone());
+                        shot.shot = Some(s);
+                    }
+                    Err(e) => shot.err = Some(e),
+                }
+            } else {
+                pending.0 = Some(path_buf.clone());
+            }
         }
     }
 }
@@ -3403,6 +3431,7 @@ fn run_export(
     let input = export::ExportInput {
         replay: &l.replay,
         replay_name: &l.name,
+        replay_path: Some(&l.path),
         odo: &l.odo,
         path: &cam_path,
         camera_at: &camera_at,

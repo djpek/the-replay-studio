@@ -246,6 +246,21 @@ impl CamPath {
         self.file = Some(file);
     }
 
+    /// Keys from a saved camera path (a render's camera_path.json) without
+    /// changing where edits are saved. False if it couldn't be read.
+    pub fn load_keys(&mut self, file: &std::path::Path) -> bool {
+        let Ok(pf) = std::fs::read_to_string(file)
+            .map_err(|_| ())
+            .and_then(|t| serde_json::from_str::<PathFile>(&t).map_err(|_| ()))
+        else {
+            return false;
+        };
+        self.keys = pf.keys;
+        self.selected = None;
+        self.sort();
+        true
+    }
+
     pub fn save(&self) {
         let Some(file) = &self.file else { return };
         if let Some(dir) = file.parent() {
