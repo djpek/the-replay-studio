@@ -2615,6 +2615,155 @@ def shake_setting(key, default):
 KERB_WORDS = ("curb", "kerb", "rmbl", "rumbl")
 
 
+def _box_blur(a, r):
+    """Separable box blur of a 2D array, radius r cells (twice ~ gaussian)."""
+    if r < 1:
+        return a
+    for ax in (0, 1):
+        c = np.cumsum(np.pad(a, [(r + 1, r) if i == ax else (0, 0) for i in range(2)]), axis=ax)
+        a = (np.take(c, range(2 * r + 1, c.shape[ax]), axis=ax) - np.take(c, range(0, c.shape[ax] - 2 * r - 1), axis=ax)) / (2 * r + 1)
+    return a
+
+
+def add_track_rubber(shot, car_paths, track_objs):
+    """Rubbered-in track like real race footage: where the tyres run (the
+    racing line, and the kerbs cars use) the asphalt is darker and a little
+    smoother, and just off the line there's a band of marbles (rubber
+    pellets, a dark speckle). Built from the tyre tracks of every car in the
+    shot, painted onto the road / kerb materials through a world-space map.
+    shake.json 'rubber' (LMU_RUBBER) scales it, 0 = off."""
+    k = shake_setting("rubber", 1.0)
+    if k <= 0:
+        return
+    fps = float(shot["fps"])
+    pts = []
+    for path in car_paths:
+        P = np.array([tuple(v) for v in path], dtype=np.float64)
+        if len(P) < 3:
+            continue
+        ok = P[:, 2] > -5000
+        vel = np.gradient(P, axis=0) * fps
+        sp = np.linalg.norm(vel[:, :2], axis=1)
+        ok &= (sp > 8.0) & (sp < 120.0)
+        f = vel[:, :2] / (sp[:, None] + 1e-6)
+        side = np.stack([f[:, 1], -f[:, 0]], axis=1)
+        for r in (0.8, -0.8):                       # left / right tyre lines
+            pts.append((P[:, :2] + side * r)[ok])
+    if not pts:
+        return
+    pts = np.concatenate(pts)
+    if len(pts) < 200:
+        print("track rubber: too few car samples (photo?) - skipped", flush=True)
+        return
+    cell = 0.5
+    lo = pts.min(0) - 20.0
+    hi = pts.max(0) + 20.0
+    W, H = int((hi[0] - lo[0]) / cell) + 1, int((hi[1] - lo[1]) / cell) + 1
+    if W * H > 9_000_000:                            # keep the map ~<36 MB
+        cell = math.sqrt((hi[0] - lo[0]) * (hi[1] - lo[1]) / 9_000_000)
+        W, H = int((hi[0] - lo[0]) / cell) + 1, int((hi[1] - lo[1]) / cell) + 1
+    cnt = np.zeros((H, W), dtype=np.float32)
+    ij = ((pts - lo) / cell).astype(np.int64)
+    np.add.at(cnt, (ij[:, 1].clip(0, H - 1), ij[:, 0].clip(0, W - 1)), 1.0)
+    r1 = max(1, int(0.35 / cell))
+    line = _box_blur(_box_blur(cnt, r1), r1)
+    ref = np.percentile(line[line > 0], 90) if (line > 0).any() else 1.0
+    rub = 1.0 - np.exp(-line / max(1e-6, ref) * 1.2)          # 0..1 rubber
+    if os.environ.get("LMU_DEBUG_RUBBER"):
+        print(f"rubber debug: cnt {cnt.sum():.0f} line max {line.max():.3f} ref {ref:.3f} rub>0.1 {(rub > 0.1).sum()}", flush=True)
+    r2 = max(2, int(2.5 / cell))
+    wide = _box_blur(_box_blur(rub, r2), r2)
+    marbles = np.clip((wide - rub) * 3.0, 0, 1)                # just off the line
+    img = bpy.data.images.new("lmu_rubber", W, H, alpha=True, float_buffer=False)
+    rgba = np.zeros((H, W, 4), dtype=np.float32)
+    rgba[..., 0] = rub
+    rgba[..., 1] = marbles
+    rgba[..., 3] = 1.0
+    img.colorspace_settings.name = "Non-Color"
+    img.pixels.foreach_set(rgba.ravel())
+    img.update()
+    n = 0
+    done = set()
+    for o in track_objs:
+        if o.type != "MESH":
+            continue
+        for sl in o.material_slots:
+            m = sl.material
+            if not m or m.name in done or not m.use_nodes:
+                continue
+            nm = m.name.lower()
+            road = any(w in nm for w in ROAD_SURFACE) and not any(w in nm for w in NOT_SURFACE)
+            kerb = any(w in nm for w in KERB_WORDS)
+            if not (road or kerb):
+                continue
+            done.add(m.name)
+            bs = principled(m)
+            if bs is None:
+                continue
+            nt = m.node_tree
+            N, L = nt.nodes.new, nt.links.new
+            geo = N("ShaderNodeNewGeometry")
+            mp = N("ShaderNodeMapping")
+            mp.vector_type = "POINT"
+            mp.inputs["Location"].default_value = (-lo[0] / (W * cell), -lo[1] / (H * cell), 0.0)
+            mp.inputs["Scale"].default_value = (1.0 / (W * cell), 1.0 / (H * cell), 1.0)
+            L(geo.outputs["Position"], mp.inputs["Vector"])
+            tex = N("ShaderNodeTexImage")
+            tex.image = img
+            tex.extension = "CLIP"
+            tex.interpolation = "Linear"
+            L(mp.outputs["Vector"], tex.inputs["Vector"])
+            sep = N("ShaderNodeSeparateColor")
+            L(tex.outputs["Color"], sep.inputs["Color"])
+            # marbles: small dark pellets where the map says so
+            vor = N("ShaderNodeTexVoronoi")
+            vor.inputs["Scale"].default_value = 140.0
+            L(geo.outputs["Position"], vor.inputs["Vector"])
+            pel = N("ShaderNodeMapRange")
+            pel.inputs["From Min"].default_value = 0.0
+            pel.inputs["From Max"].default_value = 0.18
+            pel.inputs["To Min"].default_value = 1.0
+            pel.inputs["To Max"].default_value = 0.0
+            L(vor.outputs["Distance"], pel.inputs["Value"])
+            marb = N("ShaderNodeMath")
+            marb.operation = "MULTIPLY"
+            L(pel.outputs[0], marb.inputs[0])
+            L(sep.outputs["Green"], marb.inputs[1])
+            dark = N("ShaderNodeMath")
+            dark.operation = "MULTIPLY_ADD"
+            L(sep.outputs["Red"], dark.inputs[0])
+            dark.inputs[1].default_value = (0.42 if road else 0.55) * k
+            L(marb.outputs[0], dark.inputs[2])
+            amt = N("ShaderNodeMath")
+            amt.operation = "MINIMUM"
+            L(dark.outputs[0], amt.inputs[0])
+            amt.inputs[1].default_value = 0.75
+            mix = N("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.blend_type = "MULTIPLY"
+            L(amt.outputs[0], mix.inputs["Factor"])
+            mix.inputs["B"].default_value = (0.18, 0.17, 0.16, 1.0)    # rubber
+            bc = bs.inputs["Base Color"]
+            if bc.is_linked:
+                L(bc.links[0].from_socket, mix.inputs["A"])
+            else:
+                mix.inputs["A"].default_value = bc.default_value
+            L(mix.outputs["Result"], bc)
+            # rubbered line is a touch smoother (picks up a sheen)
+            rg = bs.inputs["Roughness"]
+            sub = N("ShaderNodeMath")
+            sub.operation = "MULTIPLY_ADD"
+            L(sep.outputs["Red"], sub.inputs[0])
+            sub.inputs[1].default_value = -0.12 * k
+            if rg.is_linked:
+                L(rg.links[0].from_socket, sub.inputs[2])
+            else:
+                sub.inputs[2].default_value = rg.default_value
+            L(sub.outputs[0], rg)
+            n += 1
+    print(f"track rubber: {W}x{H} map at {cell:.2f} m from {len(pts)} tyre samples, {n} materials (x{k:.2f})", flush=True)
+
+
 def kerb_grid(track_objs):
     """Kerb triangles on the ground (x, y), in 2 m cells."""
     grid = {}
@@ -3427,6 +3576,10 @@ def build(shot):
             dirty_windscreen(MIRROR_HOST[0][0])
         except Exception as e:  # noqa: BLE001
             print(f"windscreen dirt failed: {e}", flush=True)
+    try:
+        add_track_rubber(shot, car_paths, track_objs)
+    except Exception as e:  # noqa: BLE001
+        print(f"track rubber failed: {e}", flush=True)
     try:
         add_car_fx(scene, shot, car_paths, cl, track_objs)
     except Exception as e:  # noqa: BLE001
