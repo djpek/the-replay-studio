@@ -30,6 +30,8 @@ pub struct Conditions {
     pub time_scale: f32,
     /// SKIES index
     pub sky: usize,
+    /// solar time minus the track's clock time (hours: longitude, time zone, summer time)
+    pub solar_offset: f32,
     /// compass offset for the sun (track models aren't aligned to north)
     pub north_deg: f32,
     pub lat: f32,
@@ -51,6 +53,7 @@ impl Default for Conditions {
             hour: 14.0,
             time_scale: 1.0,
             sky: 1,
+            solar_offset: 0.0,
             north_deg: 0.0,
             lat: 45.0,
             day: 172.0,
@@ -75,7 +78,7 @@ impl Conditions {
     /// Sun direction (unit vector pointing from the sun to the scene, Bevy
     /// frame) at replay time `t` (seconds from the replay's start).
     pub fn sun_dir(&self, t: f32) -> Vec3 {
-        let hour = (self.hour + t * self.time_scale / 3600.0).rem_euclid(24.0);
+        let hour = (self.hour + self.solar_offset + t * self.time_scale / 3600.0).rem_euclid(24.0);
         let (el, az) = sun_position(self.lat, self.day, hour);
         // az: compass bearing (0 = north, 90 = east); track north = -Z turned by north_deg
         let b = (az + self.north_deg).to_radians();
@@ -83,7 +86,7 @@ impl Conditions {
         -to_sun.normalize()
     }
     pub fn elevation_deg(&self, t: f32) -> f32 {
-        let hour = (self.hour + t * self.time_scale / 3600.0).rem_euclid(24.0);
+        let hour = (self.hour + self.solar_offset + t * self.time_scale / 3600.0).rem_euclid(24.0);
         sun_position(self.lat, self.day, hour).0.to_degrees()
     }
 }
@@ -111,7 +114,7 @@ fn lmu_dir() -> std::path::PathBuf {
 
 /// Track latitude, day of year and the .gdb's default start time from the
 /// extracted location files.
-fn track_info(location: &str, scene: &str) -> Option<(f32, f32, Option<f32>)> {
+fn track_info(location: &str, scene: &str) -> Option<(f32, f32, Option<f32>, f32)> {
     let home = std::env::var("HOME").unwrap_or_default();
     let stem = scene.trim_end_matches(".scn").trim_end_matches(".SCN").to_lowercase();
     let base = std::path::PathBuf::from(format!("{home}/lmu-analysis/batch_output/Locations/{location}/Extracted"));
@@ -147,7 +150,22 @@ fn track_info(location: &str, scene: &str) -> Option<(f32, f32, Option<f32>)> {
         let (h, m) = s.split_once(':')?;
         Some(h.trim().parse::<f32>().ok()? + m.trim().parse::<f32>().ok()? / 60.0)
     });
-    Some((lat, day, start))
+    // LMU's clock is the track's local time (with summer time); the sun
+    // follows solar time: offset = longitude/15 - (timezone + DST)
+    let lon: Option<f32> = val("Longitude").and_then(|v| v.parse().ok());
+    let tz: Option<f32> = val("TimezoneRelativeGMT").and_then(|v| v.parse().ok());
+    let dst = val("DSTRange")
+        .and_then(|r| {
+            let n: Vec<f32> = r.trim_matches(|c| c == '(' || c == ')').split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let (a, b) = (*n.first()?, *n.get(1)?);
+            Some(if a <= b { day >= a && day <= b } else { day >= a || day <= b })
+        })
+        .unwrap_or(false);
+    let solar = match (lon, tz) {
+        (Some(lon), Some(tz)) => lon / 15.0 - tz - if dst { 1.0 } else { 0.0 },
+        _ => 0.0,
+    };
+    Some((lat, day, start, solar))
 }
 
 /// Session time of day and clock speed from the replay itself; for sessions
@@ -162,9 +180,10 @@ pub fn from_lmu(info: &vcr::TrackInfo, replay_start: f32) -> Conditions {
         .ok()
         .and_then(|v| v.get("session").and_then(|s| s.as_str()).map(|s| s.to_uppercase()))
         .unwrap_or_default();
-    if let Some((lat, day, start)) = track_info(&info.location, &info.scene) {
+    if let Some((lat, day, start, solar)) = track_info(&info.location, &info.scene) {
         c.lat = lat;
         c.day = day;
+        c.solar_offset = solar;
         if let Some(s) = start {
             c.hour = s;
         }

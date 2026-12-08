@@ -3054,12 +3054,14 @@ def vram_total_free():
     return None
 
 
-def cull_far_objects(cam_points, keep_within=1500.0):
+def cull_far_objects(cam_points, keep_within=None):
     """Remove track meshes far from the whole camera path (they'd be a few
     pixels at most), except big ones (terrain, mountains) which stay."""
     import mathutils
     if not cam_points:
         return 0
+    if keep_within is None:
+        keep_within = float(os.environ.get("LMU_CULL_DIST", "1500"))
     removed = 0
     pts = [Vector(p) for p in cam_points[:: max(1, len(cam_points) // 50)]]
     for o in list(bpy.data.objects):
@@ -3606,29 +3608,57 @@ def gpu_crash_restart(e):
     os.execv(bpy.app.binary_path, [bpy.app.binary_path] + sys.argv[1:])
 
 
+def oom_restart(why):
+    """Cycles ran out of GPU memory. It doesn't always say so: an animation
+    keeps going and saves black frames. Restart Blender (finished frames are
+    kept) with half the texture size, distant scenery dropped and no
+    persistent data; give up below 256 px."""
+    cur = str(bpy.context.scene.cycles.texture_limit_render)
+    cur = int(cur) if cur.isdigit() else 4096
+    nxt = cur // 2
+    tries = int(os.environ.get("LMU_OOM_RETRY", "0"))
+    if nxt < 256 or tries >= 3:
+        say("ERROR", f"GPU out of memory even with {cur} px textures ({why}). "
+                     "Close the studio while rendering, use fewer cars / EEVEE, or a lower resolution.")
+        sys.stdout.flush()
+        os._exit(1)
+    os.environ["LMU_OOM_RETRY"] = str(tries + 1)
+    os.environ["LMU_TEXTURE_LIMIT"] = str(nxt)
+    os.environ["LMU_NO_PERSIST"] = "1"
+    os.environ["LMU_CULL_DIST"] = str(int(float(os.environ.get("LMU_CULL_DIST", "1500")) * 0.6))
+    say("STAGE", f"GPU out of memory ({why}): restarting with {nxt} px textures")
+    print(f"out of GPU memory ({why}) at {cur}px -> restart with {nxt}px", flush=True)
+    sys.stdout.flush()
+    time.sleep(5)
+    os.execv(bpy.app.binary_path, [bpy.app.binary_path] + sys.argv[1:])
+
+
+def frame_is_black(path):
+    """True for an (almost) all-black image: what Cycles saves after running out of GPU memory."""
+    try:
+        img = bpy.data.images.load(path, check_existing=False)
+    except RuntimeError:
+        return False
+    try:
+        px = np.empty(len(img.pixels), dtype=np.float32)
+        img.pixels.foreach_get(px)
+        rgb = px.reshape(-1, 4)[:, :3]
+        # (dither leaves a few 1/255 values)
+        return rgb.size > 0 and float(rgb.max()) < 0.01
+    finally:
+        bpy.data.images.remove(img)
+
+
 def render_safely(**kw):
-    """Render; if the GPU runs out of memory, retry with smaller textures/tiles."""
+    """Render; if the GPU runs out of memory, restart smaller (oom_restart)."""
     scene = bpy.context.scene
     try:
         bpy.ops.render.render(**kw)
-        return
     except RuntimeError as e:
         gpu_crash_restart(e)
-        if scene.render.engine != "CYCLES" or "memory" not in str(e).lower():
-            raise
-    cyc = scene.cycles
-    for limit, tile in (("1024", 512), ("512", 256)):
-        say("STAGE", f"GPU out of memory, retrying with {limit} px textures")
-        cyc.texture_limit_render = limit
-        cyc.tile_size = tile
-        cyc.distance_cull_margin = 120.0
-        try:
-            bpy.ops.render.render(**kw)
-            return
-        except RuntimeError as e:
-            if "memory" not in str(e).lower():
-                raise
-    raise RuntimeError("GPU out of memory even with small textures")
+        if scene.render.engine == "CYCLES" and "memory" in str(e).lower():
+            oom_restart(str(e)[:80])
+        raise
 
 
 def main():
@@ -3678,7 +3708,14 @@ def main():
     previewing = [False]
 
     def on_write(sc, *_):
-        if not previewing[0] and not shot.get("still_frame"):
+        if previewing[0]:
+            return
+        if sc.render.engine == "CYCLES":
+            path = sc.render.frame_path(frame=sc.frame_current)
+            if os.path.exists(path) and frame_is_black(path):
+                os.remove(path)  # so the restart renders it again
+                oom_restart(f"black frame {sc.frame_current}")
+        if not shot.get("still_frame"):
             say("FRAME", f"{sc.frame_current} {n} {time.time() - t0:.1f}")
 
     bpy.app.handlers.render_write.append(on_write)
@@ -3782,6 +3819,9 @@ def main():
                 print(f"preview failed: {e}", flush=True)
         scene.render.filepath = photo
         render_safely(write_still=True)
+        if scene.render.engine == "CYCLES" and os.path.exists(photo) and frame_is_black(photo):
+            os.remove(photo)
+            oom_restart("black photo")
         # debug: render the same still again in this session (missing-spray hunt)
         for k in range(1, int(os.environ.get("LMU_REPEAT", "1"))):
             scene.render.filepath = os.path.join(out, f"photo_r{k}.png")
