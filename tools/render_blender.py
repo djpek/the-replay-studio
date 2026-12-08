@@ -1353,6 +1353,39 @@ def keyed_visibility(ob, seen, samples, step, n_frames):
     return sum(vis)
 
 
+def cull_cars(shot):
+    """Hide each car (all its objects, lights too) on the frames where it is
+    neither within CAR_NEAR m of the camera nor in view within CAR_FAR m, so a
+    full grid isn't all on the GPU at once (Cycles only loads what renders)."""
+    samples, step = view_samples(shot)
+    n = len(shot["camera"])
+    near = float(os.environ.get("LMU_CAR_NEAR", "40"))
+    far = float(os.environ.get("LMU_CAR_FAR", "350"))
+    total, keyed = 0, 0
+    for car in shot["cars"]:
+        root = bpy.data.objects.get(f"car_{car['id']}_{car['number']}")
+        fr = car.get("frames") or []
+        if root is None or not fr:
+            continue
+        seen = []
+        for (i, *_rest) in samples:
+            f = fr[i] if i < len(fr) else None
+            seen.append(f is not None and sphere_seen(samples[len(seen)], cv(f[0:3]), 3.0, near, far))
+        vis = None
+        for o in descendants(root):
+            if o.hide_render:
+                continue  # hidden for good (low-detail copies, ...)
+            ad = o.animation_data
+            act = ad.action if ad else None
+            if act is not None and any(fc.data_path == "hide_render" for fc in getattr(act, "fcurves", [])):
+                continue  # already keyed (helmet hidden in its own cockpit shots)
+            vis = keyed_visibility(o, seen, samples, step, n)
+        total += 1
+        if vis is not None and vis < len(seen):
+            keyed += 1
+    print(f"car cull: {keyed} of {total} cars hidden while out of view", flush=True)
+
+
 def cull_track(shot, track_objs):
     """EEVEE has no camera culling: hide track objects that are neither near
     the camera (any direction) nor in its view, per frame for videos."""
@@ -2342,6 +2375,20 @@ def denoise_available():
         bpy.data.scenes.remove(test)
 
 
+def car_min_cam_dist(car, shot):
+    """Closest the camera gets to this car over the shot (metres)."""
+    try:
+        cam = np.array([c[:3] for c in shot["camera"]], dtype=np.float32)
+        fr = car.get("frames") or []
+        idx = [i for i, f in enumerate(fr[:len(cam)]) if f is not None]
+        if not idx:
+            return 1e9
+        pos = np.array([fr[i][:3] for i in idx], dtype=np.float32)
+        return float(np.linalg.norm(pos - cam[idx], axis=1).min())
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def build(shot):
     scene = bpy.context.scene
     for o in list(bpy.data.objects):
@@ -2487,16 +2534,51 @@ def build(shot):
             subtree = [o for o in bpy.data.objects if descends(o, root)]
             names = {base_name(o.name).upper() for o in subtree}
             if "COCKPIT" in names:
-                lows = [o for o in subtree if base_name(o.name).upper() == "COCKPIT_OUT"]
+                # like the game: the detailed cockpit only for a car the
+                # camera gets close to (it's most of a car's triangles; 27
+                # detailed cockpits overflowed the 8 GB card)
+                near = car_min_cam_dist(car, shot) < float(os.environ.get("LMU_INTERIOR_DIST", "30"))
+                hide = "COCKPIT_OUT" if near else "COCKPIT"
+                lows = [o for o in subtree if base_name(o.name).upper() == hide]
+                if not near and not any(base_name(o.name).upper() == "COCKPIT_OUT" for o in subtree):
+                    lows = []  # no low-detail copy: keep the detailed one
                 n_low = 0
                 for lo in lows:
                     for o in [lo] + descendants(lo):
                         o.hide_render = True
                         n_low += 1
                 if n_low:
-                    print(f"car {car['id']}: low-detail interior hidden ({n_low} objects)", flush=True)
+                    what = "low-detail" if near else "detailed (camera never close)"
+                    print(f"car {car['id']}: {what} interior hidden ({n_low} objects)", flush=True)
         except Exception as e:
             print(f"interior swap failed: {e}", flush=True)
+        # LMU_FAR_DECIMATE=r: cars the camera never gets within 40 m of get
+        # their meshes simplified once to ratio r (a 27-car grid of full
+        # models overflows the 8 GB card; far away the detail is sub-pixel)
+        far_ratio = float(os.environ.get("LMU_FAR_DECIMATE", "0") or 0)
+        if 0 < far_ratio < 1 and car_min_cam_dist(car, shot) > 40.0:
+            try:
+                dg = bpy.context.evaluated_depsgraph_get()
+                done, before, after, seen = 0, 0, 0, set()
+                for o in [o for o in bpy.data.objects if descends(o, root)]:
+                    if o.type != "MESH" or o.hide_render or o.data.name in seen or len(o.data.polygons) < 2000:
+                        continue
+                    seen.add(o.data.name)
+                    before += len(o.data.polygons)
+                    m = o.modifiers.new("lmu_far", "DECIMATE")
+                    m.ratio = far_ratio
+                    dg.update()
+                    new = bpy.data.meshes.new_from_object(o.evaluated_get(dg))
+                    o.modifiers.remove(m)
+                    old = o.data
+                    for u in [x for x in bpy.data.objects if x.data == old]:
+                        u.data = new
+                    after += len(new.polygons)
+                    done += 1
+                print(f"car {car['id']}: far from the camera, {done} meshes simplified "
+                      f"{before / 1e3:.0f}k -> {after / 1e3:.0f}k faces", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"far decimate failed: {e}", flush=True)
         # Cockpit shots: hide this car's helmet while the camera sits in it.
         hh = car.get("hide_helmet") or []
         if hh:
@@ -2816,6 +2898,10 @@ def build(shot):
             cull_track(shot, track_objs)
         except Exception as e:  # noqa: BLE001
             print(f"view cull failed: {e}", flush=True)
+        try:
+            cull_cars(shot)
+        except Exception as e:  # noqa: BLE001
+            print(f"car cull failed: {e}", flush=True)
     print(f"conditions: sun {el:.0f} deg, clouds {clouds:.2f}, rain {rain:.2f}, wet {wetness:.2f}", flush=True)
 
     # Render settings.
@@ -2876,6 +2962,9 @@ def build(shot):
                      ("texture_limit_render", os.environ.get("LMU_TEXTURE_LIMIT", "2048"))):
             if hasattr(cyc, k):
                 setattr(cyc, k, v)
+        # the texture cap only applies with Simplify on (it never did before
+        # Dec 7: whole-lap scenes loaded every texture at full size, 7+ GB)
+        r.use_simplify = True
         # (the user's file used +2 exposure with a much dimmer sun/sky than ours)
         pass
         # GPU does the rendering; the CPU only prepares the scene
@@ -3617,7 +3706,11 @@ def oom_restart(why):
     cur = int(cur) if cur.isdigit() else 4096
     nxt = cur // 2
     tries = int(os.environ.get("LMU_OOM_RETRY", "0"))
-    if nxt < 256 or tries >= 3:
+    # geometry is usually what doesn't fit: simplify far cars first
+    if not os.environ.get("LMU_FAR_DECIMATE"):
+        os.environ["LMU_FAR_DECIMATE"] = "0.25"
+        nxt = max(nxt, 256)
+    elif nxt < 256 or tries >= 4:
         say("ERROR", f"GPU out of memory even with {cur} px textures ({why}). "
                      "Close the studio while rendering, use fewer cars / EEVEE, or a lower resolution.")
         sys.stdout.flush()
