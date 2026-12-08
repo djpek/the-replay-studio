@@ -881,7 +881,7 @@ def main():
         # 1 = linear, 2 = with the square), relative to ~160 km/h
         kk = float(shot.get("kerb_sound", 1.0))
         kx = float(shot.get("kerb_speed_exp", 0.0))
-        kerb_ff = np.clip(kerb_ff * kk * np.clip(spd_f / 45.0, 0, 2) ** kx, 0, 1.5)
+        kerb_ff = np.clip(kerb_ff * kk * np.clip(spd_f / 45.0, 0.05, 2) ** kx, 0, 1.5)
         if kerb_ff.any():
             print(f"  car {car['id']}: tyres on kerbs {100 * (kerb_ff > 0.5).mean():.0f}% of the time")
         kerb_f_emit = np.interp(t_emit, tf, kerb_ff)

@@ -135,15 +135,77 @@ pub struct Shake {
     /// VR-style: the head turns to look into corners before the car does
     #[serde(default = "look_default")]
     pub look: f32,
+    /// extra buzz while a tyre is on a kerb (camera), multiplier
+    #[serde(default = "look_default")]
+    pub kerb: f32,
+    /// kerb rumble in the rendered sound, multiplier
+    #[serde(default = "look_default")]
+    pub kerb_sound: f32,
+    /// how kerbs grow with speed: 0 = the same at any speed, 1 = linear,
+    /// 2 = with the square (around 160 km/h they're equal)
+    #[serde(default = "look_default")]
+    pub kerb_speed: f32,
 }
 
 fn look_default() -> f32 {
     1.0
 }
 
+/// Kerb triangles on the ground plane (x, z), in 2 m cells.
+static KERBS: std::sync::RwLock<Option<std::collections::HashMap<(i32, i32), Vec<[Vec2; 3]>>>> =
+    std::sync::RwLock::new(None);
+
+pub fn set_kerbs(tris: &[[Vec3; 3]]) {
+    let mut g: std::collections::HashMap<(i32, i32), Vec<[Vec2; 3]>> = Default::default();
+    for t in tris {
+        let p = t.map(|v| Vec2::new(v.x, v.z));
+        let lo = p[0].min(p[1]).min(p[2]);
+        let hi = p[0].max(p[1]).max(p[2]);
+        if (hi - lo).max_element() > 60.0 {
+            continue;
+        }
+        for x in (lo.x / 2.0).floor() as i32..=(hi.x / 2.0).floor() as i32 {
+            for z in (lo.y / 2.0).floor() as i32..=(hi.y / 2.0).floor() as i32 {
+                g.entry((x, z)).or_default().push(p);
+            }
+        }
+    }
+    *KERBS.write().unwrap() = Some(g);
+}
+
+/// Is ground point `p` (x, z) on a kerb surface?
+pub fn on_kerb(p: Vec2) -> bool {
+    let g = KERBS.read().unwrap();
+    let Some(g) = g.as_ref() else { return false };
+    let Some(ts) = g.get(&((p.x / 2.0).floor() as i32, (p.y / 2.0).floor() as i32)) else { return false };
+    ts.iter().any(|t| {
+        let s = |a: Vec2, b: Vec2| (b - a).perp_dot(p - a);
+        let (d0, d1, d2) = (s(t[0], t[1]), s(t[1], t[2]), s(t[2], t[0]));
+        (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0)
+    })
+}
+
+/// Tyre contact patches (right, forward) in metres.
+const WHEEL_SPOTS: [(f32, f32); 4] = [(0.95, 1.35), (-0.95, 1.35), (0.95, -1.3), (-0.95, -1.3)];
+
+/// How many tyres of car `id` are on a kerb at `t`.
+pub fn tyres_on_kerb(replay: &vcr::Replay, id: u8, t: f32) -> usize {
+    let Some(car) = replay.cars.get(&id) else { return 0 };
+    let (Some(a), Some(b), Some(s)) = (car.state_at(t - 0.05), car.state_at(t + 0.05), car.state_at(t)) else { return 0 };
+    let v = to_bevy(b.pos) - to_bevy(a.pos);
+    let fwd = Vec2::new(v.x, v.z).normalize_or_zero();
+    if fwd == Vec2::ZERO {
+        return 0;
+    }
+    let right = Vec2::new(-fwd.y, fwd.x);
+    let c = to_bevy(s.pos);
+    let c = Vec2::new(c.x, c.z);
+    WHEEL_SPOTS.iter().filter(|(r, f)| on_kerb(c + right * *r + fwd * *f)).count()
+}
+
 impl Default for Shake {
     fn default() -> Self {
-        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0 }
+        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0, kerb: 1.0, kerb_sound: 1.0, kerb_speed: 1.0 }
     }
 }
 
@@ -441,6 +503,20 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
             w([1.11, 1.47, 0.79], 1.9) * vib[1] * s,
             w([0.87, 1.31, 0.73], 2.9) * vib[1] * s * 0.7,
         );
+    }
+    // kerbs: a hard, jittery buzz while a tyre is on one
+    if set.kerb > 0.0 && set.amp > 0.0 {
+        let on = tyres_on_kerb(replay, id, t);
+        if on > 0 {
+            let n = view.to_lowercase();
+            let kv = if n.contains("bumper") || n.contains("wing") || n.contains("splitter") { 1.6 } else { 1.0 };
+            let sp = (speed / 45.0).clamp(0.05, 2.0).powf(set.kerb_speed);
+            let a = set.kerb * sp * (on as f32 / 2.0).min(1.0) * kv;
+            // the kerb's ridges: a fresh random kick every ~1/60 s
+            let h = |s: f32| -> f32 { (((t * 60.0).floor() * 12.9898 + s * 78.233).sin() * 43758.547).fract() * 2.0 - 1.0 };
+            pos += Vec3::new(h(1.0) * 0.3, h(2.0), h(3.0) * 0.2) * 0.006 * a;
+            rot *= Quat::from_euler(EulerRot::YXZ, h(4.0) * 0.0015 * a, h(5.0) * 0.004 * a, h(6.0) * 0.003 * a);
+        }
     }
     if head > 0.0 && set.head > 0.0 {
         let (p, r) = head_pose(replay, id, t, (head / 0.04) * set.head, set.look * (head / 0.04).min(2.0));

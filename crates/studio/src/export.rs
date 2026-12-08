@@ -519,6 +519,9 @@ struct Shot<'a> {
     sun_exposure: f32,
     /// wind noise level for the audio (0 = off)
     wind_noise: f32,
+    /// kerb rumble strength and speed curve exponent relative to the game's own (Shake window)
+    kerb_sound: f32,
+    kerb_speed_exp: f32,
     preview: bool,
     out_dir: String,
     frame_count: usize,
@@ -864,6 +867,9 @@ pub fn export_and_render(
         exposure: settings.exposure,
         sun_exposure: settings.sun_exposure,
         wind_noise: if settings.wind_noise { settings.wind_level } else { 0.0 },
+        kerb_sound: crate::cams::shake().kerb_sound,
+        // the game's kerb sound already grows with speed: 1 = as the game
+        kerb_speed_exp: crate::cams::shake().kerb_speed - 1.0,
         autofocus: settings.autofocus,
         focus_distance: settings.focus_distance,
         preview: settings.preview_frames,

@@ -92,6 +92,24 @@ pub fn road_triangles(
     )>,
     meshes: &Assets<Mesh>,
 ) -> Vec<[Vec3; 3]> {
+    named_triangles(roots, children, meshes_q, meshes, &ROAD)
+}
+
+/// Kerb surfaces (for kerb camera shake).
+pub const KERB: [&str; 4] = ["curb", "kerb", "rmbl", "rumbl"];
+
+/// World triangles of the track meshes whose material name contains one of `keys`.
+pub fn named_triangles(
+    roots: &Query<Entity, With<crate::TrackRoot>>,
+    children: &Query<&Children>,
+    meshes_q: &Query<(
+        &Mesh3d,
+        &GlobalTransform,
+        Option<&bevy::gltf::GltfMaterialName>,
+    )>,
+    meshes: &Assets<Mesh>,
+    keys: &[&str],
+) -> Vec<[Vec3; 3]> {
     let mut out = Vec::new();
     for root in roots.iter() {
         for e in children.iter_descendants(root) {
@@ -99,7 +117,7 @@ pub fn road_triangles(
                 continue;
             };
             let lower = name.map(|n| n.0.to_lowercase()).unwrap_or_default();
-            if !ROAD.iter().any(|k| lower.contains(k)) {
+            if !keys.iter().any(|k| lower.contains(k)) {
                 continue;
             }
             let Some(mesh) = meshes.get(&m.0) else {

@@ -589,6 +589,9 @@ fn snap_to_ground(
         }
         return;
     }
+    let kerbs = ground::named_triangles(&roots, &children, &meshes_q, &meshes, &ground::KERB);
+    info!("kerbs: {} triangles for kerb shake", kerbs.len());
+    cams::set_kerbs(&kerbs);
     let started = std::time::Instant::now();
     let hf = ground::HeightField::new(tris);
     let (moved, total) = ground::snap(&mut l.replay, &hf);
@@ -3994,6 +3997,18 @@ fn shake_ui(
                 );
                 ui.add(egui::Slider::new(&mut s.look, 0.0..=2.0).step_by(0.05).suffix("×"));
                 ui.end_row();
+                ui.label("Kerbs (camera)").on_hover_text("Extra buzz while a tyre is on a kerb (not when the car only straddles one)");
+                ui.add(egui::Slider::new(&mut s.kerb, 0.0..=4.0).step_by(0.05).suffix("×"));
+                ui.end_row();
+                ui.label("Kerbs (sound)").on_hover_text("Kerb rumble in rendered videos");
+                ui.add(egui::Slider::new(&mut s.kerb_sound, 0.0..=3.0).step_by(0.05).suffix("×"));
+                ui.end_row();
+                ui.label("Kerb speed curve").on_hover_text(
+                    "How much speed changes kerbs (camera and sound): 0 = the same at any speed, \
+                     1 = linear, 2 = with the square. Equal at ~160 km/h.",
+                );
+                ui.add(egui::Slider::new(&mut s.kerb_speed, 0.0..=3.0).step_by(0.05));
+                ui.end_row();
             });
             let fps = export.fps as f32;
             if fps > 0.0 && s.freq * 1.5 > fps / 2.0 {
@@ -4016,7 +4031,7 @@ fn shake_ui(
                     s.look = 0.0;
                 }
                 if ui.button("LMU-ish strong").on_hover_text("More like a rough onboard: 3× amplitude").clicked() {
-                    s = cams::Shake { amp: 3.0, freq: 14.0, head: 2.0, look: 1.3 };
+                    s = cams::Shake { amp: 3.0, freq: 14.0, head: 2.0, look: 1.3, ..s };
                 }
             });
         });
