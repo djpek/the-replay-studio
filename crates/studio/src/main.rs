@@ -911,6 +911,21 @@ fn lift_decals(
     if n > 0 {
         info!("decal layers lifted off their surfaces: {n} meshes");
     }
+    if std::env::var("LMU_DEBUG_DECALS").is_ok() && *frames % 200 == 0 {
+        let mut named = 0;
+        let mut ex = Vec::new();
+        for root in &roots {
+            for e in children.iter_descendants(root) {
+                if let Ok((_, Some(nm))) = q.get(e) {
+                    named += 1;
+                    if ex.len() < 5 {
+                        ex.push(nm.0.clone());
+                    }
+                }
+            }
+        }
+        info!("decals debug: frame {} roots {} named meshes {named} e.g. {ex:?}, lifted so far {}", *frames, roots.iter().count(), done.len());
+    }
 }
 
 fn fix_track_materials(

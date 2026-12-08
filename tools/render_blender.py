@@ -3258,6 +3258,12 @@ def shrink_far_textures(cam_points, frames_n):
 ROAD_TEX = re.compile(r"^(track_|curb|kerb|road|rumble|asphalt|tarmac|pitlane_road|groove)", re.I)
 
 
+def tex_full_exceeds(budget):
+    """The scene's textures at full size plus geometry don't fit `budget`."""
+    tex, geo, _n, _t = estimate_vram(1 << 15)
+    return tex + geo >= budget
+
+
 def cap_textures(limit):
     """Downscale every image bigger than `limit` px, except the road / kerb
     surfaces. Returns (shrunk, kept)."""
@@ -3369,10 +3375,12 @@ def fit_to_vram(scene, shot):
         if tex + geo < budget:
             cyc.texture_limit_render = limit
             say("STAGE", f"fits the GPU with {limit} px textures (~{(tex + geo) / 2**30:.1f} GB)")
-            if scene.render.use_simplify:
-                # Blender's cap is all-or-nothing: shrink by hand instead and
-                # keep the road surface sharp (it fills the bottom of every
-                # onboard frame)
+            # Full-size textures when they fit (the user's preference). When the
+            # estimate needs a cap, apply it (shrinking by hand keeps the road
+            # sharp): skipping it overfilled the card and hung the GPU.
+            biggest = max((max(im.size) for im in bpy.data.images if im.size[0]), default=0)
+            if scene.render.use_simplify or int(limit) < biggest and int(limit) < 2048 or \
+                    int(limit) < biggest and tex_full_exceeds(budget):
                 scene.render.use_simplify = False
                 n, kept = cap_textures(int(limit))
                 print(f"textures capped at {limit} px by hand: {n} shrunk, {kept} road/kerb kept full size", flush=True)
@@ -3624,6 +3632,12 @@ def render_mirrors(scene, out, still):
     if mode == "off":
         print("mirrors: off", flush=True)
         return
+    if scene.render.engine == "CYCLES" and mode in ("eevee", "viewport") and not os.environ.get("LMU_MIRRORS_GL"):
+        # EEVEE / Workbench (OpenGL) inside a Cycles (HIP) render, with the
+        # studio also drawing on the card, hung the RX 6600 and took the
+        # desktop down (Dec 7, 22:33): render the mirrors with Cycles too
+        print(f"mirrors: {mode} requested, using Cycles (no OpenGL next to HIP)", flush=True)
+        mode = "cycles"
     root, car = host
     objs = [o for o in descendants(root)]
     mats = {}
