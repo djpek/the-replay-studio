@@ -3182,8 +3182,10 @@ def _smoke_material():
     N, L = nt.nodes.new, nt.links.new
     out = N("ShaderNodeOutputMaterial")
     vol = N("ShaderNodeVolumePrincipled")                 # reads the grid's "density"
-    vol.inputs["Color"].default_value = (0.70, 0.60, 0.46, 1.0)   # tan gravel dust
-    vol.inputs["Anisotropy"].default_value = 0.3
+    # light tan gravel dust; bright scattering colour because renders use no
+    # volume bounces (single scattering makes a dense cloud look dark)
+    vol.inputs["Color"].default_value = (0.88, 0.80, 0.68, 1.0)
+    vol.inputs["Anisotropy"].default_value = 0.25
     # gentle fine detail on top of the simulated billows (no hard thresholds)
     geo = N("ShaderNodeNewGeometry")
     nz = N("ShaderNodeTexNoise")
@@ -3202,7 +3204,7 @@ def _smoke_material():
     mul = N("ShaderNodeMath")
     mul.operation = "MULTIPLY"
     L(mr.outputs[0], mul.inputs[0])
-    mul.inputs[1].default_value = float(os.environ.get("LMU_DUST_DENSITY", "6.0"))
+    mul.inputs[1].default_value = float(os.environ.get("LMU_DUST_DENSITY", "4.0"))
     L(mul.outputs[0], vol.inputs["Density"])
     L(vol.outputs[0], out.inputs["Volume"])
     return m
@@ -4275,6 +4277,10 @@ def build(shot):
                      ("texture_limit_render", os.environ.get("LMU_TEXTURE_LIMIT", "2048"))):
             if hasattr(cyc, k):
                 setattr(cyc, k, v)
+        # gravel dust smoke needs multiple scattering to look like bright dust
+        # (single scattering turns a dense cloud grey); only when there is some
+        if any(o.type == "VOLUME" and o.name.startswith("fx_smoke") for o in bpy.data.objects):
+            cyc.volume_bounces = int(os.environ.get("LMU_DUST_BOUNCES", "2"))
         # the texture cap only applies with Simplify on. Full-size textures
         # by default (the user prefers them and most scenes fit); the cap is
         # used once a scene ran out of GPU memory (oom_restart) or when
