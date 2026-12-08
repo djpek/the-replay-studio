@@ -1832,7 +1832,7 @@ def driver_prop(fc):
     return None
 
 
-def headlight_beam(ld):
+def headlight_beam(ld, ob=None):
     """A real headlight beam instead of a round spot cone (Cycles light
     nodes; EEVEE keeps the soft cone): wide and flat, a sharp cutoff just
     under the horizon (in world space, so it stays level whatever the lamp's
@@ -1864,17 +1864,25 @@ def headlight_beam(ld):
         return m.outputs[0]
 
     tc = N("ShaderNodeTexCoord")
-    # emission direction in the lamp's space (axis -Z) and in world space (Z up)
+    # Cycles gives a lamp's "Normal" as the emission direction in the lamp's
+    # own space (axis -Z). A vector transform to world space doesn't work in
+    # lamp shaders (it came out dark), so "up" is the world Z in the lamp's
+    # space, taken once from the car's upright pose (cars barely pitch / roll).
     sep_o = N("ShaderNodeSeparateXYZ")
     L(tc.outputs["Normal"], sep_o.inputs[0])
-    vt = N("ShaderNodeVectorTransform")
-    vt.vector_type = "VECTOR"
-    vt.convert_from, vt.convert_to = "OBJECT", "WORLD"
-    L(tc.outputs["Normal"], vt.inputs[0])
-    sep_w = N("ShaderNodeSeparateXYZ")
-    L(vt.outputs[0], sep_w.inputs[0])
+    up_l = Vector((0.0, 1.0, 0.0))
+    if ob is not None:
+        try:
+            up_l = (ob.matrix_world.to_3x3().inverted() @ Vector((0.0, 0.0, 1.0))).normalized()
+        except Exception:  # noqa: BLE001
+            pass
+    dot = N("ShaderNodeVectorMath")
+    dot.operation = "DOT_PRODUCT"
+    L(tc.outputs["Normal"], dot.inputs[0])
+    dot.inputs[1].default_value = tuple(up_l)
+    vt = tc
     cosang = math_node("MULTIPLY", sep_o.outputs["Z"], v2=-1.0)          # cos(angle off axis)
-    up = sep_w.outputs["Z"]                                              # + above the horizon
+    up = dot.outputs["Value"]                                            # + above the horizon
     # cutoff: full below -1.5 deg, ~6 % above +0.5 deg (sharp, slightly soft)
     cut = N("ShaderNodeMapRange")
     cut.inputs["From Min"].default_value = 0.009
@@ -1924,7 +1932,7 @@ def bake_car_lights(objs, series, frames):
                     if hasattr(o.data, "shadow_soft_size"):
                         o.data.shadow_soft_size = 0.08
                     if os.environ.get("LMU_BEAM", "1") != "0":
-                        headlight_beam(o.data)
+                        headlight_beam(o.data, o)
             continue
         if o.type == "LIGHT" and "cockpit" in o.name.lower():
             bpy.data.objects.remove(o, do_unlink=True)
@@ -2732,17 +2740,17 @@ def add_track_rubber(shot, car_paths, track_objs):
             dark = N("ShaderNodeMath")
             dark.operation = "MULTIPLY_ADD"
             L(sep.outputs["Red"], dark.inputs[0])
-            dark.inputs[1].default_value = (0.42 if road else 0.55) * k
+            dark.inputs[1].default_value = (0.62 if road else 0.7) * k
             L(marb.outputs[0], dark.inputs[2])
             amt = N("ShaderNodeMath")
             amt.operation = "MINIMUM"
             L(dark.outputs[0], amt.inputs[0])
-            amt.inputs[1].default_value = 0.75
+            amt.inputs[1].default_value = 0.85
             mix = N("ShaderNodeMix")
             mix.data_type = "RGBA"
             mix.blend_type = "MULTIPLY"
             L(amt.outputs[0], mix.inputs["Factor"])
-            mix.inputs["B"].default_value = (0.18, 0.17, 0.16, 1.0)    # rubber
+            mix.inputs["B"].default_value = (0.11, 0.105, 0.10, 1.0)   # rubber
             bc = bs.inputs["Base Color"]
             if bc.is_linked:
                 L(bc.links[0].from_socket, mix.inputs["A"])
@@ -2764,14 +2772,19 @@ def add_track_rubber(shot, car_paths, track_objs):
     print(f"track rubber: {W}x{H} map at {cell:.2f} m from {len(pts)} tyre samples, {n} materials (x{k:.2f})", flush=True)
 
 
-def kerb_grid(track_objs):
-    """Kerb triangles on the ground (x, y), in 2 m cells."""
+GRAVEL_WORDS = ("grvl", "gravel", "sand", "trap")
+
+
+def kerb_grid(track_objs, words=None):
+    """Triangles on the ground (x, y) of the track materials named with one
+    of `words` (default kerbs), in 2 m cells."""
+    words = words or KERB_WORDS
     grid = {}
     for o in track_objs:
         if o.type != "MESH" or o.hide_render:
             continue
         idx = [i for i, sl in enumerate(o.material_slots)
-               if sl.material and any(w in sl.material.name.lower() for w in KERB_WORDS)]
+               if sl.material and any(w in sl.material.name.lower() for w in words)]
         if not idx:
             continue
         me = o.data
@@ -2813,6 +2826,38 @@ def _fx_material(kind):
     nt.nodes.clear()
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     info = nt.nodes.new("ShaderNodeObjectInfo")
+    if kind == "dust":
+        vol = nt.nodes.new("ShaderNodeVolumePrincipled")
+        vol.inputs["Color"].default_value = (0.62, 0.53, 0.40, 1.0)     # dry gravel dust
+        vol.inputs["Anisotropy"].default_value = 0.35
+        # soft edge: denser in the middle of each puff (object-space sphere)
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        grad = nt.nodes.new("ShaderNodeTexGradient")
+        grad.gradient_type = "QUADRATIC_SPHERE"
+        nz = nt.nodes.new("ShaderNodeTexNoise")
+        nz.inputs["Scale"].default_value = 2.5
+        nz.inputs["Detail"].default_value = 4.0
+        nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
+        m1 = nt.nodes.new("ShaderNodeMath")
+        m1.operation = "MULTIPLY"
+        nt.links.new(nz.outputs["Fac"], m1.inputs[0])
+        nt.links.new(info.outputs["Alpha"], m1.inputs[1])
+        nt.links.new(tc.outputs["Object"], grad.inputs["Vector"])
+        soft = nt.nodes.new("ShaderNodeMath")
+        soft.operation = "POWER"
+        soft.inputs[1].default_value = 1.5
+        nt.links.new(grad.outputs["Fac"], soft.inputs[0])
+        m2 = nt.nodes.new("ShaderNodeMath")
+        m2.operation = "MULTIPLY"
+        nt.links.new(m1.outputs[0], m2.inputs[0])
+        nt.links.new(soft.outputs[0], m2.inputs[1])
+        m3 = nt.nodes.new("ShaderNodeMath")
+        m3.operation = "MULTIPLY"
+        m3.inputs[1].default_value = float(os.environ.get("LMU_DUST_DENSITY", "2.2"))
+        nt.links.new(m2.outputs[0], m3.inputs[0])
+        nt.links.new(m3.outputs[0], vol.inputs["Density"])
+        nt.links.new(vol.outputs[0], out.inputs["Volume"])
+        return m
     if kind == "spark":
         em = nt.nodes.new("ShaderNodeEmission")
         bb = nt.nodes.new("ShaderNodeBlackbody")
@@ -2893,6 +2938,42 @@ def _burst(kind, f0, tracks, fps, width):
     return ob
 
 
+def _puffs(f0, tracks):
+    """Dust as volumetric puffs: one small object per puff (they share one
+    sphere mesh), moved and scaled per frame, so each puff's density can
+    fall off softly from its own centre. tracks: per puff a list of
+    (centre, radius) per frame (None before it's born)."""
+    mesh = bpy.data.meshes.get("lmu_puff")
+    if mesh is None:
+        import bmesh
+        bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1.0)
+        mesh = bpy.data.meshes.new("lmu_puff")
+        bm.to_mesh(mesh)
+        bm.free()
+        mesh.materials.append(_fx_material("dust"))
+    n_obj = 0
+    for tr in tracks:
+        born = next((k for k, x in enumerate(tr) if x is not None), None)
+        if born is None:
+            continue
+        life = [x for x in tr[born:] if x is not None]
+        L = len(life)
+        if L < 2:
+            continue
+        ob = bpy.data.objects.new(f"fx_dust_{f0}_{n_obj}", mesh)
+        bpy.context.scene.collection.objects.link(ob)
+        fr = np.arange(f0 + born, f0 + born + L, dtype=np.float32)
+        animate(ob, "location", [[c[k] for c, _ in life] for k in range(3)], fr)
+        animate(ob, "scale", [[r for _, r in life]] * 3, fr)
+        animate(ob, "hide_render", [[1.0, 0.0, 1.0]], np.array([fr[0] - 1, fr[0], fr[-1] + 1], dtype=np.float32),
+                interp="CONSTANT")
+        fade = [min(1.0, 4.0 * k / L) * (1.0 - k / L) ** 1.3 for k in range(L)]
+        animate(ob, "color", [[1.0] * L] * 3 + [fade], fr)
+        ob.rotation_euler = (float(np.random.uniform(0, 6.3)), float(np.random.uniform(0, 6.3)), float(np.random.uniform(0, 6.3)))
+        n_obj += 1
+    return n_obj
+
 def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     """Sparks and kerb debris like real GT racing footage: a short burst of
     glowing streaks from under the splitter / diffuser when a car bottoms out
@@ -2901,7 +2982,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     dust when a tyre hits a kerb hard. Only for cars near the camera.
     shake.json 'sparks' / 'debris' (LMU_SPARKS / LMU_DEBRIS) scale them."""
     ks, kd = shake_setting("sparks", 1.0), shake_setting("debris", 1.0)
-    if ks <= 0 and kd <= 0:
+    if ks <= 0 and kd <= 0 and shake_setting("dust", 1.0) <= 0:
         return
     fps = float(shot["fps"])
     dt = 1.0 / fps
@@ -3021,6 +3102,62 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                 n_db += 1
                 if n_db > 250:
                     break
+    # gravel / sand traps: a car with a tyre in the gravel throws up a dust
+    # cloud that billows, grows and hangs (Portimao night reference)
+    kdu = shake_setting("dust", 1.0)
+    n_du = 0
+    ggrid = kerb_grid(track_objs, GRAVEL_WORDS) if kdu > 0 else {}
+    if ggrid:
+        for c, path in enumerate(car_paths):
+            P = np.array([tuple(v) for v in path[:n]], dtype=np.float64)
+            if len(P) < 6:
+                continue
+            present = P[:, 2] > -5000
+            C = np.array([tuple(v) for v in cam_locs[:len(P)]])
+            near = present & (np.linalg.norm(P - C, axis=1) < 150.0)
+            if not near.any():
+                continue
+            vel = np.gradient(P, axis=0) * fps
+            speed = np.linalg.norm(vel[:, :2], axis=1)
+            group, g_start = [], None
+            for i in range(len(P)):
+                on = []
+                if near[i] and speed[i] > 6.0:
+                    fx, fy = vel[i, 0] / (speed[i] + 1e-6), vel[i, 1] / (speed[i] + 1e-6)
+                    sx, sy = fy, -fx
+                    for r, f in ((0.95, 1.35), (-0.95, 1.35), (0.95, -1.3), (-0.95, -1.3)):
+                        if on_kerb(ggrid, P[i, 0] + sx * r + fx * f, P[i, 1] + sy * r + fy * f):
+                            on.append((r, f))
+                if on and i % 2 == 0:
+                    if g_start is None:
+                        g_start = i
+                    fwd = Vector((vel[i, 0], vel[i, 1], 0.0)) / (speed[i] + 1e-6)
+                    side = Vector((fwd.y, -fwd.x, 0.0))
+                    for r, f in on:
+                        for _ in range(int(1 + 2 * kdu * min(1.5, speed[i] / 25.0))):
+                            c0 = Vector(tuple(P[i])) + side * r + fwd * f + Vector((0, 0, 0.3))
+                            v = Vector(tuple(vel[i])) * float(rng.uniform(0.05, 0.25)) \
+                                + side * float(rng.normal(0, 1.2)) + Vector((0, 0, float(rng.uniform(0.4, 1.6))))
+                            life = int(fps * float(rng.uniform(1.0, 2.2)))
+                            r0, r1 = float(rng.uniform(0.25, 0.45)), float(rng.uniform(1.2, 2.4))
+                            tr = [None] * (i - g_start)
+                            p = c0.copy()
+                            for kf in range(life):
+                                v = v * math.exp(-dt / 0.45) + Vector((0, 0, 0.25)) * dt   # drag, slow rise
+                                p = p + v * dt
+                                r_ = r0 + (r1 - r0) * (1 - math.exp(-kf / (0.35 * fps)))
+                                tr.append((p.copy(), r_))
+                            group.append(tr)
+                end = (not on) or i == len(P) - 1 or (g_start is not None and i - g_start > fps)
+                if group and end:
+                    _puffs(g_start + 1, group)
+                    n_du += 1
+                    if n_du > 40:
+                        break
+                    group, g_start = [], None
+                if n_du > 60:
+                    break
+    print(f"gravel dust: {n_du} clouds (x{kdu:.2f}), {sum(len(v) for v in ggrid.values())} gravel cells", flush=True)
     print(f"car fx: {n_sp} spark bursts, {n_db} kerb debris flicks (x{ks:.2f} / x{kd:.2f}), "
           f"{sum(len(v) for v in grid.values())} kerb cells", flush=True)
 
