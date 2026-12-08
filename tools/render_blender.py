@@ -2508,6 +2508,116 @@ def lift_decals(objs):
         print(f"decal layers lifted off their surfaces: {n} meshes", flush=True)
 
 
+def telemetry_vert_g(shot, car, times):
+    """The player's car vertical G (LMU telemetry, models/telemetry/<replay>.json)
+    at `times` (session seconds), if this is that car; else None."""
+    try:
+        stem = os.path.splitext(shot.get("replay", ""))[0]
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "telemetry", stem + ".json")
+        j = json.load(open(p))
+        who = (j.get("driver") or "").split("#")[0].strip().lower()
+        name = (car.get("name") or "").split("#")[0].strip().lower()
+        if not who or not name or (who not in name and name not in who):
+            return None
+        t = np.array(j["t"], dtype=np.float64)
+        g = np.array([np.nan if v is None else v for v in j.get("gvert") or []], dtype=np.float64)
+        if len(g) != len(t) or not np.isfinite(g).any():
+            return None
+        ok = np.isfinite(g)
+        return np.interp(times, t[ok], g[ok], left=np.nan, right=np.nan)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def motion_strength():
+    """Car-motion jolt strength: LMU_MOTION_SHAKE, else shake.json 'motion'
+    (the studio's Shake window), else 1."""
+    if os.environ.get("LMU_MOTION_SHAKE"):
+        return float(os.environ["LMU_MOTION_SHAKE"])
+    try:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "shake.json")
+        return float(json.load(open(p)).get("motion", 1.0))
+    except Exception:  # noqa: BLE001
+        return 1.0
+
+
+def car_motion_jolts(shot, cl, cr, car_paths):
+    """A camera riding in a car (onboard, bumper, helmet) is kicked by what
+    the car's body actually does: sudden vertical hits (kerb strikes, bumps,
+    landings) and side jolts, ringing like a camera on a stiff mount
+    (~10 Hz, decaying in ~0.1 s). Smooth suspension motion is already in
+    the camera path; only the sudden part (high-passed acceleration) kicks."""
+    k = motion_strength()
+    if k <= 0 or not car_paths:
+        return cl, cr
+    try:
+        rot_only = bool(json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                                                    "models", "lmu", "shake.json"))).get("rot_only", False))
+    except Exception:  # noqa: BLE001
+        rot_only = False
+    rot_only = os.environ.get("LMU_SHAKE_ROT_ONLY", "1" if rot_only else "0") == "1"
+    fps = float(shot["fps"])
+    n = len(cl)
+    # which car the camera rides in, per frame
+    host = [-1] * n
+    for i in range(n):
+        for c, pth in enumerate(car_paths):
+            if i < len(pth) and (pth[i] - cl[i]).length < 3.0:
+                host[i] = c
+                break
+    if all(h < 0 for h in host):
+        return cl, cr
+    dt = 1.0 / fps
+    f0 = min(10.0, fps * 0.3)           # mount ring, under Nyquist
+    m = max(3, int(0.25 * fps))
+    tt = np.arange(m) / fps
+    ring = np.exp(-tt / 0.09) * np.sin(2 * np.pi * f0 * tt + 0.5)
+    out_l, out_r = list(cl), list(cr)
+    hits = 0
+    for c in set(h for h in host if h >= 0):
+        P = np.array([tuple(v) for v in car_paths[c][:n]], dtype=np.float64)
+        if len(P) < 5:
+            continue
+        acc = np.zeros_like(P)
+        acc[1:-1] = (P[2:] - 2 * P[1:-1] + P[:-2]) / dt ** 2
+        acc[np.linalg.norm(acc, axis=1) > 400] = 0.0     # teleports / cuts
+        w = max(3, int(0.3 * fps))
+        smooth = np.stack([np.convolve(acc[:, j], np.ones(w) / w, mode="same") for j in range(3)], axis=1)
+        hp = acc - smooth                                 # the sudden part (m/s^2)
+        vel = np.gradient(P, axis=0) * fps
+        fwd = vel[:, :2] / (np.linalg.norm(vel[:, :2], axis=1)[:, None] + 1e-6)
+        right = np.stack([fwd[:, 1], -fwd[:, 0]], axis=1)
+        vert = hp[:, 2]
+        side = np.einsum("ij,ij->i", hp[:, :2], right)
+        # the player's car: LMU's own vertical G is far sharper than the
+        # replay's smoothed heights (kerb strikes up to ~3 g)
+        car = CAR_ROOTS[c][1] if c < len(CAR_ROOTS) else {}
+        times = float(shot.get("start_time", 0.0)) + np.arange(len(P)) / fps
+        gv = telemetry_vert_g(shot, car, times)
+        if gv is not None and np.isfinite(gv).sum() > 10:
+            gv = np.nan_to_num(gv - np.nanmedian(gv))
+            vert = (gv - np.convolve(gv, np.ones(w) / w, mode="same")) * 9.81 * 1.6
+            print(f"car motion jolts: car {car.get('id')} from telemetry vertical G", flush=True)
+        # small stuff is replay noise; hits stand out
+        def gate(x, thr):
+            return np.sign(x) * np.maximum(np.abs(x) - thr, 0.0)
+        ev = np.convolve(gate(vert, 1.5), ring, mode="full")[:len(P)] * dt
+        es = np.convolve(gate(side, 8.0), ring, mode="full")[:len(P)] * dt
+        hits += int((np.abs(vert) > 6).sum())
+        for i in range(len(P)):
+            if host[i] != c:
+                continue
+            # tuned on LMU telemetry: a hard kerb strike (~2 g sudden) gives
+            # ~1.2 deg / 2.5 cm, an ordinary kerb (~0.6 g) a third of that
+            dz = 0.0 if rot_only else float(np.clip(ev[i] * 0.027 * k, -0.05, 0.05))
+            pitch = float(np.clip(ev[i] * 0.023 * k, -0.06, 0.06))
+            roll = float(np.clip(es[i] * 0.012 * k, -0.04, 0.04))
+            out_l[i] = cl[i] + Vector((0.0, 0.0, dz))
+            out_r[i] = cr[i] @ Quaternion((1.0, 0.0, 0.0), pitch) @ Quaternion((0.0, 0.0, 1.0), roll)
+    print(f"car motion jolts: x{k:.2f}, {hits} hard hit frames", flush=True)
+    return out_l, out_r
+
+
 def build(shot):
     scene = bpy.context.scene
     for o in list(bpy.data.objects):
@@ -2825,6 +2935,10 @@ def build(shot):
     cl = [cv(c[0:3]) for c in cf]
     cr = continuous_quats([cam_q(c[3:7]) for c in cf])
     lens = [12.0 / math.tan(math.radians(c[7]) / 2.0) for c in cf]
+    try:
+        cl, cr = car_motion_jolts(shot, cl, cr, car_paths)
+    except Exception as e:  # noqa: BLE001
+        print(f"car motion jolts failed: {e}", flush=True)
     animate(cam, "location", [[v[k] for v in cl] for k in range(3)], frames)
     animate(cam, "rotation_quaternion", [[q[k] for q in cr] for k in range(4)], frames)
     animate(cam_data, "lens", [lens], frames)

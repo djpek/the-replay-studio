@@ -29,7 +29,7 @@ SAMPLED = {
     "Current LapTime": "cur", "Time Behind Next": "gap", "Turbo Boost Pressure": "boost",
     "TyresTempCentre": "tyre", "TyresTempLeft": "tyre_in", "TyresTempRight": "tyre_out",
     "TyresCarcassTemp": "tyre_carcass", "TyresPressure": "tp", "Brakes Temp": "bt", "Tyres Wear": "wear",
-    "G Force Lat": "glat", "G Force Long": "glong", "Regen Rate": "regen",
+    "G Force Lat": "glat", "G Force Long": "glong", "G Force Vert": "gvert", "Regen Rate": "regen",
 }
 EVENTS = {
     "Gear": "gear", "TCLevel": "tc", "TCCut": "tc_cut", "TCSlipAngle": "tc_slip", "ABSLevel": "abs",

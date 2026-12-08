@@ -139,6 +139,12 @@ pub struct Shake {
     /// 1 = linear, 2 = with the square (the old fixed curve); equal at ~200 km/h
     #[serde(default = "speed_curve_default")]
     pub speed_curve: f32,
+    /// vibration / kerb / hit shake turns the camera only (no position shake)
+    #[serde(default)]
+    pub rot_only: bool,
+    /// kicks from the car body's real hits (kerb strikes, bumps; renders), multiplier
+    #[serde(default = "look_default")]
+    pub motion: f32,
     /// extra buzz while a tyre is on a kerb (camera), multiplier
     #[serde(default = "look_default")]
     pub kerb: f32,
@@ -213,7 +219,7 @@ pub fn tyres_on_kerb(replay: &vcr::Replay, id: u8, t: f32) -> usize {
 
 impl Default for Shake {
     fn default() -> Self {
-        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0, speed_curve: 2.0, kerb: 1.0, kerb_sound: 1.0, kerb_speed: 1.0 }
+        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0, speed_curve: 2.0, rot_only: false, motion: 1.0, kerb: 1.0, kerb_sound: 1.0, kerb_speed: 1.0 }
     }
 }
 
@@ -525,6 +531,9 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
             pos += Vec3::new(h(1.0) * 0.3, h(2.0), h(3.0) * 0.2) * 0.006 * a;
             rot *= Quat::from_euler(EulerRot::YXZ, h(4.0) * 0.0015 * a, h(5.0) * 0.004 * a, h(6.0) * 0.003 * a);
         }
+    }
+    if set.rot_only {
+        pos = Vec3::ZERO; // vibrations turn the camera, they don't move it
     }
     if head > 0.0 && set.head > 0.0 {
         let (p, r) = head_pose(replay, id, t, (head / 0.04) * set.head, set.look * (head / 0.04).min(2.0));

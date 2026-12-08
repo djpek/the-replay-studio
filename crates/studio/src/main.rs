@@ -4075,6 +4075,18 @@ fn shake_ui(
                 );
                 ui.add(egui::Slider::new(&mut s.look, 0.0..=2.0).step_by(0.05).suffix("×"));
                 ui.end_row();
+                ui.label("Shake type").on_hover_text("Vibration, kerb and hit shake: turn and move the camera, or only turn it");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut s.rot_only, false, "Rotate + move");
+                    ui.radio_value(&mut s.rot_only, true, "Rotate only");
+                });
+                ui.end_row();
+                ui.label("Car hits").on_hover_text(
+                    "Renders: the camera and the sound get kicked by the car body's real hits \
+                     (kerb strikes, bumps, landings) when the camera rides in a car",
+                );
+                ui.add(egui::Slider::new(&mut s.motion, 0.0..=4.0).step_by(0.05).suffix("×"));
+                ui.end_row();
                 ui.label("Kerbs (camera)").on_hover_text("Extra buzz while a tyre is on a kerb (not when the car only straddles one)");
                 ui.add(egui::Slider::new(&mut s.kerb, 0.0..=4.0).step_by(0.05).suffix("×"));
                 ui.end_row();

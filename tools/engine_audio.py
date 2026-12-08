@@ -713,6 +713,77 @@ def kerb_contact(kerbs, pos, present, hdg):
     return np.convolve(out, np.ones(3) / 3, mode="same")
 
 
+def telemetry_vert_g(shot, car, times):
+    """The player's car vertical G (LMU telemetry, models/telemetry/<replay>.json)
+    at `times` (session seconds), if this is that car; else None."""
+    try:
+        stem = os.path.splitext(shot.get("replay", ""))[0]
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "telemetry", stem + ".json")
+        j = json.load(open(p))
+        who = (j.get("driver") or "").split("#")[0].strip().lower()
+        name = (car.get("name") or "").split("#")[0].strip().lower()
+        if not who or not name or (who not in name and name not in who):
+            return None
+        t = np.array(j["t"], dtype=np.float64)
+        g = np.array([np.nan if v is None else v for v in j.get("gvert") or []], dtype=np.float64)
+        if len(g) != len(t) or not np.isfinite(g).any():
+            return None
+        ok = np.isfinite(g)
+        return np.interp(times, t[ok], g[ok], left=np.nan, right=np.nan)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def motion_strength():
+    """Car-motion strength: LMU_MOTION_SHAKE, else shake.json 'motion', else 1."""
+    if os.environ.get("LMU_MOTION_SHAKE"):
+        return float(os.environ["LMU_MOTION_SHAKE"])
+    try:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "shake.json")
+        return float(json.load(open(p)).get("motion", 1.0))
+    except Exception:  # noqa: BLE001
+        return 1.0
+
+
+def chassis_hits(pos, present, fps, n, level, seed=11, gvert=None):
+    """Thumps through the chassis on the car's real body hits: sudden
+    vertical acceleration (kerb strikes, bumps, landings) from the replay,
+    as low, decaying knocks sized by how hard the hit was."""
+    k = motion_strength()
+    out = np.zeros(n, dtype=np.float32)
+    if k <= 0 or len(pos) < 5:
+        return out
+    dt = 1.0 / fps
+    y = np.where(present, pos[:, 1], np.nan)
+    acc = np.zeros(len(y))
+    acc[1:-1] = (y[2:] - 2 * y[1:-1] + y[:-2]) / dt ** 2
+    acc = np.nan_to_num(acc)
+    acc[np.abs(acc) > 400] = 0.0
+    w = max(3, int(0.3 * fps))
+    hp = acc - np.convolve(acc, np.ones(w) / w, mode="same")
+    if gvert is not None and np.isfinite(gvert).sum() > 10:
+        # the player's car: LMU's own vertical G (sharper than replay heights)
+        gv = np.nan_to_num(gvert - np.nanmedian(gvert))
+        hp = (gv - np.convolve(gv, np.ones(w) / w, mode="same")) * 9.81 * 1.6
+    rng = np.random.default_rng(seed)
+    m = int(0.12 * SR)
+    tt = np.arange(m) / SR
+    mag = np.abs(hp)
+    peaks = [i for i in np.flatnonzero(mag > 4.0)
+             if mag[i] >= mag[max(0, i - 1)] and mag[i] >= mag[min(len(mag) - 1, i + 1)]]
+    print(f"  chassis hits: {len(peaks)} (x{k:.2f})")
+    for i in peaks:
+        a = min(3.0, (abs(hp[i]) - 4.0) / 12.0)
+        if a <= 0.02:
+            continue
+        f = 45.0 + 30.0 * rng.random()
+        knock = np.exp(-tt / 0.035) * np.sin(2 * np.pi * f * tt) + 0.3 * np.exp(-tt / 0.012) * rng.standard_normal(m)
+        p0 = int(i * dt * SR)
+        seg = knock[: max(0, n - p0)] * a
+        out[p0:p0 + len(seg)] += seg.astype(np.float32)
+    return out * (level * 6.0 * k)
+
+
 def cabin_rattles(speed, kerb, level, n, seed=7):
     """Little things moving in the cockpit: short ticks / rattles / creaks at
     random spots in the stereo field, busier with speed and on kerbs, plus a
@@ -975,8 +1046,10 @@ def main():
             lvl = float(np.sqrt(np.mean(mono ** 2))) * 0.1
             rl, rr_ = cabin_rattles(spd, kerb_f_emit, lvl, n)
             ml, mr = cabin_resonance(mono)
-            L += (cl + side_l + rl + ml) * gain
-            R += (cr + side_r + rr_ + mr) * gain
+            hit = chassis_hits(pos, present, fps, n, lvl,
+                               gvert=telemetry_vert_g(shot, car, float(shot.get("start_time", 0.0)) + np.arange(nf) / fps))
+            L += (cl + side_l + rl + ml + hit) * gain
+            R += (cr + side_r + rr_ + mr + hit * 0.9) * gain
             print("  stereo cabin, rattles, panel resonances")
         else:
             L += mono * gain * np.sqrt(0.5 * (1 - pan)).astype(np.float32)
