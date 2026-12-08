@@ -2823,11 +2823,11 @@ def add_track_rubber(shot, car_paths, track_objs):
             # marbles: separate dark rubber pellets (~1-2 cm), more of them
             # where the map says, in patches (they gather in drifts)
             vor = N("ShaderNodeTexVoronoi")
-            vor.inputs["Scale"].default_value = 70.0
+            vor.inputs["Scale"].default_value = 55.0
             L(geo.outputs["Position"], vor.inputs["Vector"])
             pel = N("ShaderNodeMapRange")
-            pel.inputs["From Min"].default_value = 0.18
-            pel.inputs["From Max"].default_value = 0.36
+            pel.inputs["From Min"].default_value = 0.22
+            pel.inputs["From Max"].default_value = 0.42
             pel.inputs["To Min"].default_value = 1.0
             pel.inputs["To Max"].default_value = 0.0
             L(vor.outputs["Distance"], pel.inputs["Value"])
@@ -2850,7 +2850,7 @@ def add_track_rubber(shot, car_paths, track_objs):
             dens2 = N("ShaderNodeMath")
             dens2.operation = "MULTIPLY"
             L(dens.outputs[0], dens2.inputs[0])
-            dens2.inputs[1].default_value = 0.8 * min(1.5, k)
+            dens2.inputs[1].default_value = 1.3 * min(1.5, k)
             has = N("ShaderNodeMath")
             has.operation = "LESS_THAN"
             L(rnd.outputs["Red"], has.inputs[0])
@@ -2859,15 +2859,21 @@ def add_track_rubber(shot, car_paths, track_objs):
             marb.operation = "MULTIPLY"
             L(pel.outputs[0], marb.inputs[0])
             L(has.outputs[0], marb.inputs[1])
+            # fine rubber dust in the marbles band darkens it a little too
+            haze = N("ShaderNodeMath")
+            haze.operation = "MULTIPLY_ADD"
+            L(sep.outputs["Green"], haze.inputs[0])
+            haze.inputs[1].default_value = 0.22 * k
+            L(marb.outputs[0], haze.inputs[2])
             dark = N("ShaderNodeMath")
             dark.operation = "MULTIPLY_ADD"
             L(sep.outputs["Red"], dark.inputs[0])
-            dark.inputs[1].default_value = (0.62 if road else 0.7) * k
-            L(marb.outputs[0], dark.inputs[2])
+            dark.inputs[1].default_value = (0.72 if road else 0.75) * k
+            L(haze.outputs[0], dark.inputs[2])
             amt = N("ShaderNodeMath")
             amt.operation = "MINIMUM"
             L(dark.outputs[0], amt.inputs[0])
-            amt.inputs[1].default_value = 0.85
+            amt.inputs[1].default_value = 0.9
             mix = N("ShaderNodeMix")
             mix.data_type = "RGBA"
             mix.blend_type = "MULTIPLY"
