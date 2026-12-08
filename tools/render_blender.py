@@ -3216,7 +3216,7 @@ def _fx_material(kind):
         nt.links.new(bb.outputs[0], em.inputs["Color"])
         mul = nt.nodes.new("ShaderNodeMath")
         mul.operation = "MULTIPLY"
-        mul.inputs[1].default_value = float(os.environ.get("LMU_SPARK_GLOW", "700"))
+        mul.inputs[1].default_value = float(os.environ.get("LMU_SPARK_GLOW", "350"))
         nt.links.new(info.outputs["Alpha"], mul.inputs[0])   # per-burst fade
         # bright head fading along the streak (what the shutter smears)
         tcs = nt.nodes.new("ShaderNodeTexCoord")
@@ -3410,7 +3410,7 @@ def _smoke_material():
     return m
 
 
-def _smoke_cloud(f0, tracks, seed=0):
+def _smoke_cloud(f0, tracks, seed=0, car_box=None):
     """Dust as one smoke volume instead of separate puffs: every puff track
     is split into a handful of small particles that drift apart, and each
     frame they're splatted as soft gaussians into a density grid (mass kept,
@@ -3461,6 +3461,10 @@ def _smoke_cloud(f0, tracks, seed=0):
     _SMOKE_N[0] += 1
     os.makedirs(d, exist_ok=True)
     kern = {}
+    if car_box:
+        gx = (lo[0] + (np.arange(dims[0]) + 0.5) * vs).astype(np.float32)[:, None, None]
+        gy = (lo[1] + (np.arange(dims[1]) + 0.5) * vs).astype(np.float32)[None, :, None]
+        gz = (lo[2] + (np.arange(dims[2]) + 0.5) * vs).astype(np.float32)[None, None, :]
     for k in range(n_fr):
         grid = np.zeros(tuple(dims), dtype=np.float32)
         for born, Ck, sig, mass in parts:
@@ -3486,6 +3490,15 @@ def _smoke_cloud(f0, tracks, seed=0):
             if (a1 <= a0).any():
                 continue
             grid[a0[0]:a1[0], a0[1]:a1[1], a0[2]:a1[2]] += mass[j] * g_[s0[0]:s1[0], s0[1]:s1[1], s0[2]:s1[2]]
+        if car_box and k < len(car_box):
+            # clear the car's own space (soft edges), so the dust goes round it
+            (cc, cf) = car_box[k]
+            lf = np.abs((gx - cc.x) * cf.x + (gy - cc.y) * cf.y)
+            ls = np.abs(-(gx - cc.x) * cf.y + (gy - cc.y) * cf.x)
+            h = gz - cc.z
+            inside = (np.clip((2.5 - lf) / 0.4, 0, 1) * np.clip((1.1 - ls) / 0.3, 0, 1)
+                      * np.clip((1.35 - h) / 0.3, 0, 1))
+            grid *= (1.0 - inside).astype(np.float32)
         fg = vdb.FloatGrid()
         fg.copyFromArray(grid, tolerance=2e-3)
         fg.name = "density"
@@ -3547,7 +3560,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     g = Vector((0.0, 0.0, -9.81))
 
     def fly(p, v, life, ground, bounce, v_ref=None, blur=1.0 / 120.0, min_len=0.015, tau=0.3, grav=1.0, burn=False,
-            turb=0.0):
+            turb=0.0, car=None):
         """Ballistic particle with drag and a bounce; each frame a short streak
         of its motion relative to the car (the camera follows the car, so
         that's the blur a ~1/120 s shutter shows)."""
@@ -3565,6 +3578,15 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                 sw = Vector((math.sin(om[0] * t_ + ph[0]), math.sin(om[1] * t_ + ph[1]), 0.6 * math.sin(om[2] * t_ + ph[2])))
                 v = v * math.exp(-0.5 * dt / tau) + g * (0.5 * dt * grav) + sw * (turb * 0.5 * dt)
                 p = p + v * (0.5 * dt)
+                if car is not None:
+                    # car = (centre at launch, its velocity, fwd, side): under
+                    # the car a particle can't rise above the floor - it only
+                    # flies up once it's out at the back or the sides
+                    c0, cv, cf, cs = car
+                    d = p - (c0 + cv * t_)
+                    if abs(d.dot(cf)) < 2.35 and abs(d.dot(cs)) < 1.0 and p.z > ground + 0.09:
+                        p.z = ground + 0.09
+                        v.z = min(v.z, 0.0)
                 if p.z < ground:
                     if burn:                    # a spark that lands goes out
                         dead = True
@@ -3630,9 +3652,10 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                         + side * float(rng.normal(0.0, 2.5)) + Vector((0.0, 0.0, float(rng.uniform(1.5, 5.5))))
                     life = int(fps * float(rng.uniform(0.12, 0.3)))
                     # sparks read as tiny, very bright dots with short trails
-                    tracks.append([None] * k0 + fly(o, v, max(2, life), ground, 0.35, v_car, 1.0 / 200.0, 0.012,
-                                                    tau=0.18, grav=0.6, burn=True, turb=110.0))
-                _burst("spark", i + 1, tracks, fps, 0.006)
+                    tracks.append([None] * k0 + fly(o, v, max(2, life), ground, 0.35, v_car, 1.0 / 100.0, 0.02,
+                                                    tau=0.18, grav=0.6, burn=True, turb=110.0,
+                                                    car=(Vector(tuple(P[j])), v_car, fwd, side)))
+                _burst("spark", i + 1, tracks, fps, 0.005)
                 n_sp += 1
                 if n_sp > 150:
                     break
@@ -3706,12 +3729,17 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     side = Vector((fwd.y, -fwd.x, 0.0))
                     for r, f in on:
                         for _ in range(int(1 + 2 * kdu * min(1.5, speed[i] / 25.0))):
-                            c0 = Vector(tuple(P[i])) + side * r + fwd * f + Vector((0, 0, 0.3))
+                            c0 = Vector(tuple(P[i])) + side * (r * 1.2) + fwd * (f - 0.4) \
+                                + Vector((0, 0, 0.3))
                             group.append([None] * (i - g_start)
                                          + dust_trail(rng, c0, Vector(tuple(vel[i])), side * (1 if r > 0 else -1), fps))
                 end = (not on) or i == len(P) - 1 or (g_start is not None and i - g_start > fps)
                 if group and end:
-                    if os.environ.get("LMU_DUST_SMOKE", "1") == "0" or _smoke_cloud(g_start + 1, group, n_du) is None:
+                    # where the car is during the cloud: the smoke never fills its body
+                    cbox = [(Vector(tuple(P[min(len(P) - 1, g_start + k)])),
+                             Vector((vel[min(len(P) - 1, g_start + k), 0], vel[min(len(P) - 1, g_start + k), 1], 0.0)).normalized())
+                            for k in range(int(fps * 4))]
+                    if os.environ.get("LMU_DUST_SMOKE", "1") == "0" or _smoke_cloud(g_start + 1, group, n_du, cbox) is None:
                         _puffs(g_start + 1, group)
                     n_du += 1
                     if n_du > 40:
@@ -3750,7 +3778,8 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                             + side * float(rng.normal(0.0, 1.8)) + Vector((0.0, 0.0, float(rng.uniform(1.0, 4.0))))
                         o = w + Vector((0, 0, 0.03))
                         tracks.append(fly(o, v, int(fps * float(rng.uniform(0.6, 1.4))), float(P[i, 2]) + 0.005,
-                                          0.15, Vector(tuple(vel[i])), 1.0 / 300.0, 0.012, tau=0.25, grav=0.55, turb=45.0))
+                                          0.15, Vector(tuple(vel[i])), 1.0 / 300.0, 0.012, tau=0.25, grav=0.55, turb=45.0,
+                                          car=(Vector(tuple(P[i])), Vector(tuple(vel[i])), fwd, side)))
                 if tracks:
                     _burst("rubber", i + 1, tracks, fps, 0.014)
                     n_rb += 1

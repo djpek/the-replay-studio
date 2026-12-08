@@ -18,6 +18,11 @@ import re
 import sys
 import wave
 
+# numpy's math libraries otherwise start a thread per core; next to a running
+# render they fight for the CPU and a 2-minute mix took over 35 minutes
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "2")
+
 import numpy as np
 
 SR = 48000
