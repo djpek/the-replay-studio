@@ -140,7 +140,7 @@ def engine_loops(node, out, gate=None):
                     if nm(e).startswith("rumble"):
                         # the game mixes its rumble samples quietly (under the
                         # in-game engine); on video they were close to silent
-                        kg = float(os.environ.get("LMU_KERB_GAIN", "2.0"))
+                        kg = float(os.environ.get("LMU_KERB_GAIN", "3.0"))
                         engine_loops(e, out, g + [{"key": "kerb", "value": [[0, 0, 0], [1, kg, 0]]}])
                 return
             engine_loops(evs, out, g)
@@ -1062,7 +1062,7 @@ def main():
         # kerb rumble: banks without kerb samples get it all from here
         has_rmbl = any(any(isinstance(gg, dict) and gg.get("key") == "kerb" for gg in (lp[1] or [])) for lp in loops) \
             if isinstance(loops, list) else False
-        k_lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_KERB_SYNTH", "0.9")) * (0.4 if has_rmbl else 1.0)
+        k_lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_KERB_SYNTH", "1.8")) * (0.4 if has_rmbl else 1.0)
         mono = mono + kerb_rumble(spd, kerb_f_emit, k_lvl, n, seed=int(car.get("id", 0)) + 3)
         # Doppler pitch: resample the mono signal along emitted time
         src = t_emit * SR
