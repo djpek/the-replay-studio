@@ -2962,9 +2962,13 @@ def build(shot):
                      ("texture_limit_render", os.environ.get("LMU_TEXTURE_LIMIT", "2048"))):
             if hasattr(cyc, k):
                 setattr(cyc, k, v)
-        # the texture cap only applies with Simplify on (it never did before
-        # Dec 7: whole-lap scenes loaded every texture at full size, 7+ GB)
-        r.use_simplify = True
+        # the texture cap only applies with Simplify on. Full-size textures
+        # by default (the user prefers them and most scenes fit); the cap is
+        # used once a scene ran out of GPU memory (oom_restart) or when
+        # LMU_TEXTURE_LIMIT is set by hand.
+        r.use_simplify = bool(os.environ.get("LMU_TEXTURE_LIMIT") or os.environ.get("LMU_OOM_RETRY"))
+        if r.use_simplify:
+            print(f"textures capped at {cyc.texture_limit_render} px", flush=True)
         # (the user's file used +2 exposure with a much dimmer sun/sky than ours)
         pass
         # GPU does the rendering; the CPU only prepares the scene
