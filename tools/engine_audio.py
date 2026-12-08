@@ -134,9 +134,14 @@ def engine_loops(node, out, gate=None):
                     return (x.get("name", "") if isinstance(x, dict) else "").lower()
                 road = [e for e in evs if nm(e) == "road"] or evs[-1:]
                 engine_loops(road, out, g)
+                if os.environ.get("LMU_DEBUG_KERB"):
+                    print("  terrain branches:", [nm(e) for e in evs], flush=True)
                 for e in evs:
                     if nm(e).startswith("rumble"):
-                        engine_loops(e, out, g + [{"key": "kerb", "value": [[0, 0, 0], [1, 1, 0]]}])
+                        # the game mixes its rumble samples quietly (under the
+                        # in-game engine); on video they were close to silent
+                        kg = float(os.environ.get("LMU_KERB_GAIN", "2.0"))
+                        engine_loops(e, out, g + [{"key": "kerb", "value": [[0, 0, 0], [1, kg, 0]]}])
                 return
             engine_loops(evs, out, g)
             return
@@ -789,6 +794,24 @@ def chassis_hits(pos, present, fps, n, level, seed=11, gvert=None):
     return out * (level * 6.0 * k)
 
 
+def kerb_rumble(speed, kerb, level, n, seed=3):
+    """Tyres running over a kerb's ridges: a buzz at speed / ridge spacing
+    (~0.9 m: ~50 Hz at 45 m/s), square-ish with a little pitch wander, plus
+    gritty band noise; follows how much tyre is on the kerb. Many cars' sound
+    banks have no kerb samples at all, so this is what they sound like on one."""
+    if not np.any(kerb > 0.02):
+        return np.zeros(n, dtype=np.float32)
+    rng = np.random.default_rng(seed)
+    f = np.clip(speed / 0.9, 12.0, 140.0) * (1.0 + 0.02 * np.sin(np.cumsum(np.full(n, 2 * np.pi * 0.7 / SR))))
+    ph = np.cumsum(2 * np.pi * f / SR)
+    buzz = np.tanh(2.5 * np.sin(ph)) * 0.7 + 0.25 * np.sin(2 * ph + 0.4) + 0.12 * np.sin(3 * ph + 1.1)
+    from scipy.signal import butter, sosfilt
+    grit = sosfilt(butter(2, [90, 900], "bandpass", fs=SR, output="sos"), rng.standard_normal(n)) * 0.35
+    env = np.convolve(np.clip(kerb, 0, 1.5), np.ones(int(SR * 0.02)) / int(SR * 0.02), mode="same")
+    loud = np.clip(speed / 40.0, 0.2, 1.4)
+    return ((buzz + grit) * env * loud * level).astype(np.float32)
+
+
 def cabin_rattles(speed, kerb, level, n, seed=7):
     """Little things moving in the cockpit: short ticks / rattles / creaks at
     random spots in the stereo field, busier with speed and on kerbs, plus a
@@ -823,7 +846,7 @@ def cabin_rattles(speed, kerb, level, n, seed=7):
         if k + m >= n:
             continue
         t = np.arange(m) / SR
-        th = np.sin(2 * np.pi * rng.uniform(55, 90) * t) * np.exp(-t / 0.025) * level * 6
+        th = np.sin(2 * np.pi * rng.uniform(55, 90) * t) * np.exp(-t / 0.03) * level * 14
         L[k:k + m] += th.astype(np.float32)
         R[k:k + m] += th.astype(np.float32)
     return L, R
@@ -1036,6 +1059,11 @@ def main():
         else:
             mono = synth_car(loops, car_dir, env, n) * cut
         mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n, down_at=down_at)
+        # kerb rumble: banks without kerb samples get it all from here
+        has_rmbl = any(any(isinstance(gg, dict) and gg.get("key") == "kerb" for gg in (lp[1] or [])) for lp in loops) \
+            if isinstance(loops, list) else False
+        k_lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_KERB_SYNTH", "0.9")) * (0.4 if has_rmbl else 1.0)
+        mono = mono + kerb_rumble(spd, kerb_f_emit, k_lvl, n, seed=int(car.get("id", 0)) + 3)
         # Doppler pitch: resample the mono signal along emitted time
         src = t_emit * SR
         i0 = np.clip(src.astype(np.int64), 0, n - 2)
