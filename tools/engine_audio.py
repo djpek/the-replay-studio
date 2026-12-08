@@ -194,8 +194,14 @@ def inside_engine(snd):
                 sh[name] = found
         if loops:
             # the gearbox whine sits further back in real onboard footage
-            tg = float(os.environ.get("LMU_WHINE", "0.4"))
-            loops = [(sm, list(v) + [tg] if "tranny" in sm.lower() or "transmission" in sm.lower() else v, p, ls)
+            # (this 0.4 default never applied: plain numbers were skipped; the
+            # whine people liked was at 1.0)
+            tg = float(os.environ.get("LMU_WHINE", "1.0"))
+            # quieter still at low / mid speed; fast it's right (user, Dec 7)
+            lo = float(os.environ.get("LMU_WHINE_LOW", "0.75"))
+            by_speed = {"key": "wheelRPM_Avg", "value": [[0, lo, 0], [700, lo, 0], [1550, 1.0, 0], [5000, 1.0, 0]]}
+            gain = {"key": "wheelRPM_Avg", "value": [[0, tg, 0], [1e9, tg, 0]]}
+            loops = [(sm, list(v) + [gain, by_speed] if "tranny" in sm.lower() or "transmission" in sm.lower() else v, p, ls)
                      for sm, v, p, ls in loops]
             return loops, sh
     return None
@@ -457,8 +463,9 @@ def kerb_points(shot):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from align_track2 import road_samples
         from scipy.spatial import cKDTree
-        pts = road_samples(lite, KERB_KEYS, step=0.4)
-        return cKDTree(pts) if len(pts) else None
+        pts = road_samples(lite, KERB_KEYS, step=0.3)
+        # ground plane (x, z): wheel contact patches vs the kerb surface
+        return cKDTree(np.asarray(pts)[:, [0, 2]]) if len(pts) else None
     except Exception as e:  # noqa: BLE001
         print(f"  kerbs: {e}")
         return None
@@ -687,6 +694,25 @@ def cabin_resonance(x, level=0.3):
     return (L * k).astype(np.float32), (R * k).astype(np.float32)
 
 
+WHEEL_SPOTS = ((0.95, 1.35), (-0.95, 1.35), (0.95, -1.3), (-0.95, -1.3))  # (right, forward) m
+
+
+def kerb_contact(kerbs, pos, present, hdg):
+    """Per frame 0..1: a tyre's contact patch is on a kerb surface."""
+    nf = len(pos)
+    out = np.zeros(nf)
+    if kerbs is None:
+        return out
+    fwd = np.stack([np.sin(hdg), np.cos(hdg)], axis=1)       # (x, z) heading
+    right = np.stack([fwd[:, 1], -fwd[:, 0]], axis=1)
+    xz = pos[:, [0, 2]]
+    for r, f in WHEEL_SPOTS:
+        w = xz + right * r + fwd * f
+        d, _ = kerbs.query(np.where(present[:, None], w, 1e6), distance_upper_bound=2.0)
+        out = np.maximum(out, np.clip((0.5 - d) / 0.25, 0, 1))
+    return np.convolve(out, np.ones(3) / 3, mode="same")
+
+
 def cabin_rattles(speed, kerb, level, n, seed=7):
     """Little things moving in the cockpit: short ticks / rattles / creaks at
     random spots in the stereo field, busier with speed and on kerbs, plus a
@@ -847,12 +873,17 @@ def main():
         lat = np.interp(t_emit, tf, lat_f)
         brk_f = np.array(car.get("brake") or [0.0] * nf, dtype=np.float64)
         brk = np.interp(t_emit, tf, brk_f)
-        # on a kerb: car centre within ~1.2 m of a kerb surface (a wheel is on it)
-        kerb_ff = np.zeros(nf)
-        if kerbs is not None:
-            d, _ = kerbs.query(np.where(present[:, None], pos, 1e6), distance_upper_bound=3.0)
-            kerb_ff = np.clip((1.6 - d) / 0.5, 0, 1)
-            kerb_ff = np.convolve(kerb_ff, np.ones(3) / 3, mode="same")
+        # on a kerb: one of the four tyres' contact patches on a kerb surface
+        # (the car's centre over a kerb with the wheels either side of it,
+        # e.g. straddling one on a straight, isn't)
+        kerb_ff = kerb_contact(kerbs, pos, present, hdg)
+        # strength and how much speed matters (0 = the same at any speed,
+        # 1 = linear, 2 = with the square), relative to ~160 km/h
+        kk = float(shot.get("kerb_sound", 1.0))
+        kx = float(shot.get("kerb_speed_exp", 0.0))
+        kerb_ff = np.clip(kerb_ff * kk * np.clip(spd_f / 45.0, 0, 2) ** kx, 0, 1.5)
+        if kerb_ff.any():
+            print(f"  car {car['id']}: tyres on kerbs {100 * (kerb_ff > 0.5).mean():.0f}% of the time")
         kerb_f_emit = np.interp(t_emit, tf, kerb_ff)
         # sharp sequential shifts: the replay's 30 Hz rpm smears an upshift
         # into a slow slide (sounded like an automatic). Rebuild each one as
