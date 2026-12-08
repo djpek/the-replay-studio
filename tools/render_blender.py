@@ -2260,6 +2260,67 @@ def button_glow(objs):
         print(f"button glow: {len(done)} materials (night {night:.2f})", flush=True)
 
 
+_LED_RE = re.compile(r"(^|_)(CHASSIS_)?LEDS?($|_|\.)|(^|_)DRLS?($|_|\.)", re.I)
+
+
+def led_glow(objs):
+    """LED strips (daytime running lights, e.g. the 720S's CHASSIS_LEDS) have
+    no emission and no light driver in the game blends: in the game they're
+    always lit while the car runs. Their texture becomes the glow."""
+    done = set()
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or m.name in done or not _LED_RE.search(base_name(m.name)):
+                continue
+            nt = m.node_tree
+            if nt is None or (nt.animation_data and nt.animation_data.drivers):
+                continue  # driven by a light property already
+            done.add(m.name)
+            bs = principled(m)
+            if bs is None:
+                continue
+            bc = bs.inputs["Base Color"]
+            if bc.is_linked:
+                nt.links.new(bc.links[0].from_socket, bs.inputs["Emission Color"])
+            else:
+                bs.inputs["Emission Color"].default_value = bc.default_value
+            bs.inputs["Emission Strength"].default_value = float(os.environ.get("LMU_DRL", "8.0"))
+    if done:
+        print(f"LED / DRL glow: {sorted(done)}", flush=True)
+
+
+_GLASS_RE = re.compile(r"WINDSHIELD|WINDSCREEN|WINDOW|GLASS", re.I)
+
+
+def smooth_glass(objs):
+    """The game's windscreens are a few big flat-shaded triangles: their
+    reflections (dash, verge) broke into hard triangular patches. Smooth
+    shading, game normals dropped, so reflections slide across the glass."""
+    n = 0
+    for o in objs:
+        if o.type != "MESH" or not any(sl.material and _GLASS_RE.search(sl.material.name) for sl in o.material_slots):
+            continue
+        me = o.data
+        if me.get("lmu_smoothed"):
+            continue
+        try:
+            glass = {i for i, sl in enumerate(o.material_slots) if sl.material and _GLASS_RE.search(sl.material.name)}
+            only_glass = len(glass) == len(o.material_slots)
+            # custom normals are per mesh: only reset them on glass-only meshes
+            if only_glass and getattr(me, "has_custom_normals", False):
+                me.normals_split_custom_set([(0.0, 0.0, 0.0)] * len(me.loops))
+            for poly in me.polygons:
+                if poly.material_index in glass:
+                    poly.use_smooth = True
+            me["lmu_smoothed"] = 1
+            n += 1
+        except Exception as e:  # noqa: BLE001
+            print(f"smooth glass {o.name}: {e}", flush=True)
+    if n:
+        print(f"glass smoothed: {n} meshes", flush=True)
+
+
 def apply_trackmap(objs, path):
     """The cockpit track-map sticker (WCSWHEEL): this track instead of the
     placeholder map baked into the models."""
@@ -2665,6 +2726,8 @@ def build(shot):
             try:
                 standin_materials(copied)
                 button_glow(copied)
+                led_glow(copied)
+                smooth_glass(copied)
                 if shot.get("trackmap"):
                     apply_trackmap(copied, shot["trackmap"])
                 cockpit_lights(scene, root, car)
