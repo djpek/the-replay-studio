@@ -1859,16 +1859,17 @@ def _gobo_image():
         return t * t * (3 - 2 * t)
     # GT3 endurance lamps: a wide flat-top cutoff (no road-car step, so other
     # drivers aren't blinded), slightly wavy because the lens isn't perfect
-    e_c = -0.5 + 0.06 * np.sin(a * 0.35) + 0.03 * np.sin(a * 1.7 + 0.5)
+    e_c = -0.35 + 0.04 * np.sin(a * 0.35) + 0.02 * np.sin(a * 1.7 + 0.5)
     # vertical: the road at distance d is hit at angle e ~ h/d, so to light
     # the road evenly the intensity has to grow ~1/e^2 toward the cutoff
     # (real lamps: tens of thousands of cd just under it, little at the bumper)
-    ve = (0.6 / np.maximum(0.6, -e)) ** 2.7
+    ve = (0.4 / np.maximum(0.4, -e)) ** 2.7
     t_ = np.clip((-e - 4.0) / 8.0, 0, 1)
     ve = ve * (1.0 - 0.7 * t_ * t_ * (3 - 2 * t_))        # the bonnet area gets less
-    horiz = 0.55 * np.exp(-(a / 12.0) ** 2) + 0.3 * np.exp(-(a / 28.0) ** 2) + 0.15 * np.exp(-(a / 55.0) ** 2)
+    # flat and wide with defined sides (the pool on the road is a trapezoid)
+    horiz = 0.7 * np.exp(-(a / 21.0) ** 4) + 0.22 * np.exp(-(a / 38.0) ** 2) + 0.08 * np.exp(-(a / 60.0) ** 2)
     # a few LED modules' hotspots overlapping just under the cutoff
-    mods = sum(w * np.exp(-((a - da) / sa) ** 2 - ((e + 0.8) / 0.7) ** 2)
+    mods = sum(w * np.exp(-((a - da) / sa) ** 2 - ((e + 0.55) / 0.5) ** 2)
                for da, sa, w in ((-3.5, 5.0, 0.5), (0.5, 4.0, 0.7), (4.0, 6.0, 0.45)))
     under = ve * horiz * (1.0 + mods)
     # faint horizontal striations + speckle from the lens / reflector facets
@@ -1892,8 +1893,14 @@ def _gobo_image():
     rgb = np.zeros((H, W, 4), dtype=np.float32)
     # chromatic cutoff: blue edge a touch higher, red lower
     for ch, off in ((0, -0.05), (1, 0.0), (2, 0.13)):
-        rgb[..., ch] = base * edge(e_c + off, 0.32) + glare
+        rgb[..., ch] = base * edge(e_c + off, 0.14) + glare
     rgb[..., 2] += 0.05 * base.max() * np.exp(-((e - e_c - 0.15) / 0.12) ** 2) * (under / under.max())
+    # long-throw (high beam / spot) lobe: endurance cars light the road far
+    # past the dipped pool - a narrow, intense beam right at the horizon
+    hb = base.max() * (1.1 * np.exp(-(a / 6.0) ** 2 - (e / 0.7) ** 2)
+                       + 0.25 * np.exp(-(a / 14.0) ** 2 - ((e + 0.2) / 1.2) ** 2)) * stri
+    for ch in range(3):
+        rgb[..., ch] += hb
     rgb[..., :3] /= rgb[..., 1].max()
     rgb[..., 3] = 1.0
     img = bpy.data.images.new("lmu_gobo", W, H, alpha=True, float_buffer=True)
@@ -2001,7 +2008,121 @@ def headlight_beam(ld, ob=None):
     L(bb.outputs[0], tint.inputs["B"])
     L(tint.outputs["Result"], em.inputs["Color"])
     em.inputs["Strength"].default_value = cone_sr / max(1e-4, tex.image["flux_sr"]) \
-        * float(os.environ.get("LMU_BEAM_GAIN", "1.0"))
+        * float(os.environ.get("LMU_BEAM_GAIN", "1.5"))
+    if ob is not None and DAYLIGHT < 0.5 and float(os.environ.get("LMU_BEAM_HAZE", "1")) > 0:
+        try:
+            beam_haze(ob, fwd, up, right)
+        except Exception as ex:  # noqa: BLE001
+            print("beam haze failed:", ex, flush=True)
+
+
+def _haze_material(fwd, up, right, length):
+    """Haze density shaped like the beam itself (the gobo pattern in the
+    lamp's space), so it's only there where the headlight shines - no box
+    edges, and floodlights have nothing to light outside the beam. Fades in
+    over the first few metres (no blown-out blob at the lamp) and out
+    toward the far end. One material per lamp orientation."""
+    key = "lmu_beam_haze_%s" % "_".join(f"{c:.2f}" for c in tuple(fwd) + tuple(up))
+    m = bpy.data.materials.get(key)
+    if m:
+        return m
+    m = bpy.data.materials.new(key)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes.new, nt.links.new
+
+    def mth(op, a, b=None, v2=None):
+        n_ = N("ShaderNodeMath")
+        n_.operation = op
+        L(a, n_.inputs[0])
+        if b is not None:
+            L(b, n_.inputs[1])
+        elif v2 is not None:
+            n_.inputs[1].default_value = v2
+        return n_.outputs[0]
+    out = N("ShaderNodeOutputMaterial")
+    sc_ = N("ShaderNodeVolumeScatter")
+    sc_.inputs["Anisotropy"].default_value = 0.55        # forward scatter: shafts glow toward the lamp
+    tc = N("ShaderNodeTexCoord")                          # haze object space = lamp space
+
+    def dot(vec):
+        d = N("ShaderNodeVectorMath")
+        d.operation = "DOT_PRODUCT"
+        L(tc.outputs["Object"], d.inputs[0])
+        d.inputs[1].default_value = tuple(vec)
+        return d.outputs["Value"]
+    df = dot(fwd)
+    f = mth("MAXIMUM", df, v2=0.05)
+    cx = N("ShaderNodeCombineXYZ")
+    L(mth("DIVIDE", dot(right), f), cx.inputs["X"])
+    L(mth("DIVIDE", dot(up), f), cx.inputs["Y"])
+    mp = N("ShaderNodeMapping")
+    mp.vector_type = "POINT"
+    mp.inputs["Scale"].default_value = (1.0 / (2 * GOBO_H), 1.0 / (GOBO_V1 - GOBO_V0), 1.0)
+    mp.inputs["Location"].default_value = (0.5, -GOBO_V0 / (GOBO_V1 - GOBO_V0), 0.0)
+    L(cx.outputs[0], mp.inputs["Vector"])
+    tex = N("ShaderNodeTexImage")
+    tex.image = _gobo_image()
+    tex.extension = "CLIP"
+    L(mp.outputs["Vector"], tex.inputs["Vector"])
+    sepc = N("ShaderNodeSeparateColor")
+    L(tex.outputs["Color"], sepc.inputs["Color"])
+    mask = mth("POWER", mth("MAXIMUM", sepc.outputs["Green"], v2=0.0), v2=0.5)
+    near = mth("MINIMUM", mth("DIVIDE", mth("MAXIMUM", df, v2=0.0), v2=3.0), v2=1.0)
+    far = mth("MAXIMUM", mth("SUBTRACT", mth("MULTIPLY", df, v2=-1.0 / length), v2=-1.0), v2=0.0)
+    geo = N("ShaderNodeNewGeometry")
+    nz = N("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 0.35
+    nz.inputs["Detail"].default_value = 3.0
+    L(geo.outputs["Position"], nz.inputs["Vector"])
+    mr = N("ShaderNodeMapRange")
+    mr.inputs["To Min"].default_value = 0.4
+    mr.inputs["To Max"].default_value = 1.6
+    L(nz.outputs["Fac"], mr.inputs["Value"])
+    d = mth("MULTIPLY", mth("MULTIPLY", mask, near), far)
+    d = mth("MULTIPLY", d, mr.outputs[0])
+    d = mth("MULTIPLY", d, v2=0.004 * float(os.environ.get("LMU_BEAM_HAZE", "1")))
+    L(d, sc_.inputs["Density"])
+    L(sc_.outputs[0], out.inputs["Volume"])
+    return m
+
+
+def beam_haze(lamp, fwd, up, right):
+    """Headlight beams seen from outside: night air always has a little
+    dust / moisture, so the beam shows as a shaft coming out of the car.
+    A thin scattering volume (a flat wedge round the beam, 40 m long, parented
+    to the lamp) lit mostly by the lamp itself. LMU_BEAM_HAZE scales it
+    (0 = off); night only."""
+    L_ = float(os.environ.get("LMU_BEAM_HAZE_LEN", "40"))
+    th, tv0, tv1 = math.tan(math.radians(32)), math.tan(math.radians(-14)), math.tan(math.radians(2.5))
+    a0 = fwd * 0.15
+    vs = [a0 + right * 0.08 * sx + up * 0.05 * sy for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    far = [fwd * L_ + right * (L_ * th * sx) + up * (L_ * (tv1 if sy > 0 else tv0)) for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    me = bpy.data.meshes.new("lmu_haze")
+    me.from_pydata([tuple(v) for v in vs + far], [],
+                   [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)])
+    me.validate()
+    me.materials.append(_haze_material(fwd, up, right, L_))
+    ob = bpy.data.objects.new("fx_beam_haze", me)
+    for c in lamp.users_collection:
+        c.objects.link(ob)
+    ob.parent = lamp
+    ob.matrix_parent_inverse.identity()
+    ob.visible_shadow = False
+    ob.visible_diffuse = False
+    ob.visible_glossy = False
+    # shaft only while the headlights are on: follow the lamp's power
+    ad = lamp.data.animation_data
+    if ad and ad.action:
+        for fc in ad.action.fcurves if hasattr(ad.action, "fcurves") else []:
+            if fc.data_path == "energy":
+                ks = [(k.co[0], k.co[1]) for k in fc.keyframe_points]
+                if ks:
+                    fr = np.array([k for k, _ in ks], dtype=np.float32)
+                    animate(ob, "hide_render", [[1.0 if v < 1.0 else 0.0 for _, v in ks]], fr, interp="CONSTANT")
+                break
+    return ob
 
 
 SHOT_ENGINE = [None]
@@ -2732,6 +2853,20 @@ def _box_blur(a, r):
     return a
 
 
+RUBBER_MAP = [None]       # (lo xy, cell m, marbles array) once the track rubber is built
+
+
+def marbles_at(x, y):
+    m = RUBBER_MAP[0]
+    if m is None:
+        return 0.0
+    lo, cell, a = m
+    i, j = int((y - lo[1]) / cell), int((x - lo[0]) / cell)
+    if 0 <= i < a.shape[0] and 0 <= j < a.shape[1]:
+        return float(a[i, j])
+    return 0.0
+
+
 def add_track_rubber(shot, car_paths, track_objs):
     """Rubbered-in track like real race footage: where the tyres run (the
     racing line, and the kerbs cars use) the asphalt is darker and a little
@@ -2783,6 +2918,7 @@ def add_track_rubber(shot, car_paths, track_objs):
     r2 = max(2, int(3.0 / cell))
     wide = _box_blur(_box_blur(rub, r2), r2)
     marbles = np.clip((wide * 1.6 - rub * 1.4) * 2.5, 0, 1)
+    RUBBER_MAP[0] = (lo.copy(), cell, marbles)
     img = bpy.data.images.new("lmu_rubber", W, H, alpha=True, float_buffer=False)
     rgba = np.zeros((H, W, 4), dtype=np.float32)
     rgba[..., 0] = rub
@@ -2859,10 +2995,57 @@ def add_track_rubber(shot, car_paths, track_objs):
             has.operation = "LESS_THAN"
             L(rnd.outputs["Red"], has.inputs[0])
             L(dens2.outputs[0], has.inputs[1])
+            marb0 = N("ShaderNodeMath")
+            marb0.operation = "MULTIPLY"
+            L(pel.outputs[0], marb0.inputs[0])
+            L(has.outputs[0], marb0.inputs[1])
+            # bigger chunks of rubber (3-6 cm), irregular, dotted about: more
+            # in the marbles band, a few anywhere off the line
+            wob = N("ShaderNodeTexNoise")
+            wob.inputs["Scale"].default_value = 40.0
+            L(geo.outputs["Position"], wob.inputs["Vector"])
+            wv = N("ShaderNodeVectorMath")
+            wv.operation = "MULTIPLY_ADD"
+            L(wob.outputs["Color"], wv.inputs[0])
+            wv.inputs[1].default_value = (0.02, 0.02, 0.02)
+            L(geo.outputs["Position"], wv.inputs[2])
+            vch = N("ShaderNodeTexVoronoi")
+            vch.inputs["Scale"].default_value = 9.0
+            L(wv.outputs[0], vch.inputs["Vector"])
+            chp = N("ShaderNodeMapRange")
+            chp.inputs["From Min"].default_value = 0.12
+            chp.inputs["From Max"].default_value = 0.22
+            chp.inputs["To Min"].default_value = 1.0
+            chp.inputs["To Max"].default_value = 0.0
+            L(vch.outputs["Distance"], chp.inputs["Value"])
+            chr_ = N("ShaderNodeSeparateColor")
+            L(vch.outputs["Color"], chr_.inputs["Color"])
+            chd = N("ShaderNodeMath")
+            chd.operation = "MULTIPLY_ADD"
+            L(sep.outputs["Green"], chd.inputs[0])
+            chd.inputs[1].default_value = 0.3 * min(1.5, k)
+            chd.inputs[2].default_value = 0.02 * min(1.5, k)
+            offl = N("ShaderNodeMath")                        # not on the line itself
+            offl.operation = "MULTIPLY_ADD"
+            L(sep.outputs["Red"], offl.inputs[0])
+            offl.inputs[1].default_value = -1.0
+            offl.inputs[2].default_value = 1.0
+            chd2 = N("ShaderNodeMath")
+            chd2.operation = "MULTIPLY"
+            L(chd.outputs[0], chd2.inputs[0])
+            L(offl.outputs[0], chd2.inputs[1])
+            chh = N("ShaderNodeMath")
+            chh.operation = "LESS_THAN"
+            L(chr_.outputs["Red"], chh.inputs[0])
+            L(chd2.outputs[0], chh.inputs[1])
+            chunk = N("ShaderNodeMath")
+            chunk.operation = "MULTIPLY"
+            L(chp.outputs[0], chunk.inputs[0])
+            L(chh.outputs[0], chunk.inputs[1])
             marb = N("ShaderNodeMath")
-            marb.operation = "MULTIPLY"
-            L(pel.outputs[0], marb.inputs[0])
-            L(has.outputs[0], marb.inputs[1])
+            marb.operation = "MAXIMUM"
+            L(marb0.outputs[0], marb.inputs[0])
+            L(chunk.outputs[0], marb.inputs[1])
             # fine rubber dust in the marbles band darkens it a little too
             haze = N("ShaderNodeMath")
             haze.operation = "MULTIPLY_ADD"
@@ -3035,12 +3218,24 @@ def _fx_material(kind):
         mul.operation = "MULTIPLY"
         mul.inputs[1].default_value = float(os.environ.get("LMU_SPARK_GLOW", "700"))
         nt.links.new(info.outputs["Alpha"], mul.inputs[0])   # per-burst fade
-        nt.links.new(mul.outputs[0], em.inputs["Strength"])
+        # bright head fading along the streak (what the shutter smears)
+        tcs = nt.nodes.new("ShaderNodeTexCoord")
+        sxy = nt.nodes.new("ShaderNodeSeparateXYZ")
+        nt.links.new(tcs.outputs["UV"], sxy.inputs[0])
+        pw = nt.nodes.new("ShaderNodeMath")
+        pw.operation = "POWER"
+        pw.inputs[1].default_value = 1.8
+        nt.links.new(sxy.outputs["X"], pw.inputs[0])
+        mul2 = nt.nodes.new("ShaderNodeMath")
+        mul2.operation = "MULTIPLY"
+        nt.links.new(mul.outputs[0], mul2.inputs[0])
+        nt.links.new(pw.outputs[0], mul2.inputs[1])
+        nt.links.new(mul2.outputs[0], em.inputs["Strength"])
         nt.links.new(em.outputs[0], out.inputs["Surface"])
     else:
         bs = nt.nodes.new("ShaderNodeBsdfPrincipled")
-        bs.inputs["Base Color"].default_value = (0.21, 0.19, 0.16, 1.0)
-        bs.inputs["Roughness"].default_value = 0.95
+        bs.inputs["Base Color"].default_value = (0.025, 0.024, 0.023, 1.0) if kind == "rubber" else (0.21, 0.19, 0.16, 1.0)
+        bs.inputs["Roughness"].default_value = 0.6 if kind == "rubber" else 0.95
         mix = nt.nodes.new("ShaderNodeMixShader")
         tr = nt.nodes.new("ShaderNodeBsdfTransparent")
         nt.links.new(info.outputs["Alpha"], mix.inputs[0])
@@ -3076,7 +3271,8 @@ def _burst(kind, f0, tracks, fps, width):
             alive = k < len(tr) and tr[k] is not None
             if not alive:
                 a = b = Vector((0.0, 0.0, 0.0))
-            vs += [t - a, t + a, h + a, h - a, t - b, t + b, h + b, h - b]
+            at, bt = a * 0.3, b * 0.3                     # thin tail: a streak, not a bar
+            vs += [t - at, t + at, h + a, h - a, t - bt, t + bt, h + b, h - b]
         return vs
 
     me = bpy.data.meshes.new(f"fx_{kind}_{f0}")
@@ -3086,6 +3282,11 @@ def _burst(kind, f0, tracks, fps, width):
         o = 8 * i
         faces += [(o, o + 1, o + 2, o + 3), (o + 4, o + 5, o + 6, o + 7)]
     me.from_pydata([tuple(v) for v in v0], [], faces)
+    uv = me.uv_layers.new(name="UVMap")                 # u: 0 at the tail, 1 at the head
+    us = {0: 0.0, 1: 0.0, 2: 1.0, 3: 1.0, 4: 0.0, 5: 0.0, 6: 1.0, 7: 1.0}
+    for poly in me.polygons:
+        for li in poly.loop_indices:
+            uv.data[li].uv = (us[me.loops[li].vertex_index % 8], 0.5)
     me.materials.append(_fx_material(kind))
     ob = bpy.data.objects.new(f"fx_{kind}_{f0}", me)
     bpy.context.scene.collection.objects.link(ob)
@@ -3345,19 +3546,33 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     n_sp = n_db = 0
     g = Vector((0.0, 0.0, -9.81))
 
-    def fly(p, v, life, ground, bounce, v_ref=None, blur=1.0 / 120.0, min_len=0.015):
+    def fly(p, v, life, ground, bounce, v_ref=None, blur=1.0 / 120.0, min_len=0.015, tau=0.3, grav=1.0, burn=False,
+            turb=0.0):
         """Ballistic particle with drag and a bounce; each frame a short streak
         of its motion relative to the car (the camera follows the car, so
         that's the blur a ~1/120 s shutter shows)."""
         v_ref = v_ref if v_ref is not None else Vector((0.0, 0.0, 0.0))
         tr = []
+        # wake turbulence: a swirl force that keeps turning, so light bits
+        # loop and curl in the air behind the car (turb = m/s^2)
+        ph = [float(rng.uniform(0, 6.283)) for _ in range(3)]
+        om = [float(rng.uniform(10.0, 26.0)) * (1 if rng.random() < 0.5 else -1) for _ in range(3)]
+        t_ = 0.0
         for _ in range(life):
+            dead = False
             for _s in range(2):                 # half-frame steps
-                v = v * math.exp(-0.5 * dt / 0.3) + g * (0.5 * dt)
+                t_ += 0.5 * dt
+                sw = Vector((math.sin(om[0] * t_ + ph[0]), math.sin(om[1] * t_ + ph[1]), 0.6 * math.sin(om[2] * t_ + ph[2])))
+                v = v * math.exp(-0.5 * dt / tau) + g * (0.5 * dt * grav) + sw * (turb * 0.5 * dt)
                 p = p + v * (0.5 * dt)
                 if p.z < ground:
+                    if burn:                    # a spark that lands goes out
+                        dead = True
+                        break
                     p.z = ground
                     v = Vector((v.x * 0.6, v.y * 0.6, -v.z * bounce))
+            if dead:
+                break
             rel = v - v_ref
             tail = p - rel * blur
             if (p - tail).length < min_len:
@@ -3409,12 +3624,15 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     k0 = int(rng.integers(0, 3))
                     j = min(len(P) - 1, i + k0)
                     o = Vector(tuple(P[j])) + spot + side * float(rng.uniform(-0.6, 0.6)) + Vector((0, 0, 0.04))
-                    v = v_car * float(rng.uniform(0.55, 0.85)) - fwd * float(rng.uniform(0.0, 4.0)) \
-                        + side * float(rng.normal(0.0, 2.2)) + Vector((0.0, 0.0, float(rng.uniform(0.3, 2.8))))
-                    life = int(fps * float(rng.uniform(0.12, 0.32)))
+                    # thrown up and back off the skid, tiny so the air slows them
+                    # fast; they burn out in the air (real footage: hardly any land)
+                    v = v_car * float(rng.uniform(0.6, 0.9)) - fwd * float(rng.uniform(0.0, 3.0)) \
+                        + side * float(rng.normal(0.0, 2.5)) + Vector((0.0, 0.0, float(rng.uniform(1.5, 5.5))))
+                    life = int(fps * float(rng.uniform(0.12, 0.3)))
                     # sparks read as tiny, very bright dots with short trails
-                    tracks.append([None] * k0 + fly(o, v, max(2, life), ground, 0.35, v_car, 1.0 / 450.0, 0.006))
-                _burst("spark", i + 1, tracks, fps, 0.005)
+                    tracks.append([None] * k0 + fly(o, v, max(2, life), ground, 0.35, v_car, 1.0 / 200.0, 0.012,
+                                                    tau=0.18, grav=0.6, burn=True, turb=110.0))
+                _burst("spark", i + 1, tracks, fps, 0.006)
                 n_sp += 1
                 if n_sp > 150:
                     break
@@ -3502,6 +3720,43 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                 if n_du > 60:
                     break
     print(f"gravel dust: {n_du} clouds (x{kdu:.2f}), {sum(len(v) for v in ggrid.values())} gravel cells", flush=True)
+    # rubber bits: marbles are so light that a car running over them at speed
+    # flicks them up and its wake throws them about before they settle
+    kr = shake_setting("rubber", 1.0)
+    n_rb = 0
+    if kr > 0 and RUBBER_MAP[0] is not None:
+        for c, path in enumerate(car_paths):
+            P = np.array([tuple(v) for v in path[:n]], dtype=np.float64)
+            if len(P) < 6:
+                continue
+            present = P[:, 2] > -5000
+            C = np.array([tuple(v) for v in cam_locs[:len(P)]])
+            near = present & (np.linalg.norm(P - C, axis=1) < 90.0)
+            vel = np.gradient(P, axis=0) * fps
+            speed = np.linalg.norm(vel[:, :2], axis=1)
+            for i in range(0, len(P), 2):
+                if not near[i] or speed[i] < 15.0:
+                    continue
+                fwd = Vector((vel[i, 0], vel[i, 1], 0.0)) / (speed[i] + 1e-6)
+                side = Vector((fwd.y, -fwd.x, 0.0))
+                tracks = []
+                for r, f in ((0.95, 1.35), (-0.95, 1.35), (0.95, -1.3), (-0.95, -1.3)):
+                    w = Vector(tuple(P[i])) + side * r + fwd * f
+                    mv = marbles_at(w.x, w.y)
+                    if mv < 0.2 or rng.random() > 0.35 * mv * kr:
+                        continue
+                    for _ in range(int(rng.integers(2, 7))):
+                        v = Vector(tuple(vel[i])) * float(rng.uniform(0.3, 0.75)) \
+                            + side * float(rng.normal(0.0, 1.8)) + Vector((0.0, 0.0, float(rng.uniform(1.0, 4.0))))
+                        o = w + Vector((0, 0, 0.03))
+                        tracks.append(fly(o, v, int(fps * float(rng.uniform(0.6, 1.4))), float(P[i, 2]) + 0.005,
+                                          0.15, Vector(tuple(vel[i])), 1.0 / 300.0, 0.012, tau=0.25, grav=0.55, turb=45.0))
+                if tracks:
+                    _burst("rubber", i + 1, tracks, fps, 0.014)
+                    n_rb += 1
+                if n_rb > 200:
+                    break
+    print(f"rubber bits: {n_rb} flicks (x{kr:.2f})", flush=True)
     print(f"car fx: {n_sp} spark bursts, {n_db} kerb debris flicks (x{ks:.2f} / x{kd:.2f}), "
           f"{sum(len(v) for v in grid.values())} kerb cells", flush=True)
 
