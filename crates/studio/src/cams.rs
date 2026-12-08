@@ -160,6 +160,9 @@ pub struct Shake {
     /// renders: rubbered racing line + marbles (multiplier, 0 = off)
     #[serde(default = "look_default")]
     pub rubber: f32,
+    /// renders: dust cloud when a car runs through gravel (multiplier, 0 = off)
+    #[serde(default = "look_default")]
+    pub dust: f32,
     /// extra buzz while a tyre is on a kerb (camera), multiplier
     #[serde(default = "look_default")]
     pub kerb: f32,
@@ -234,7 +237,7 @@ pub fn tyres_on_kerb(replay: &vcr::Replay, id: u8, t: f32) -> usize {
 
 impl Default for Shake {
     fn default() -> Self {
-        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0, speed_curve: 2.0, rot_only: false, motion: 1.0, handheld: 1.0, pan_lag: 1.0, sparks: 1.0, debris: 1.0, rubber: 1.0, kerb: 1.0, kerb_sound: 1.0, kerb_speed: 1.0 }
+        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0, speed_curve: 2.0, rot_only: false, motion: 1.0, handheld: 1.0, pan_lag: 1.0, sparks: 1.0, debris: 1.0, rubber: 1.0, dust: 1.0, kerb: 1.0, kerb_sound: 1.0, kerb_speed: 1.0 }
     }
 }
 

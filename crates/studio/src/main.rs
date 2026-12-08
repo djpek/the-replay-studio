@@ -4102,6 +4102,9 @@ fn shake_ui(
                 ui.label("Track rubber").on_hover_text("Renders: darker rubbered-in racing line and a band of marbles off it");
                 ui.add(egui::Slider::new(&mut s.rubber, 0.0..=2.0).step_by(0.05).suffix("×"));
                 ui.end_row();
+                ui.label("Gravel dust").on_hover_text("Renders: a smoke-like dust cloud when a car puts wheels in the gravel");
+                ui.add(egui::Slider::new(&mut s.dust, 0.0..=3.0).step_by(0.05).suffix("×"));
+                ui.end_row();
                 ui.label("Kerbs (camera)").on_hover_text("Extra buzz while a tyre is on a kerb (not when the car only straddles one)");
                 ui.add(egui::Slider::new(&mut s.kerb, 0.0..=4.0).step_by(0.05).suffix("×"));
                 ui.end_row();
