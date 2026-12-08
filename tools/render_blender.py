@@ -3182,8 +3182,7 @@ def _smoke_material():
     N, L = nt.nodes.new, nt.links.new
     out = N("ShaderNodeOutputMaterial")
     vol = N("ShaderNodeVolumePrincipled")                 # reads the grid's "density"
-    # light tan gravel dust; bright scattering colour because renders use no
-    # volume bounces (single scattering makes a dense cloud look dark)
+    # light tan gravel dust (renders turn on volume bounces when there's dust)
     vol.inputs["Color"].default_value = (0.88, 0.80, 0.68, 1.0)
     vol.inputs["Anisotropy"].default_value = 0.25
     # gentle fine detail on top of the simulated billows (no hard thresholds)
