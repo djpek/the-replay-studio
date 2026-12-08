@@ -3133,6 +3133,29 @@ def shrink_far_textures(cam_points, frames_n):
     print(f"textures shrunk by distance: {shrunk} of {len(best)}", flush=True)
 
 
+ROAD_TEX = re.compile(r"^(track_|curb|kerb|road|rumble|asphalt|tarmac|pitlane_road|groove)", re.I)
+
+
+def cap_textures(limit):
+    """Downscale every image bigger than `limit` px, except the road / kerb
+    surfaces. Returns (shrunk, kept)."""
+    shrunk = kept = 0
+    for im in bpy.data.images:
+        w, h = im.size
+        if max(w, h) <= limit or w * h == 0:
+            continue
+        if ROAD_TEX.match(im.name) or ROAD_TEX.match(os.path.basename(im.filepath or "")):
+            kept += 1
+            continue
+        k = limit / max(w, h)
+        try:
+            im.scale(max(1, int(w * k)), max(1, int(h * k)))
+            shrunk += 1
+        except Exception:  # noqa: BLE001
+            pass
+    return shrunk, kept
+
+
 def vram_total_free():
     """(total, free) bytes of the AMD card's VRAM, from sysfs; None if unknown."""
     import glob as _g
@@ -3224,6 +3247,13 @@ def fit_to_vram(scene, shot):
         if tex + geo < budget:
             cyc.texture_limit_render = limit
             say("STAGE", f"fits the GPU with {limit} px textures (~{(tex + geo) / 2**30:.1f} GB)")
+            if scene.render.use_simplify:
+                # Blender's cap is all-or-nothing: shrink by hand instead and
+                # keep the road surface sharp (it fills the bottom of every
+                # onboard frame)
+                scene.render.use_simplify = False
+                n, kept = cap_textures(int(limit))
+                print(f"textures capped at {limit} px by hand: {n} shrunk, {kept} road/kerb kept full size", flush=True)
             return
     raise RuntimeError(f"scene too big for the GPU ({(tex + geo) / 2**30:.1f} GB needed, "
                        f"{budget / 2**30:.1f} GB free) - close other GPU apps or use EEVEE")
@@ -3731,20 +3761,18 @@ def oom_restart(why):
 
 
 def frame_is_black(path):
-    """True for an (almost) all-black image: what Cycles saves after running out of GPU memory."""
+    """True for an (almost) all-black image: what Cycles saves after running
+    out of GPU memory. Checked by the system Python (PIL): loading and
+    removing images inside Blender during an animation render crashes it."""
+    code = ("import sys\nfrom PIL import Image\n"
+            "im = Image.open(sys.argv[1]).convert('RGB')\n"
+            "print(max(hi for lo, hi in im.getextrema()))")
     try:
-        img = bpy.data.images.load(path, check_existing=False)
-    except RuntimeError:
-        return False
-    try:
-        px = np.empty(len(img.pixels), dtype=np.float32)
-        img.pixels.foreach_get(px)
-        rgb = px.reshape(-1, 4)[:, :3]
+        r = subprocess.run(["python3", "-c", code, path], capture_output=True, text=True, timeout=60)
         # (dither leaves a few 1/255 values)
-        return rgb.size > 0 and float(rgb.max()) < 0.01
-    finally:
-        bpy.data.images.remove(img)
-
+        return r.returncode == 0 and int(r.stdout.strip() or "255") <= 2
+    except Exception:  # noqa: BLE001
+        return False
 
 def render_safely(**kw):
     """Render; if the GPU runs out of memory, restart smaller (oom_restart)."""
