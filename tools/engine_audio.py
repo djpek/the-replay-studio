@@ -464,6 +464,80 @@ def kerb_points(shot):
         return None
 
 
+def wind_gopro(cam, fps, n, level, ref_rms):
+    """Wind on a GoPro-style camera out in the airflow. Not a smooth hiss:
+    turbulence hits the mic ports in bursts, so it's a choppy low buffet
+    (heavy-tailed 5-40 Hz modulation), occasional thumps that overload the
+    tiny mic (soft clipping -> crackle), a faint housing whistle, and each
+    mic port gets its own gusts. Returns (wind stereo, buffet envelope 0..1
+    for the camera's gain ducking)."""
+    from scipy.signal import butter, lfilter, sosfilt
+    rng = np.random.default_rng(4321)
+    nf = len(cam)
+    v = np.zeros(nf)
+    if nf > 1:
+        step = np.linalg.norm(np.diff(cam, axis=0), axis=1) * fps
+        step[step > 120.0] = 0.0
+        v[1:] = step
+        v[0] = v[1]
+    k = max(1, int(fps * 0.25))
+    v = np.convolve(v, np.ones(k) / k, mode="same")
+    t = np.arange(n) / SR
+    vs = np.interp(t, np.arange(nf) / fps, v)
+    sp = np.clip(vs / 60.0, 0, 1.6)                 # 1.0 ~ 216 km/h
+    amp = sp ** 2
+
+    def smooth_noise(rate_hz, seed_n):
+        """Band-limited noise at roughly rate_hz, unit variance."""
+        m = max(4, int(t[-1] * rate_hz) + 4) if n > 1 else 4
+        g = rng.standard_normal(m)
+        x = np.interp(t, np.linspace(0, t[-1] if n > 1 else 1, m), g)
+        return x / (x.std() + 1e-9)
+
+    lo_sos = butter(4, [35 / (SR / 2), 420 / (SR / 2)], "band", output="sos")
+    mid_sos = butter(2, [500 / (SR / 2), 2500 / (SR / 2)], "band", output="sos")
+    hi_sos = butter(2, [3000 / (SR / 2), 9000 / (SR / 2)], "band", output="sos")
+    gust = np.exp(0.45 * smooth_noise(0.6, 0))      # slow gusts, shared
+    out, env_all = [], []
+    for ch in range(2):
+        # buffeting: turbulence blobs at 5-40 Hz, log-normal so some hit hard
+        chop = np.exp(0.9 * (0.6 * smooth_noise(8.0, ch) + 0.4 * smooth_noise(30.0, ch)))
+        chop /= np.mean(chop)
+        env = amp * gust * chop
+        w = rng.standard_normal(n)
+        low = sosfilt(lo_sos, w)
+        low /= low.std() + 1e-9
+        mid = sosfilt(mid_sos, rng.standard_normal(n))
+        mid /= mid.std() + 1e-9
+        hi = sosfilt(hi_sos, rng.standard_normal(n))
+        hi /= hi.std() + 1e-9
+        # thumps: short low bursts, more often the faster it goes
+        thump = np.zeros(n)
+        rate = 1.5 * sp                              # per second
+        pos = np.flatnonzero(rng.random(n) < rate / SR)
+        kern = np.exp(-np.arange(int(0.06 * SR)) / (0.012 * SR)) * np.sin(2 * np.pi * 55 * np.arange(int(0.06 * SR)) / SR)
+        for p0 in pos:
+            seg = kern[: n - p0] * (0.6 + rng.random() * 1.4)
+            thump[p0:p0 + len(seg)] += seg
+        sig = env * (low * 1.0 + mid * 0.22 * np.sqrt(sp) + hi * 0.08 * sp) + thump * amp * 2.5
+        # the little mic overloads on the big buffets: soft clip (crackle)
+        drive = 2.2
+        sig = np.tanh(drive * sig / (np.percentile(np.abs(sig), 99.5) + 1e-9)) / np.tanh(drive)
+        sig *= amp / (np.sqrt(np.mean(amp ** 2)) + 1e-9)
+        out.append(sig)
+        env_all.append(env)
+    wind = np.stack(out, axis=1)
+    # faint housing whistle, pitch rising with airspeed, wandering a little
+    f0 = 900 + 700 * sp + 60 * smooth_noise(0.3, 9)
+    ph = 2 * np.pi * np.cumsum(f0) / SR
+    whistle = np.sin(ph) * 0.025 * np.clip(sp - 0.4, 0, None) * np.exp(0.6 * smooth_noise(1.5, 7))
+    wind += whistle[:, None]
+    e = np.mean(env_all, axis=0)
+    e = np.convolve(e, np.ones(int(0.03 * SR)) / int(0.03 * SR), mode="same")
+    duck = np.clip(e / (np.percentile(e, 98) + 1e-9), 0, 1.5) if e.max() > 0 else e
+    return (wind * (ref_rms * 0.9 * level)).astype(np.float32), duck
+
+
 def wind_noise(cam, fps, n, level, ref_rms):
     """Wind on the camera's microphone: filtered noise with gusts and a low
     buffet, growing with the square of the camera's speed through the air
@@ -895,7 +969,12 @@ def main():
     level = float(shot.get("wind_noise", 0.0) or 0.0)
     if level > 0:
         ref = float(np.sqrt(np.mean(mix ** 2))) or 0.05
-        mix = mix + wind_noise(cam, fps, len(mix), level, ref)
+        if os.environ.get("LMU_WIND", "gopro") == "old":
+            mix = mix + wind_noise(cam, fps, len(mix), level, ref)
+        else:
+            wind, duck = wind_gopro(cam, fps, len(mix), level, ref)
+            # the camera's automatic gain pulls everything down on big gusts
+            mix = mix * (1.0 / (1.0 + 0.6 * level * duck))[:, None] + wind
         print(f"  wind noise x{level:.2f}")
     peak = np.abs(mix).max()
     if peak > 0:
