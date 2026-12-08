@@ -1832,6 +1832,75 @@ def driver_prop(fc):
     return None
 
 
+def headlight_beam(ld):
+    """A real headlight beam instead of a round spot cone (Cycles light
+    nodes; EEVEE keeps the soft cone): wide and flat, a sharp cutoff just
+    under the horizon (in world space, so it stays level whatever the lamp's
+    roll in the game blend), a hotspot a little down the road, a wide dim
+    flood for the near verge, and faint lens mottling. LMU_BEAM=0: off."""
+    ld.spot_size = max(ld.spot_size, math.radians(120.0))
+    ld.spot_blend = 1.0
+    ld.use_nodes = True
+    nt = ld.node_tree
+    for n in list(nt.nodes):
+        if n.type not in ("OUTPUT_LIGHT", "EMISSION"):
+            nt.nodes.remove(n)
+    out = next(n for n in nt.nodes if n.type == "OUTPUT_LIGHT")
+    em = next((n for n in nt.nodes if n.type == "EMISSION"), None) or nt.nodes.new("ShaderNodeEmission")
+    nt.links.new(em.outputs[0], out.inputs[0])
+    N, L = nt.nodes.new, nt.links.new
+
+    def math_node(op, a=None, b=None, v1=None, v2=None):
+        m = N("ShaderNodeMath")
+        m.operation = op
+        if a is not None:
+            L(a, m.inputs[0])
+        elif v1 is not None:
+            m.inputs[0].default_value = v1
+        if b is not None:
+            L(b, m.inputs[1])
+        elif v2 is not None:
+            m.inputs[1].default_value = v2
+        return m.outputs[0]
+
+    tc = N("ShaderNodeTexCoord")
+    # emission direction in the lamp's space (axis -Z) and in world space (Z up)
+    sep_o = N("ShaderNodeSeparateXYZ")
+    L(tc.outputs["Normal"], sep_o.inputs[0])
+    vt = N("ShaderNodeVectorTransform")
+    vt.vector_type = "VECTOR"
+    vt.convert_from, vt.convert_to = "OBJECT", "WORLD"
+    L(tc.outputs["Normal"], vt.inputs[0])
+    sep_w = N("ShaderNodeSeparateXYZ")
+    L(vt.outputs[0], sep_w.inputs[0])
+    cosang = math_node("MULTIPLY", sep_o.outputs["Z"], v2=-1.0)          # cos(angle off axis)
+    up = sep_w.outputs["Z"]                                              # + above the horizon
+    # cutoff: full below -1.5 deg, ~6 % above +0.5 deg (sharp, slightly soft)
+    cut = N("ShaderNodeMapRange")
+    cut.inputs["From Min"].default_value = 0.009
+    cut.inputs["From Max"].default_value = -0.026
+    cut.inputs["To Min"].default_value = 0.06
+    cut.inputs["To Max"].default_value = 1.0
+    L(up, cut.inputs["Value"])
+    # hotspot a little below the horizon, wide flat spread sideways
+    hot_v = math_node("ABSOLUTE", math_node("ADD", up, v2=0.05))         # 0 at ~-3 deg
+    hot = math_node("POWER", math_node("MAXIMUM", math_node("SUBTRACT", v1=1.0, b=math_node("MULTIPLY", hot_v, v2=9.0)), v2=0.0), v2=2.0)
+    spread = math_node("POWER", math_node("MAXIMUM", cosang, v2=0.0), v2=6.0)   # ~+-30 deg wide
+    flood = math_node("POWER", math_node("MAXIMUM", cosang, v2=0.0), v2=1.5)    # near verge
+    beam = math_node("ADD", math_node("MULTIPLY", spread, b=math_node("ADD", math_node("MULTIPLY", hot, v2=1.6), v2=0.5)),
+                     math_node("MULTIPLY", flood, v2=0.12))
+    # faint lens mottling
+    nz = N("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 14.0
+    nz.inputs["Detail"].default_value = 3.0
+    L(tc.outputs["Normal"], nz.inputs["Vector"])
+    mott = math_node("ADD", math_node("MULTIPLY", nz.outputs["Fac"], v2=0.22), v2=0.89)
+    strength = math_node("MULTIPLY", math_node("MULTIPLY", beam, cut.outputs[0]), mott)
+    # spread the same power over the wider cone: keep the road about as bright
+    L(math_node("MULTIPLY", strength, v2=float(os.environ.get("LMU_BEAM_GAIN", "1.6"))), em.inputs["Strength"])
+    em.inputs["Color"].default_value = (1.0, 0.97, 0.93, 1.0)            # LED, a touch warm off-axis
+
+
 def bake_car_lights(objs, series, frames):
     """Game car blends drive their lights from switches on the car root via
     drivers. Every copied car would share the template's switches, so turn the
@@ -1854,6 +1923,8 @@ def bake_car_lights(objs, series, frames):
                     o.data.spot_blend = max(o.data.spot_blend, 0.6)
                     if hasattr(o.data, "shadow_soft_size"):
                         o.data.shadow_soft_size = 0.08
+                    if os.environ.get("LMU_BEAM", "1") != "0":
+                        headlight_beam(o.data)
             continue
         if o.type == "LIGHT" and "cockpit" in o.name.lower():
             bpy.data.objects.remove(o, do_unlink=True)
