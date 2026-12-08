@@ -2004,6 +2004,9 @@ def headlight_beam(ld, ob=None):
         * float(os.environ.get("LMU_BEAM_GAIN", "1.0"))
 
 
+SHOT_ENGINE = [None]
+
+
 def bake_car_lights(objs, series, frames):
     """Game car blends drive their lights from switches on the car root via
     drivers. Every copied car would share the template's switches, so turn the
@@ -2026,7 +2029,8 @@ def bake_car_lights(objs, series, frames):
                     o.data.spot_blend = max(o.data.spot_blend, 0.6)
                     if hasattr(o.data, "shadow_soft_size"):
                         o.data.shadow_soft_size = 0.08
-                    if os.environ.get("LMU_BEAM", "1") != "0":
+                    # the gobo is a Cycles light shader; EEVEE keeps the game's cone
+                    if os.environ.get("LMU_BEAM", "1") != "0" and SHOT_ENGINE[0] in (None, "CYCLES"):
                         headlight_beam(o.data, o)
             continue
         if o.type == "LIGHT" and "cockpit" in o.name.lower():
@@ -3141,11 +3145,17 @@ def _puffs(f0, tracks):
     return n_obj
 
 _SMOKE_N = [0]
+_SMOKE_OUT = [None]
 
 
 def _smoke_dir():
-    """Per-render folder for dust smoke grids; folders of renders that
-    aren't running any more are cleared out."""
+    """Folder for the dust smoke grids: fx_dust in the render's own folder
+    (deleted with the render), else a per-process folder in ~/.cache whose
+    stale siblings (processes that are gone) are cleared out."""
+    if _SMOKE_OUT[0]:
+        d = os.path.join(_SMOKE_OUT[0], "fx_dust")
+        os.makedirs(d, exist_ok=True)
+        return d
     base = os.path.expanduser("~/.cache/lmu-replay-studio/dust")
     os.makedirs(base, exist_ok=True)
     for d in os.listdir(base):
@@ -3277,6 +3287,7 @@ def _smoke_cloud(f0, tracks, seed=0):
         fg = vdb.FloatGrid()
         fg.copyFromArray(grid, tolerance=2e-3)
         fg.name = "density"
+        fg.saveFloatAsHalf = True
         fg.transform = vdb.createLinearTransform(matrix=[[vs, 0, 0, 0], [0, vs, 0, 0], [0, 0, vs, 0],
                                                          [float(lo[0]), float(lo[1]), float(lo[2]), 1]])
         vdb.write(os.path.join(d, f"dust_{k + 1:04d}.vdb"), grids=[fg])
@@ -3320,6 +3331,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     for the player, replay heights for others), and a flick of gravel /
     dust when a tyre hits a kerb hard. Only for cars near the camera.
     shake.json 'sparks' / 'debris' (LMU_SPARKS / LMU_DEBRIS) scale them."""
+    _SMOKE_OUT[0] = shot.get("out_dir")
     ks, kd = shake_setting("sparks", 1.0), shake_setting("debris", 1.0)
     if ks <= 0 and kd <= 0 and shake_setting("dust", 1.0) <= 0:
         return
@@ -5105,6 +5117,7 @@ def main():
     shot_path = sys.argv[sys.argv.index("--") + 1]
     shot = json.load(open(shot_path))
     out = shot["out_dir"]
+    SHOT_ENGINE[0] = shot.get("engine")
     os.makedirs(os.path.join(out, "frames"), exist_ok=True)
     global _PROGRESS
     _PROGRESS = open(os.path.join(out, "progress.log"), "a")
