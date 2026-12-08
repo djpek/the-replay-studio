@@ -2600,6 +2600,105 @@ def telemetry_vert_g(shot, car, times):
         return None
 
 
+def shake_setting(key, default):
+    """A value from the studio's shake.json (Shake window), env LMU_<KEY> wins."""
+    env = os.environ.get("LMU_" + key.upper())
+    if env:
+        return float(env)
+    try:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "shake.json")
+        return float(json.load(open(p)).get(key, default))
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def handheld_camera(shot, cl, cr, car_paths):
+    """Trackside / TV / fan cameras like real GT World Challenge footage
+    (measured from reference clips): never locked off. A slow wander
+    (~0.7-2 Hz, ~0.4 % of the frame width), bigger sway while panning after
+    a car (2-3 Hz, a few %), and the operator's pan lagging the car and
+    overshooting a little when it slows. Only for frames where the camera
+    stands (not riding a car, barely moving). shake.json 'handheld',
+    'pan_lag' (LMU_HANDHELD / LMU_PAN_LAG)."""
+    k = shake_setting("handheld", 1.0)
+    lag = shake_setting("pan_lag", 1.0)
+    if (k <= 0 and lag < 0.05) or len(cl) < 4:
+        return cr
+    fps = float(shot["fps"])
+    dt = 1.0 / fps
+    n = len(cl)
+    aspect = float(shot.get("width", 16)) / max(1.0, float(shot.get("height", 9)))
+    standing = []
+    for i in range(n):
+        rides = any(i < len(p) and (p[i] - cl[i]).length < 3.0 for p in car_paths)
+        j = min(n - 1, i + 1)
+        speed = (cl[j] - cl[max(0, j - 1)]).length * fps
+        standing.append(not rides and speed < 4.0)
+    if not any(standing):
+        return cr
+    out = list(cr)
+    # pan lag: a spring-damper follows the camera path's rotation
+    if lag >= 0.05:
+        # operator response ~5 Hz (stiffer = less lag); explicit steps stay
+        # stable below wn*dt ~ 0.8
+        wn = min(2 * math.pi * 5.0 / lag, 0.8 * fps)
+        zeta = 0.7                                     # ~5 % overshoot
+        qf = cr[0].copy()
+        w = Vector((0.0, 0.0, 0.0))
+        for i in range(n):
+            qt = cr[i]
+            err = (qf.inverted() @ qt)
+            if err.w < 0:
+                err = -err
+            ang = 2.0 * math.acos(max(-1.0, min(1.0, err.w)))
+            if not standing[i] or ang > math.radians(25.0):
+                qf, w = qt.copy(), Vector((0.0, 0.0, 0.0))     # cut / not handheld: snap
+                out[i] = qt
+                continue
+            axis = Vector((err.x, err.y, err.z))
+            e = axis.normalized() * ang if axis.length > 1e-9 else Vector((0.0, 0.0, 0.0))
+            w += (e * wn * wn - w * 2 * zeta * wn) * dt
+            step = w * dt
+            if step.length > 1e-12:
+                qf = qf @ Quaternion(step.normalized(), step.length)
+            out[i] = qf.copy()
+    if k > 0:
+        rng = np.random.default_rng(77)
+        t = np.arange(n) * dt
+
+        def band(f_lo, f_hi, seed_off):
+            # smoothed random walk in a frequency band, unit rms
+            m = max(8, int(t[-1] * f_hi * 4) + 8)
+            g = rng.standard_normal(m)
+            x = np.interp(t, np.linspace(0, t[-1] if n > 1 else 1, m), g)
+            wlo = max(1, int(fps / f_lo / 2))
+            x = x - np.convolve(x, np.ones(wlo) / wlo, mode="same")
+            return x / (x.std() + 1e-9)
+
+        wander = np.stack([band(0.6, 2.0, 0), band(0.6, 2.0, 1), band(0.4, 1.2, 2)], axis=1)
+        sway = np.stack([band(1.8, 3.2, 3), band(1.8, 3.2, 4)], axis=1)
+        # pan rate (deg/s) of the camera path: tracking a car sways more
+        rate = np.zeros(n)
+        for i in range(1, n):
+            rate[i] = math.degrees(cr[i - 1].rotation_difference(cr[i]).angle) * fps
+        rate = np.convolve(rate, np.ones(9) / 9, mode="same")
+        for i in range(n):
+            if not standing[i]:
+                continue
+            fov_v = math.radians(shot["camera"][i][7])
+            fov_h = 2 * math.atan(math.tan(fov_v / 2) * aspect)
+            tracking = min(1.0, rate[i] / 25.0)
+            a_w = 0.004 * fov_h * k
+            a_s = 0.012 * fov_h * k * tracking
+            yaw = a_w * wander[i, 0] + a_s * sway[i, 0]
+            pitch = a_w * 0.7 * wander[i, 1] + a_s * 0.6 * sway[i, 1]
+            roll = 0.0025 * k * wander[i, 2]
+            out[i] = out[i] @ Quaternion((0.0, 1.0, 0.0), yaw) @ Quaternion((1.0, 0.0, 0.0), pitch) \
+                @ Quaternion((0.0, 0.0, 1.0), roll)
+    print(f"handheld camera: x{k:.2f}, pan lag x{lag:.2f}, {sum(standing)}/{n} frames", flush=True)
+    return continuous_quats(out)
+
+
 def motion_strength():
     """Car-motion jolt strength: LMU_MOTION_SHAKE, else shake.json 'motion'
     (the studio's Shake window), else 1."""
@@ -3010,6 +3109,10 @@ def build(shot):
         cl, cr = car_motion_jolts(shot, cl, cr, car_paths)
     except Exception as e:  # noqa: BLE001
         print(f"car motion jolts failed: {e}", flush=True)
+    try:
+        cr = handheld_camera(shot, cl, cr, car_paths)
+    except Exception as e:  # noqa: BLE001
+        print(f"handheld camera failed: {e}", flush=True)
     animate(cam, "location", [[v[k] for v in cl] for k in range(3)], frames)
     animate(cam, "rotation_quaternion", [[q[k] for q in cr] for k in range(4)], frames)
     animate(cam_data, "lens", [lens], frames)
