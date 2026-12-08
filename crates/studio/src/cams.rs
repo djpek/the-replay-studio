@@ -145,6 +145,21 @@ pub struct Shake {
     /// kicks from the car body's real hits (kerb strikes, bumps; renders), multiplier
     #[serde(default = "look_default")]
     pub motion: f32,
+    /// renders: trackside cameras sway like a real operator's (multiplier)
+    #[serde(default = "look_default")]
+    pub handheld: f32,
+    /// renders: the operator's pan lags the car and overshoots (multiplier, 0 = off)
+    #[serde(default = "look_default")]
+    pub pan_lag: f32,
+    /// renders: spark bursts when cars bottom out (multiplier, 0 = off)
+    #[serde(default = "look_default")]
+    pub sparks: f32,
+    /// renders: gravel / dust flicks on hard kerb strikes (multiplier, 0 = off)
+    #[serde(default = "look_default")]
+    pub debris: f32,
+    /// renders: rubbered racing line + marbles (multiplier, 0 = off)
+    #[serde(default = "look_default")]
+    pub rubber: f32,
     /// extra buzz while a tyre is on a kerb (camera), multiplier
     #[serde(default = "look_default")]
     pub kerb: f32,
@@ -219,7 +234,7 @@ pub fn tyres_on_kerb(replay: &vcr::Replay, id: u8, t: f32) -> usize {
 
 impl Default for Shake {
     fn default() -> Self {
-        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0, speed_curve: 2.0, rot_only: false, motion: 1.0, kerb: 1.0, kerb_sound: 1.0, kerb_speed: 1.0 }
+        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0, speed_curve: 2.0, rot_only: false, motion: 1.0, handheld: 1.0, pan_lag: 1.0, sparks: 1.0, debris: 1.0, rubber: 1.0, kerb: 1.0, kerb_sound: 1.0, kerb_speed: 1.0 }
     }
 }
 
