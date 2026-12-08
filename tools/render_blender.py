@@ -3584,8 +3584,10 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     # flies up once it's out at the back or the sides
                     c0, cv, cf, cs = car
                     d = p - (c0 + cv * t_)
-                    if abs(d.dot(cf)) < 2.35 and abs(d.dot(cs)) < 1.0 and p.z > ground + 0.09:
-                        p.z = ground + 0.09
+                    # (a GT3 floor is ~4-6 cm up; the diffuser rises behind the
+                    # rear axle, so they're free only once clear of the tail)
+                    if -2.7 < d.dot(cf) < 2.4 and abs(d.dot(cs)) < 1.0 and p.z > ground + 0.03:
+                        p.z = ground + 0.03
                         v.z = min(v.z, 0.0)
                 if p.z < ground:
                     if burn:                    # a spark that lands goes out
