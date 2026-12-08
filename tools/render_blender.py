@@ -1832,14 +1832,107 @@ def driver_prop(fc):
     return None
 
 
+GOBO_H, GOBO_V0, GOBO_V1 = 1.8, -0.7, 0.25    # tan range the gobo covers: +-61 deg, -35..+14 deg
+
+
+def _gobo_image():
+    """Headlight beam pattern, like the photometric picture of an LED
+    projector headlight thrown on a wall: a sharp top cutoff with the step up
+    on the near side, a blue fringe right at the cutoff edge (projector lens
+    colour error), a bright hotspot a little under the horizon made of a few
+    overlapping module images, a wide dim flood for the verges, faint lens
+    striations and speckle, and a little light above the cutoff. Stored as an
+    EXR in ~/.cache so it's file-backed for saved scenes. Pixels: RGB
+    intensity, peak ~1, sampled by tan(horizontal), tan(vertical)."""
+    img = bpy.data.images.get("lmu_gobo")
+    if img is not None and "flux_sr" in img:
+        return img
+    W, H = 1024, 320
+    h = np.linspace(-GOBO_H, GOBO_H, W)[None, :]
+    v = np.linspace(GOBO_V0, GOBO_V1, H)[:, None]
+    a = np.degrees(np.arctan(h))                          # horizontal deg (+ = right)
+    e = np.degrees(np.arctan(v))                          # vertical deg (+ = up)
+    rng = np.random.default_rng(7)
+
+    def edge(e_c, width):                                 # 1 below the cutoff line, 0 above
+        t = np.clip((e_c - e) / width * 0.5 + 0.5, 0.0, 1.0)
+        return t * t * (3 - 2 * t)
+    # GT3 endurance lamps: a wide flat-top cutoff (no road-car step, so other
+    # drivers aren't blinded), slightly wavy because the lens isn't perfect
+    e_c = -0.5 + 0.06 * np.sin(a * 0.35) + 0.03 * np.sin(a * 1.7 + 0.5)
+    # vertical: the road at distance d is hit at angle e ~ h/d, so to light
+    # the road evenly the intensity has to grow ~1/e^2 toward the cutoff
+    # (real lamps: tens of thousands of cd just under it, little at the bumper)
+    ve = (0.6 / np.maximum(0.6, -e)) ** 2.7
+    t_ = np.clip((-e - 4.0) / 8.0, 0, 1)
+    ve = ve * (1.0 - 0.7 * t_ * t_ * (3 - 2 * t_))        # the bonnet area gets less
+    horiz = 0.55 * np.exp(-(a / 12.0) ** 2) + 0.3 * np.exp(-(a / 28.0) ** 2) + 0.15 * np.exp(-(a / 55.0) ** 2)
+    # a few LED modules' hotspots overlapping just under the cutoff
+    mods = sum(w * np.exp(-((a - da) / sa) ** 2 - ((e + 0.8) / 0.7) ** 2)
+               for da, sa, w in ((-3.5, 5.0, 0.5), (0.5, 4.0, 0.7), (4.0, 6.0, 0.45)))
+    under = ve * horiz * (1.0 + mods)
+    # faint horizontal striations + speckle from the lens / reflector facets
+    stri = 1.0 + 0.04 * np.sin(e * 9.0 + 1.3 * np.sin(a * 0.2)) + 0.02 * np.sin(e * 23.0)
+    # multi-element LED lens: faint radial Fresnel rings round the hotspot and
+    # a micro-hexagon texture
+    rr = np.sqrt((a / 2.2) ** 2 + ((e + 1.3) / 1.0) ** 2)
+    stri = stri * (1.0 + 0.05 * np.sin(rr * 4.2) * np.exp(-rr / 9.0))
+    hx = np.radians(a) * 140.0
+    hy = np.radians(e) * 140.0
+    hexf = sum(np.cos(hx * math.cos(t) + hy * math.sin(t)) for t in (0.0, 2.094, 4.189)) / 3.0
+    stri = stri * (1.0 + 0.035 * hexf)
+    spk = 1.0 + 0.05 * rng.standard_normal((H, W)).astype(np.float32)
+    k = np.ones(5) / 5
+    spk = np.apply_along_axis(lambda r: np.convolve(r, k, "same"), 1, spk)
+    spk = np.apply_along_axis(lambda c: np.convolve(c, k, "same"), 0, spk)
+    base = under * stri * spk
+    # a little stray light above the cutoff (signs, trees) - only up there
+    glare = (0.005 * np.exp(-(a / 25.0) ** 2) + 0.0015 * np.exp(-(a / 50.0) ** 2)) \
+        * np.exp(-((e - 1.0) / 6.0) ** 2) * np.clip((e + 1.5) / 1.5, 0, 1)
+    rgb = np.zeros((H, W, 4), dtype=np.float32)
+    # chromatic cutoff: blue edge a touch higher, red lower
+    for ch, off in ((0, -0.05), (1, 0.0), (2, 0.13)):
+        rgb[..., ch] = base * edge(e_c + off, 0.32) + glare
+    rgb[..., 2] += 0.05 * base.max() * np.exp(-((e - e_c - 0.15) / 0.12) ** 2) * (under / under.max())
+    rgb[..., :3] /= rgb[..., 1].max()
+    rgb[..., 3] = 1.0
+    img = bpy.data.images.new("lmu_gobo", W, H, alpha=True, float_buffer=True)
+    img.colorspace_settings.name = "Non-Color"
+    img.pixels.foreach_set(rgb.ravel())
+    try:
+        d = os.path.expanduser("~/.cache/lmu-replay-studio")
+        os.makedirs(d, exist_ok=True)
+        img.filepath_raw = os.path.join(d, "headlight_gobo.exr")
+        img.file_format = "OPEN_EXR"
+        img.save()
+    except Exception as ex:  # noqa: BLE001
+        print("gobo save failed:", ex, flush=True)
+    img.update()
+    # light the pattern sends out, in "steradians at intensity 1"
+    dh, dv = 2 * GOBO_H / W, (GOBO_V1 - GOBO_V0) / H
+    img["flux_sr"] = float((rgb[..., 1] * dh * dv / (1 + h * h + v * v) ** 1.5).sum())
+    return img
+
+
 def headlight_beam(ld, ob=None):
     """A real headlight beam instead of a round spot cone (Cycles light
-    nodes; EEVEE keeps the soft cone): wide and flat, a sharp cutoff just
-    under the horizon (in world space, so it stays level whatever the lamp's
-    roll in the game blend), a hotspot a little down the road, a wide dim
-    flood for the near verge, and faint lens mottling. LMU_BEAM=0: off."""
-    ld.spot_size = max(ld.spot_size, math.radians(120.0))
-    ld.spot_blend = 1.0
+    nodes; EEVEE keeps the soft cone): the lamp projects a gobo - a picture
+    of a real projector headlight's beam pattern (see _gobo_image) - so the
+    road gets a sharp, level cutoff, a hotspot down the road, a wide flood
+    on the verges and a little lens structure. LMU_BEAM=0: off,
+    LMU_BEAM_GAIN scales it."""
+    # same total light as the game's spot cone, concentrated into the beam
+    cone_sr = 2 * math.pi * (1 - math.cos(min(ld.spot_size, math.radians(150.0)) / 2)) * (1 - 0.4 * ld.spot_blend)
+    ld.spot_size = math.radians(150.0)
+    ld.spot_blend = 0.0
+    # LMU puts the headlight lamps inside the nose (near the centreline), so
+    # with shadows on, the car's own bodywork blocks most of the beam. The
+    # game doesn't shadow headlights either.
+    if os.environ.get("LMU_BEAM_SHADOW", "0") != "1":
+        try:
+            ld.use_shadow = False
+        except Exception:  # noqa: BLE001
+            pass
     ld.use_nodes = True
     nt = ld.node_tree
     for n in list(nt.nodes):
@@ -1849,64 +1942,66 @@ def headlight_beam(ld, ob=None):
     em = next((n for n in nt.nodes if n.type == "EMISSION"), None) or nt.nodes.new("ShaderNodeEmission")
     nt.links.new(em.outputs[0], out.inputs[0])
     N, L = nt.nodes.new, nt.links.new
+    # Cycles gives a lamp's "Normal" as the emission direction in the lamp's
+    # own space (axis -Z). Up / right come from the car's upright pose, so
+    # the cutoff stays level whatever the lamp's roll in the game blend.
+    up = Vector((0.0, 1.0, 0.0))
+    if ob is not None:
+        try:
+            up = ob.matrix_world.to_3x3().inverted() @ Vector((0.0, 0.0, 1.0))
+        except Exception:  # noqa: BLE001
+            pass
+    # the beam is levelled on the car's horizontal forward, not the lamp's
+    # axis (game lamps are often aimed a few degrees down)
+    up = up.normalized()
+    ax = Vector((0.0, 0.0, -1.0))
+    fwd = (ax - up * ax.dot(up))
+    fwd = fwd.normalized() if fwd.length > 1e-3 else ax
+    right = fwd.cross(up).normalized()
+    tc = N("ShaderNodeTexCoord")
 
-    def math_node(op, a=None, b=None, v1=None, v2=None):
+    def dot(vec):
+        d = N("ShaderNodeVectorMath")
+        d.operation = "DOT_PRODUCT"
+        L(tc.outputs["Normal"], d.inputs[0])
+        d.inputs[1].default_value = tuple(vec)
+        return d.outputs["Value"]
+
+    def mth(op, a, b=None, v2=None):
         m = N("ShaderNodeMath")
         m.operation = op
-        if a is not None:
-            L(a, m.inputs[0])
-        elif v1 is not None:
-            m.inputs[0].default_value = v1
+        L(a, m.inputs[0])
         if b is not None:
             L(b, m.inputs[1])
         elif v2 is not None:
             m.inputs[1].default_value = v2
         return m.outputs[0]
-
-    tc = N("ShaderNodeTexCoord")
-    # Cycles gives a lamp's "Normal" as the emission direction in the lamp's
-    # own space (axis -Z). A vector transform to world space doesn't work in
-    # lamp shaders (it came out dark), so "up" is the world Z in the lamp's
-    # space, taken once from the car's upright pose (cars barely pitch / roll).
-    sep_o = N("ShaderNodeSeparateXYZ")
-    L(tc.outputs["Normal"], sep_o.inputs[0])
-    up_l = Vector((0.0, 1.0, 0.0))
-    if ob is not None:
-        try:
-            up_l = (ob.matrix_world.to_3x3().inverted() @ Vector((0.0, 0.0, 1.0))).normalized()
-        except Exception:  # noqa: BLE001
-            pass
-    dot = N("ShaderNodeVectorMath")
-    dot.operation = "DOT_PRODUCT"
-    L(tc.outputs["Normal"], dot.inputs[0])
-    dot.inputs[1].default_value = tuple(up_l)
-    vt = tc
-    cosang = math_node("MULTIPLY", sep_o.outputs["Z"], v2=-1.0)          # cos(angle off axis)
-    up = dot.outputs["Value"]                                            # + above the horizon
-    # cutoff: full below -1.5 deg, ~6 % above +0.5 deg (sharp, slightly soft)
-    cut = N("ShaderNodeMapRange")
-    cut.inputs["From Min"].default_value = 0.009
-    cut.inputs["From Max"].default_value = -0.026
-    cut.inputs["To Min"].default_value = 0.06
-    cut.inputs["To Max"].default_value = 1.0
-    L(up, cut.inputs["Value"])
-    # hotspot a little below the horizon, wide flat spread sideways
-    hot_v = math_node("ABSOLUTE", math_node("ADD", up, v2=0.05))         # 0 at ~-3 deg
-    hot = math_node("POWER", math_node("MAXIMUM", math_node("SUBTRACT", v1=1.0, b=math_node("MULTIPLY", hot_v, v2=9.0)), v2=0.0), v2=2.0)
-    spread = math_node("POWER", math_node("MAXIMUM", cosang, v2=0.0), v2=6.0)   # ~+-30 deg wide
-    flood = math_node("POWER", math_node("MAXIMUM", cosang, v2=0.0), v2=1.5)    # near verge
-    beam = math_node("ADD", math_node("MULTIPLY", spread, b=math_node("ADD", math_node("MULTIPLY", hot, v2=1.6), v2=0.5)),
-                     math_node("MULTIPLY", flood, v2=0.12))
-    # faint lens mottling
-    nz = N("ShaderNodeTexNoise")
-    nz.inputs["Scale"].default_value = 14.0
-    nz.inputs["Detail"].default_value = 3.0
-    L(tc.outputs["Normal"], nz.inputs["Vector"])
-    mott = math_node("ADD", math_node("MULTIPLY", nz.outputs["Fac"], v2=0.22), v2=0.89)
-    strength = math_node("MULTIPLY", math_node("MULTIPLY", beam, cut.outputs[0]), mott)
-    # spread the same power over the wider cone: keep the road about as bright
-    L(math_node("MULTIPLY", strength, v2=float(os.environ.get("LMU_BEAM_GAIN", "1.6"))), em.inputs["Strength"])
-    em.inputs["Color"].default_value = (1.0, 0.97, 0.93, 1.0)            # LED, a touch warm off-axis
+    f = mth("MAXIMUM", dot(fwd), v2=0.05)
+    cx = N("ShaderNodeCombineXYZ")
+    L(mth("DIVIDE", dot(right), f), cx.inputs["X"])
+    L(mth("DIVIDE", dot(up), f), cx.inputs["Y"])
+    mp = N("ShaderNodeMapping")
+    mp.vector_type = "POINT"
+    mp.inputs["Scale"].default_value = (1.0 / (2 * GOBO_H), 1.0 / (GOBO_V1 - GOBO_V0), 1.0)
+    mp.inputs["Location"].default_value = (0.5, -GOBO_V0 / (GOBO_V1 - GOBO_V0), 0.0)
+    L(cx.outputs[0], mp.inputs["Vector"])
+    tex = N("ShaderNodeTexImage")
+    tex.image = _gobo_image()
+    tex.extension = "CLIP"
+    tex.interpolation = "Linear"
+    L(mp.outputs["Vector"], tex.inputs["Vector"])
+    tint = N("ShaderNodeMix")
+    tint.data_type = "RGBA"
+    tint.blend_type = "MULTIPLY"
+    tint.inputs["Factor"].default_value = 1.0
+    L(tex.outputs["Color"], tint.inputs["A"])
+    # LED cool white (~5800 K); LMU_BEAM_K=3000 for yellow endurance lamps
+    bb = N("ShaderNodeBlackbody")
+    bb.inputs[0].default_value = float(os.environ.get("LMU_BEAM_K", "5800"))
+    L(bb.outputs[0], tint.inputs["B"])
+    L(tint.outputs["Result"], em.inputs["Color"])
+    em.inputs["Strength"].default_value = cone_sr / max(1e-4, tex.image["flux_sr"]) \
+        * float(os.environ.get("LMU_BEAM_GAIN", "1.0"))
 
 
 def bake_car_lights(objs, series, frames):
@@ -2679,9 +2774,11 @@ def add_track_rubber(shot, car_paths, track_objs):
     rub = 1.0 - np.exp(-line / max(1e-6, ref) * 1.2)          # 0..1 rubber
     if os.environ.get("LMU_DEBUG_RUBBER"):
         print(f"rubber debug: cnt {cnt.sum():.0f} line max {line.max():.3f} ref {ref:.3f} rub>0.1 {(rub > 0.1).sum()}", flush=True)
-    r2 = max(2, int(2.5 / cell))
+    # marbles: rubber pellets thrown off the tyres pile up beside the line
+    # (from ~1 m to ~5 m off it), not on it - the cars sweep the line clean
+    r2 = max(2, int(3.0 / cell))
     wide = _box_blur(_box_blur(rub, r2), r2)
-    marbles = np.clip((wide - rub) * 3.0, 0, 1)                # just off the line
+    marbles = np.clip((wide * 1.6 - rub * 1.4) * 2.5, 0, 1)
     img = bpy.data.images.new("lmu_rubber", W, H, alpha=True, float_buffer=False)
     rgba = np.zeros((H, W, 4), dtype=np.float32)
     rgba[..., 0] = rub
@@ -2723,20 +2820,45 @@ def add_track_rubber(shot, car_paths, track_objs):
             L(mp.outputs["Vector"], tex.inputs["Vector"])
             sep = N("ShaderNodeSeparateColor")
             L(tex.outputs["Color"], sep.inputs["Color"])
-            # marbles: small dark pellets where the map says so
+            # marbles: separate dark rubber pellets (~1-2 cm), more of them
+            # where the map says, in patches (they gather in drifts)
             vor = N("ShaderNodeTexVoronoi")
-            vor.inputs["Scale"].default_value = 140.0
+            vor.inputs["Scale"].default_value = 70.0
             L(geo.outputs["Position"], vor.inputs["Vector"])
             pel = N("ShaderNodeMapRange")
-            pel.inputs["From Min"].default_value = 0.0
-            pel.inputs["From Max"].default_value = 0.18
+            pel.inputs["From Min"].default_value = 0.18
+            pel.inputs["From Max"].default_value = 0.36
             pel.inputs["To Min"].default_value = 1.0
             pel.inputs["To Max"].default_value = 0.0
             L(vor.outputs["Distance"], pel.inputs["Value"])
+            rnd = N("ShaderNodeSeparateColor")
+            L(vor.outputs["Color"], rnd.inputs["Color"])
+            pnz = N("ShaderNodeTexNoise")
+            pnz.inputs["Scale"].default_value = 0.7
+            pnz.inputs["Detail"].default_value = 3.0
+            L(geo.outputs["Position"], pnz.inputs["Vector"])
+            patch = N("ShaderNodeMapRange")
+            patch.inputs["From Min"].default_value = 0.35
+            patch.inputs["From Max"].default_value = 0.7
+            patch.inputs["To Min"].default_value = 0.25
+            patch.inputs["To Max"].default_value = 1.3
+            L(pnz.outputs["Fac"], patch.inputs["Value"])
+            dens = N("ShaderNodeMath")
+            dens.operation = "MULTIPLY"
+            L(sep.outputs["Green"], dens.inputs[0])
+            L(patch.outputs[0], dens.inputs[1])
+            dens2 = N("ShaderNodeMath")
+            dens2.operation = "MULTIPLY"
+            L(dens.outputs[0], dens2.inputs[0])
+            dens2.inputs[1].default_value = 0.8 * min(1.5, k)
+            has = N("ShaderNodeMath")
+            has.operation = "LESS_THAN"
+            L(rnd.outputs["Red"], has.inputs[0])
+            L(dens2.outputs[0], has.inputs[1])
             marb = N("ShaderNodeMath")
             marb.operation = "MULTIPLY"
             L(pel.outputs[0], marb.inputs[0])
-            L(sep.outputs["Green"], marb.inputs[1])
+            L(has.outputs[0], marb.inputs[1])
             dark = N("ShaderNodeMath")
             dark.operation = "MULTIPLY_ADD"
             L(sep.outputs["Red"], dark.inputs[0])
@@ -2827,45 +2949,81 @@ def _fx_material(kind):
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     info = nt.nodes.new("ShaderNodeObjectInfo")
     if kind == "dust":
-        vol = nt.nodes.new("ShaderNodeVolumePrincipled")
-        vol.inputs["Color"].default_value = (0.62, 0.53, 0.40, 1.0)     # dry gravel dust
-        vol.inputs["Anisotropy"].default_value = 0.35
-        # soft edge: denser in the middle of each puff (object-space sphere)
-        tc = nt.nodes.new("ShaderNodeTexCoord")
-        grad = nt.nodes.new("ShaderNodeTexGradient")
+        # Dry gravel dust: light tan, scatters forward, and broken up into
+        # billows and wisps by world-space turbulent noise, so overlapping puffs
+        # merge into one cloud instead of reading as separate round sprites.
+        N, L = nt.nodes.new, nt.links.new
+
+        def mth(op, a=None, b=None, v2=None):
+            m_ = N("ShaderNodeMath")
+            m_.operation = op
+            L(a, m_.inputs[0])
+            if b is not None:
+                L(b, m_.inputs[1])
+            elif v2 is not None:
+                m_.inputs[1].default_value = v2
+            return m_.outputs[0]
+
+        vol = N("ShaderNodeVolumePrincipled")
+        vol.inputs["Color"].default_value = (0.74, 0.65, 0.52, 1.0)
+        vol.inputs["Anisotropy"].default_value = 0.45
+        tc = N("ShaderNodeTexCoord")
+        geo = N("ShaderNodeNewGeometry")
+        # pattern drifts partly with the puff (not frozen to the world)
+        drift = N("ShaderNodeVectorMath")
+        drift.operation = "MULTIPLY_ADD"
+        L(info.outputs["Location"], drift.inputs[0])
+        drift.inputs[1].default_value = (-0.55, -0.55, -0.55)
+        L(geo.outputs["Position"], drift.inputs[2])
+        # domain warp -> swirly billows
+        warp = N("ShaderNodeTexNoise")
+        warp.inputs["Scale"].default_value = 0.55
+        warp.inputs["Detail"].default_value = 2.0
+        L(drift.outputs[0], warp.inputs["Vector"])
+        wv = N("ShaderNodeVectorMath")
+        wv.operation = "MULTIPLY_ADD"
+        L(warp.outputs["Color"], wv.inputs[0])
+        wv.inputs[1].default_value = (1.6, 1.6, 1.6)
+        L(drift.outputs[0], wv.inputs[2])
+        big = N("ShaderNodeTexNoise")
+        big.inputs["Scale"].default_value = 1.1
+        big.inputs["Detail"].default_value = 4.0
+        big.inputs["Roughness"].default_value = 0.62
+        L(wv.outputs[0], big.inputs["Vector"])
+        bill = N("ShaderNodeMapRange")
+        bill.interpolation_type = "SMOOTHSTEP"
+        bill.inputs["From Min"].default_value = 0.40
+        bill.inputs["From Max"].default_value = 0.72
+        L(big.outputs["Fac"], bill.inputs["Value"])
+        fine = N("ShaderNodeTexNoise")
+        fine.inputs["Scale"].default_value = 6.0
+        fine.inputs["Detail"].default_value = 3.0
+        L(wv.outputs[0], fine.inputs["Vector"])
+        wisp = N("ShaderNodeMapRange")
+        wisp.inputs["From Min"].default_value = 0.3
+        wisp.inputs["From Max"].default_value = 0.7
+        wisp.inputs["To Min"].default_value = 0.35
+        L(fine.outputs["Fac"], wisp.inputs["Value"])
+        # soft falloff from each puff's centre; the sphere mesh is a bit
+        # bigger than the falloff so its facets never show
+        grad = N("ShaderNodeTexGradient")
         grad.gradient_type = "QUADRATIC_SPHERE"
-        nz = nt.nodes.new("ShaderNodeTexNoise")
-        nz.inputs["Scale"].default_value = 2.5
-        nz.inputs["Detail"].default_value = 4.0
-        nt.links.new(tc.outputs["Object"], nz.inputs["Vector"])
-        m1 = nt.nodes.new("ShaderNodeMath")
-        m1.operation = "MULTIPLY"
-        nt.links.new(nz.outputs["Fac"], m1.inputs[0])
-        nt.links.new(info.outputs["Alpha"], m1.inputs[1])
-        nt.links.new(tc.outputs["Object"], grad.inputs["Vector"])
-        soft = nt.nodes.new("ShaderNodeMath")
-        soft.operation = "POWER"
-        soft.inputs[1].default_value = 1.5
-        nt.links.new(grad.outputs["Fac"], soft.inputs[0])
-        m2 = nt.nodes.new("ShaderNodeMath")
-        m2.operation = "MULTIPLY"
-        nt.links.new(m1.outputs[0], m2.inputs[0])
-        nt.links.new(soft.outputs[0], m2.inputs[1])
-        m3 = nt.nodes.new("ShaderNodeMath")
-        m3.operation = "MULTIPLY"
-        m3.inputs[1].default_value = float(os.environ.get("LMU_DUST_DENSITY", "2.2"))
-        nt.links.new(m2.outputs[0], m3.inputs[0])
-        nt.links.new(m3.outputs[0], vol.inputs["Density"])
-        nt.links.new(vol.outputs[0], out.inputs["Volume"])
+        L(tc.outputs["Object"], grad.inputs["Vector"])
+        soft = mth("POWER", grad.outputs["Fac"], v2=2.0)
+        d = mth("MULTIPLY", mth("MULTIPLY", soft, bill.outputs["Result"]), wisp.outputs["Result"])
+        d = mth("MULTIPLY", d, info.outputs["Alpha"])
+        d = mth("MULTIPLY", d, v2=float(os.environ.get("LMU_DUST_DENSITY", "6.0")))
+        L(d, vol.inputs["Density"])
+        L(vol.outputs[0], out.inputs["Volume"])
         return m
     if kind == "spark":
         em = nt.nodes.new("ShaderNodeEmission")
         bb = nt.nodes.new("ShaderNodeBlackbody")
-        bb.inputs[0].default_value = 1900.0             # hot steel / titanium skid
+        bb.inputs[0].default_value = 2300.0             # hot steel / titanium skid, white-hot core
         nt.links.new(bb.outputs[0], em.inputs["Color"])
         mul = nt.nodes.new("ShaderNodeMath")
         mul.operation = "MULTIPLY"
-        mul.inputs[1].default_value = 90.0
+        mul.inputs[1].default_value = float(os.environ.get("LMU_SPARK_GLOW", "700"))
         nt.links.new(info.outputs["Alpha"], mul.inputs[0])   # per-burst fade
         nt.links.new(mul.outputs[0], em.inputs["Strength"])
         nt.links.new(em.outputs[0], out.inputs["Surface"])
@@ -2943,12 +3101,12 @@ def _puffs(f0, tracks):
     sphere mesh), moved and scaled per frame, so each puff's density can
     fall off softly from its own centre. tracks: per puff a list of
     (centre, radius) per frame (None before it's born)."""
-    mesh = bpy.data.meshes.get("lmu_puff")
+    mesh = bpy.data.meshes.get("lmu_puff2")
     if mesh is None:
         import bmesh
         bm = bmesh.new()
-        bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1.0)
-        mesh = bpy.data.meshes.new("lmu_puff")
+        bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1.12)   # falloff ends at 1.0
+        mesh = bpy.data.meshes.new("lmu_puff2")
         bm.to_mesh(mesh)
         bm.free()
         mesh.materials.append(_fx_material("dust"))
@@ -2968,11 +3126,186 @@ def _puffs(f0, tracks):
         animate(ob, "scale", [[r for _, r in life]] * 3, fr)
         animate(ob, "hide_render", [[1.0, 0.0, 1.0]], np.array([fr[0] - 1, fr[0], fr[-1] + 1], dtype=np.float32),
                 interp="CONSTANT")
-        fade = [min(1.0, 4.0 * k / L) * (1.0 - k / L) ** 1.3 for k in range(L)]
+        # fades in fast, thins out as it spreads (same dust in a bigger volume)
+        r_0 = life[0][1]
+        fade = [min(1.0, (k + 1) / 3.0) * (1.0 - k / L) ** 1.4 * (r_0 / max(r_0, life[k][1])) ** 0.6 for k in range(L)]
         animate(ob, "color", [[1.0] * L] * 3 + [fade], fr)
         ob.rotation_euler = (float(np.random.uniform(0, 6.3)), float(np.random.uniform(0, 6.3)), float(np.random.uniform(0, 6.3)))
         n_obj += 1
     return n_obj
+
+_SMOKE_N = [0]
+
+
+def _smoke_dir():
+    """Per-render folder for dust smoke grids; folders of renders that
+    aren't running any more are cleared out."""
+    base = os.path.expanduser("~/.cache/lmu-replay-studio/dust")
+    os.makedirs(base, exist_ok=True)
+    for d in os.listdir(base):
+        try:
+            pid = int(d)
+        except ValueError:
+            continue
+        if pid != os.getpid() and not os.path.exists(f"/proc/{pid}"):
+            import shutil
+            shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+    d = os.path.join(base, str(os.getpid()))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _smoke_material():
+    m = bpy.data.materials.get("lmu_fx_smoke")
+    if m:
+        return m
+    m = bpy.data.materials.new("lmu_fx_smoke")
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes.new, nt.links.new
+    out = N("ShaderNodeOutputMaterial")
+    vol = N("ShaderNodeVolumePrincipled")                 # reads the grid's "density"
+    vol.inputs["Color"].default_value = (0.70, 0.60, 0.46, 1.0)   # tan gravel dust
+    vol.inputs["Anisotropy"].default_value = 0.3
+    # gentle fine detail on top of the simulated billows (no hard thresholds)
+    geo = N("ShaderNodeNewGeometry")
+    nz = N("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 1.3
+    nz.inputs["Detail"].default_value = 6.0
+    nz.inputs["Roughness"].default_value = 0.62
+    nz.inputs["Distortion"].default_value = 0.6
+    L(geo.outputs["Position"], nz.inputs["Vector"])
+    mr = N("ShaderNodeMapRange")
+    mr.interpolation_type = "SMOOTHSTEP"
+    mr.inputs["From Min"].default_value = 0.32
+    mr.inputs["From Max"].default_value = 0.68
+    mr.inputs["To Min"].default_value = 0.12
+    mr.inputs["To Max"].default_value = 1.7
+    L(nz.outputs["Fac"], mr.inputs["Value"])
+    mul = N("ShaderNodeMath")
+    mul.operation = "MULTIPLY"
+    L(mr.outputs[0], mul.inputs[0])
+    mul.inputs[1].default_value = float(os.environ.get("LMU_DUST_DENSITY", "6.0"))
+    L(mul.outputs[0], vol.inputs["Density"])
+    L(vol.outputs[0], out.inputs["Volume"])
+    return m
+
+
+def _smoke_cloud(f0, tracks, seed=0):
+    """Dust as one smoke volume instead of separate puffs: every puff track
+    is split into a handful of small particles that drift apart, and each
+    frame they're splatted as soft gaussians into a density grid (mass kept,
+    so the cloud thins as it spreads). The grids are written as an OpenVDB
+    sequence and loaded as a Volume object - it renders like coloured smoke.
+    tracks: per puff a list of (centre, radius) per frame (None before born).
+    Returns the Volume object, or None if OpenVDB isn't there."""
+    try:
+        import openvdb as vdb
+    except Exception:  # noqa: BLE001
+        return None
+    rng = np.random.default_rng(1000 + seed)
+    parts = []                     # (frame offsets k, centres (L,3), sigma (L,), mass (L,))
+    for tr in tracks:
+        born = next((k for k, x in enumerate(tr) if x is not None), None)
+        if born is None:
+            continue
+        life = [x for x in tr[born:] if x is not None]
+        L = len(life)
+        if L < 2:
+            continue
+        C = np.array([tuple(c) for c, _ in life], dtype=np.float32)
+        R = np.array([r for _, r in life], dtype=np.float32)
+        t = np.arange(L, dtype=np.float32)
+        fade = np.minimum(1.0, (t + 1) / 3.0) * (1.0 - t / L) ** 1.3
+        for _ in range(8):
+            # each sub-particle wanders off the puff centre by up to ~0.7 r,
+            # along a smooth random path (billows, not a sphere)
+            ph = rng.uniform(0, 6.3, 3)
+            fr = rng.uniform(0.4, 1.1, 3)
+            off = np.stack([np.sin(t / L * fr[i] * 6.3 + ph[i]) for i in range(3)], 1) * rng.uniform(0.3, 0.7)
+            off[:, 2] = np.abs(off[:, 2]) * 0.8
+            Ck = C + off * R[:, None]
+            sig = R * float(rng.uniform(0.22, 0.45))
+            mass = fade * (R[0] / R) ** 1.6 / 8.0 * float(rng.uniform(0.5, 1.5))
+            parts.append((born, Ck, sig, mass))
+    if not parts:
+        return None
+    allc = np.concatenate([p[1] for p in parts])
+    smax = max(float(p[2].max()) for p in parts)
+    lo = allc.min(0) - 2.4 * smax
+    hi = allc.max(0) + 2.4 * smax
+    ext = hi - lo
+    vs = max(0.1, float((ext[0] * ext[1] * ext[2] / 2.5e6) ** (1 / 3)))
+    dims = np.maximum(1, np.ceil(ext / vs).astype(int))
+    n_fr = max(p[0] + len(p[1]) for p in parts)
+    d = os.path.join(_smoke_dir(), f"c{_SMOKE_N[0]:03d}")
+    _SMOKE_N[0] += 1
+    os.makedirs(d, exist_ok=True)
+    kern = {}
+    for k in range(n_fr):
+        grid = np.zeros(tuple(dims), dtype=np.float32)
+        for born, Ck, sig, mass in parts:
+            j = k - born
+            if j < 0 or j >= len(Ck) or mass[j] <= 1e-4:
+                continue
+            sv = sig[j] / vs
+            rad = int(math.ceil(2.2 * sv))
+            key = (rad, round(float(sv), 1))
+            g_ = kern.get(key)
+            if g_ is None:
+                ax = np.arange(-rad, rad + 1, dtype=np.float32)
+                g1 = np.exp(-0.5 * (ax / max(0.5, sv)) ** 2)
+                g_ = g1[:, None, None] * g1[None, :, None] * g1[None, None, :]
+                kern[key] = g_
+            c = ((Ck[j] - lo) / vs).astype(int)
+            a0 = c - rad
+            a1 = c + rad + 1
+            s0 = np.maximum(0, -a0)
+            s1 = (2 * rad + 1) - np.maximum(0, a1 - dims)
+            a0 = np.maximum(a0, 0)
+            a1 = np.minimum(a1, dims)
+            if (a1 <= a0).any():
+                continue
+            grid[a0[0]:a1[0], a0[1]:a1[1], a0[2]:a1[2]] += mass[j] * g_[s0[0]:s1[0], s0[1]:s1[1], s0[2]:s1[2]]
+        fg = vdb.FloatGrid()
+        fg.copyFromArray(grid, tolerance=2e-3)
+        fg.name = "density"
+        fg.transform = vdb.createLinearTransform(matrix=[[vs, 0, 0, 0], [0, vs, 0, 0], [0, 0, vs, 0],
+                                                         [float(lo[0]), float(lo[1]), float(lo[2]), 1]])
+        vdb.write(os.path.join(d, f"dust_{k + 1:04d}.vdb"), grids=[fg])
+    vol = bpy.data.volumes.new(f"fx_smoke_{f0}")
+    vol.filepath = os.path.join(d, "dust_0001.vdb")
+    vol.is_sequence = True
+    vol.frame_duration = n_fr
+    vol.frame_start = f0
+    vol.sequence_mode = "CLIP"
+    vol.materials.append(_smoke_material())
+    ob = bpy.data.objects.new(f"fx_smoke_{f0}", vol)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def dust_trail(rng, c0, v_car, side, fps):
+    """Path of one dust puff kicked up at c0 by a car going v_car: it's
+    thrown back and out a little, slows fast in the air, spreads and grows,
+    and stays low (the bottom of the puff rides on the ground)."""
+    dt = 1.0 / fps
+    ground = c0.z - 0.3
+    v = v_car * float(rng.uniform(0.05, 0.3)) + side * float(rng.normal(0, 1.6)) \
+        + Vector((0, 0, float(rng.uniform(0.2, 1.0))))
+    life = int(fps * float(rng.uniform(1.4, 3.0)))
+    r0, r1 = float(rng.uniform(0.15, 0.35)), float(rng.uniform(1.4, 3.0))
+    p = c0.copy()
+    tr = []
+    for kf in range(life):
+        v = v * math.exp(-dt / 0.35) + Vector((0, 0, 0.15)) * dt
+        p = p + v * dt
+        r_ = r0 + (r1 - r0) * (1 - math.exp(-kf / (0.5 * fps)))
+        p.z = max(p.z, ground + 0.4 * r_)
+        tr.append((p.copy(), r_))
+    return tr
+
 
 def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     """Sparks and kerb debris like real GT racing footage: a short burst of
@@ -2993,7 +3326,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     n_sp = n_db = 0
     g = Vector((0.0, 0.0, -9.81))
 
-    def fly(p, v, life, ground, bounce, v_ref=None):
+    def fly(p, v, life, ground, bounce, v_ref=None, blur=1.0 / 120.0, min_len=0.015):
         """Ballistic particle with drag and a bounce; each frame a short streak
         of its motion relative to the car (the camera follows the car, so
         that's the blur a ~1/120 s shutter shows)."""
@@ -3007,9 +3340,9 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     p.z = ground
                     v = Vector((v.x * 0.6, v.y * 0.6, -v.z * bounce))
             rel = v - v_ref
-            tail = p - rel * (1.0 / 120.0)
-            if (p - tail).length < 0.015:
-                tail = p - (rel.normalized() if rel.length > 1e-6 else Vector((0, 0, 1))) * 0.015
+            tail = p - rel * blur
+            if (p - tail).length < min_len:
+                tail = p - (rel.normalized() if rel.length > 1e-6 else Vector((0, 0, 1))) * min_len
             tr.append((p.copy(), tail))
         return tr
 
@@ -3059,9 +3392,10 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     o = Vector(tuple(P[j])) + spot + side * float(rng.uniform(-0.6, 0.6)) + Vector((0, 0, 0.04))
                     v = v_car * float(rng.uniform(0.55, 0.85)) - fwd * float(rng.uniform(0.0, 4.0)) \
                         + side * float(rng.normal(0.0, 2.2)) + Vector((0.0, 0.0, float(rng.uniform(0.3, 2.8))))
-                    life = int(fps * float(rng.uniform(0.18, 0.45)))
-                    tracks.append([None] * k0 + fly(o, v, max(2, life), ground, 0.35, v_car))
-                _burst("spark", i + 1, tracks, fps, 0.012)
+                    life = int(fps * float(rng.uniform(0.12, 0.32)))
+                    # sparks read as tiny, very bright dots with short trails
+                    tracks.append([None] * k0 + fly(o, v, max(2, life), ground, 0.35, v_car, 1.0 / 450.0, 0.006))
+                _burst("spark", i + 1, tracks, fps, 0.005)
                 n_sp += 1
                 if n_sp > 150:
                     break
@@ -3128,7 +3462,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     for r, f in ((0.95, 1.35), (-0.95, 1.35), (0.95, -1.3), (-0.95, -1.3)):
                         if on_kerb(ggrid, P[i, 0] + sx * r + fx * f, P[i, 1] + sy * r + fy * f):
                             on.append((r, f))
-                if on and i % 2 == 0:
+                if on:
                     if g_start is None:
                         g_start = i
                     fwd = Vector((vel[i, 0], vel[i, 1], 0.0)) / (speed[i] + 1e-6)
@@ -3136,21 +3470,12 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     for r, f in on:
                         for _ in range(int(1 + 2 * kdu * min(1.5, speed[i] / 25.0))):
                             c0 = Vector(tuple(P[i])) + side * r + fwd * f + Vector((0, 0, 0.3))
-                            v = Vector(tuple(vel[i])) * float(rng.uniform(0.05, 0.25)) \
-                                + side * float(rng.normal(0, 1.2)) + Vector((0, 0, float(rng.uniform(0.4, 1.6))))
-                            life = int(fps * float(rng.uniform(1.0, 2.2)))
-                            r0, r1 = float(rng.uniform(0.25, 0.45)), float(rng.uniform(1.2, 2.4))
-                            tr = [None] * (i - g_start)
-                            p = c0.copy()
-                            for kf in range(life):
-                                v = v * math.exp(-dt / 0.45) + Vector((0, 0, 0.25)) * dt   # drag, slow rise
-                                p = p + v * dt
-                                r_ = r0 + (r1 - r0) * (1 - math.exp(-kf / (0.35 * fps)))
-                                tr.append((p.copy(), r_))
-                            group.append(tr)
+                            group.append([None] * (i - g_start)
+                                         + dust_trail(rng, c0, Vector(tuple(vel[i])), side * (1 if r > 0 else -1), fps))
                 end = (not on) or i == len(P) - 1 or (g_start is not None and i - g_start > fps)
                 if group and end:
-                    _puffs(g_start + 1, group)
+                    if os.environ.get("LMU_DUST_SMOKE", "1") == "0" or _smoke_cloud(g_start + 1, group, n_du) is None:
+                        _puffs(g_start + 1, group)
                     n_du += 1
                     if n_du > 40:
                         break
