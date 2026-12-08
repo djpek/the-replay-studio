@@ -2450,6 +2450,64 @@ def car_min_cam_dist(car, shot):
         return 0.0
 
 
+DECAL_LAYERS = ("advert", "banner", "marker", "decal", "logo", "spons", "sticker", "_details",
+                "sign", "_tag", "billboard", "graffiti")
+
+
+def lift_decals(objs):
+    """Track decal layers (adverts, banners, distance markers on barriers and
+    walls) lie exactly on the surface under them; the game draws them with a
+    depth offset. Coplanar in Cycles / EEVEE they flicker or vanish: move
+    their vertices 6 mm out along the normals (each mesh once)."""
+    done, n = set(), 0
+    for o in objs:
+        if o.type != "MESH" or o.data.name in done:
+            continue
+        slots = [sl.material.name.lower() if sl.material else "" for sl in o.material_slots]
+        dec = [any(k in nm for k in DECAL_LAYERS) and "puddle" not in nm for nm in slots]
+        if not any(dec):
+            continue
+        me = o.data
+        done.add(me.name)
+        nv = len(me.vertices)
+        if nv == 0:
+            continue
+        co = np.empty(nv * 3, dtype=np.float32)
+        nr = np.empty(nv * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        me.vertices.foreach_get("normal", nr)
+        if all(dec):
+            mask = np.ones(nv, dtype=bool)
+        else:
+            # mixed object: only the decal faces' own vertices (not ones
+            # shared with the barrier under them)
+            mi = np.empty(len(me.polygons), dtype=np.int32)
+            me.polygons.foreach_get("material_index", mi)
+            ls = np.empty(len(me.polygons), dtype=np.int32)
+            me.polygons.foreach_get("loop_start", ls)
+            lt = np.empty(len(me.polygons), dtype=np.int32)
+            me.polygons.foreach_get("loop_total", lt)
+            lv = np.empty(len(me.loops), dtype=np.int32)
+            me.loops.foreach_get("vertex_index", lv)
+            pd = np.array([dec[i] if 0 <= i < len(dec) else False for i in mi])
+            loop_poly = np.repeat(np.arange(len(mi)), lt)
+            on_dec = np.zeros(nv, dtype=bool)
+            on_other = np.zeros(nv, dtype=bool)
+            on_dec[lv[pd[loop_poly]]] = True
+            on_other[lv[~pd[loop_poly]]] = True
+            mask = on_dec & ~on_other
+            if not mask.any():
+                continue
+        sc = max(1e-6, (abs(o.matrix_world.to_scale().x) + abs(o.matrix_world.to_scale().z)) / 2)
+        co = co.reshape(-1, 3)
+        co[mask] += nr.reshape(-1, 3)[mask] * (0.006 / sc)
+        me.vertices.foreach_set("co", co.ravel())
+        me.update()
+        n += 1
+    if n:
+        print(f"decal layers lifted off their surfaces: {n} meshes", flush=True)
+
+
 def build(shot):
     scene = bpy.context.scene
     for o in list(bpy.data.objects):
@@ -2495,6 +2553,7 @@ def build(shot):
         objs = [o for o in bpy.data.objects if o not in before]
         generated_track_materials(objs)
     track_objs = list(objs)
+    lift_decals(track_objs)
     LIGHTS.clear()
     LIGHTS.update(shot.get("lights") or {})
     SHOT_CARS[:] = shot.get("cars") or []

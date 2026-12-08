@@ -135,6 +135,10 @@ pub struct Shake {
     /// VR-style: the head turns to look into corners before the car does
     #[serde(default = "look_default")]
     pub look: f32,
+    /// how the speed buzz grows with speed: 0 = the same at any speed,
+    /// 1 = linear, 2 = with the square (the old fixed curve); equal at ~200 km/h
+    #[serde(default = "speed_curve_default")]
+    pub speed_curve: f32,
     /// extra buzz while a tyre is on a kerb (camera), multiplier
     #[serde(default = "look_default")]
     pub kerb: f32,
@@ -149,6 +153,10 @@ pub struct Shake {
 
 fn look_default() -> f32 {
     1.0
+}
+
+fn speed_curve_default() -> f32 {
+    2.0
 }
 
 /// Kerb triangles on the ground plane (x, z), in 2 m cells.
@@ -205,7 +213,7 @@ pub fn tyres_on_kerb(replay: &vcr::Replay, id: u8, t: f32) -> usize {
 
 impl Default for Shake {
     fn default() -> Self {
-        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0, kerb: 1.0, kerb_sound: 1.0, kerb_speed: 1.0 }
+        Self { amp: 1.0, freq: 14.0, head: 1.0, look: 1.0, speed_curve: 2.0, kerb: 1.0, kerb_sound: 1.0, kerb_speed: 1.0 }
     }
 }
 
@@ -485,7 +493,7 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
         } else {
             1.2
         };
-        let s = (speed / 55.0).powi(2).min(3.0) * k * set.amp;
+        let s = (speed / 55.0).clamp(0.02, 3.0).powf(set.speed_curve).min(3.0) * k * set.amp;
         let f = set.freq.max(0.5);
         let w = |m: [f32; 3], ph: f32| -> f32 {
             (t * f * m[0] * std::f32::consts::TAU + ph).sin() * 0.55

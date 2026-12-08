@@ -209,6 +209,7 @@ fn main() {
                 anim::rig_models,
                 apply_liveries,
                 fix_track_materials,
+                lift_decals,
                 fix_car_materials,
                 animate_parts,
                 camera_control,
@@ -856,6 +857,62 @@ impl LmuAssets {
 /// track meshes actually use, judging by their textures: empty (all-zero)
 /// textures become plain grass, textures with lots of transparency become
 /// cut-out (foliage, fences) or blended (marbles, decals).
+/// Track decal layers (adverts, banners, distance markers on barriers and
+/// walls) sit exactly on the surface under them; the game draws them with a
+/// depth offset. Without one they fight the barrier for every pixel: flicker,
+/// or missing. Push their vertices a few mm out along the normals, once.
+pub const DECAL_LAYERS: [&str; 12] = [
+    "advert", "banner", "marker", "decal", "logo", "spons", "sticker", "_details", "sign", "_tag",
+    "billboard", "graffiti",
+];
+
+fn lift_decals(
+    roots: Query<Entity, With<TrackRoot>>,
+    children: Query<&Children>,
+    q: Query<(&Mesh3d, Option<&bevy::gltf::GltfMaterialName>)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut done: Local<std::collections::HashSet<AssetId<Mesh>>>,
+    mut frames: Local<u32>,
+) {
+    *frames += 1;
+    if roots.is_empty() || *frames % 20 != 0 {
+        return;
+    }
+    let mut n = 0;
+    for root in &roots {
+        for e in children.iter_descendants(root) {
+            let Ok((m, name)) = q.get(e) else { continue };
+            let lower = name.map(|n| n.0.to_lowercase()).unwrap_or_default();
+            if !DECAL_LAYERS.iter().any(|k| lower.contains(k)) || lower.contains("puddle") {
+                continue;
+            }
+            let id = m.0.id();
+            if done.contains(&id) {
+                continue;
+            }
+            let Some(mesh) = meshes.get_mut(&m.0) else { continue };
+            done.insert(id);
+            let normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+                Some(bevy::render::mesh::VertexAttributeValues::Float32x3(nv)) => nv.clone(),
+                _ => continue,
+            };
+            if let Some(bevy::render::mesh::VertexAttributeValues::Float32x3(pos)) =
+                mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+            {
+                for (p, nn) in pos.iter_mut().zip(normals.iter()) {
+                    for k in 0..3 {
+                        p[k] += nn[k] * 0.006;
+                    }
+                }
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        info!("decal layers lifted off their surfaces: {n} meshes");
+    }
+}
+
 fn fix_track_materials(
     roots: Query<Entity, (With<TrackRoot>, Without<NativeTrack>)>,
     children: Query<&Children>,
@@ -3988,6 +4045,12 @@ fn shake_ui(
                 ui.end_row();
                 ui.label("Frequency");
                 ui.add(egui::Slider::new(&mut s.freq, 1.0..=40.0).step_by(0.5).suffix(" Hz"));
+                ui.end_row();
+                ui.label("Speed curve").on_hover_text(
+                    "How the buzz (wind / road at speed) grows with speed: 0 = the same at any speed, \
+                     1 = linear, 2 = with the square (default). Equal at ~200 km/h.",
+                );
+                ui.add(egui::Slider::new(&mut s.speed_curve, 0.0..=4.0).step_by(0.05));
                 ui.end_row();
                 ui.label("Head movement");
                 ui.add(egui::Slider::new(&mut s.head, 0.0..=5.0).step_by(0.05).suffix("×"));
