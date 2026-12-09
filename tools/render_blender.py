@@ -3216,7 +3216,7 @@ def _fx_material(kind):
         nt.links.new(bb.outputs[0], em.inputs["Color"])
         mul = nt.nodes.new("ShaderNodeMath")
         mul.operation = "MULTIPLY"
-        mul.inputs[1].default_value = float(os.environ.get("LMU_SPARK_GLOW", "350"))
+        mul.inputs[1].default_value = float(os.environ.get("LMU_SPARK_GLOW", "110"))
         nt.links.new(info.outputs["Alpha"], mul.inputs[0])   # per-burst fade
         # bright head fading along the streak (what the shutter smears)
         tcs = nt.nodes.new("ShaderNodeTexCoord")
@@ -3539,6 +3539,9 @@ def dust_trail(rng, c0, v_car, side, fps):
     return tr
 
 
+FX_EVENTS = []      # (kind, frame, car index) - logged for finding test windows
+
+
 def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     """Sparks and kerb debris like real GT racing footage: a short burst of
     glowing streaks from under the splitter / diffuser when a car bottoms out
@@ -3630,35 +3633,57 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
             thr = 13.0                 # telemetry: ~0.85 g sudden compression
         last = -1e9
         if ks > 0:
-            for i in range(2, len(P) - 2):
+            # longitudinal acceleration: braking pitches the nose down (splitter
+            # hits), otherwise it's the plank under the middle / rear
+            along = np.gradient(speed) * fps
+            i = 2
+            while i < len(P) - 2:
                 # bottoming out: the body is pushed UP hard (compression), at speed
-                if not near[i] or speed[i] < 30.0 or hp[i] < thr or i - last < 1.5 * fps:
+                if not near[i] or speed[i] < 30.0 or hp[i] < thr or i - last < 1.0 * fps:
+                    i += 1
                     continue
-                if hp[i] < hp[i - 1] or hp[i] < hp[i + 1] or rng.random() > 0.6 * min(1.0, ks):
+                if rng.random() > 0.8 * min(1.0, ks):
+                    i += int(0.3 * fps)
                     continue
-                last = i
-                strength = min(2.5, (hp[i] - thr * 0.7) / 8.0) * max(1.0, ks)
+                # the contact lasts as long as the body stays compressed
+                a_ = i
+                while a_ > 1 and hp[a_ - 1] > thr * 0.5:
+                    a_ -= 1
+                b_ = i
+                while b_ < len(P) - 2 and hp[b_ + 1] > thr * 0.5 and b_ - a_ < int(0.4 * fps):
+                    b_ += 1
+                last = b_
                 fwd = Vector((vel[i, 0], vel[i, 1], 0.0)).normalized()
                 side = Vector((fwd.y, -fwd.x, 0.0))
-                v_car = Vector(tuple(vel[i]))
-                ground = float(P[i, 2]) + 0.01
-                spot = fwd * (1.8 if rng.random() < 0.6 else -1.9)     # splitter or diffuser
+                nose = along[i] < -8.0
+                # a tyre on a kerb lifts that side: the other side of the floor scrapes
+                kside = 0.0
+                if grid:
+                    for r in (0.95, -0.95):
+                        if on_kerb(grid, P[i, 0] + side.x * r, P[i, 1] + side.y * r):
+                            kside -= r
                 tracks = []
-                for _ in range(int(25 + 45 * strength)):
-                    k0 = int(rng.integers(0, 3))
-                    j = min(len(P) - 1, i + k0)
-                    o = Vector(tuple(P[j])) + spot + side * float(rng.uniform(-0.6, 0.6)) + Vector((0, 0, 0.04))
-                    # thrown up and back off the skid, tiny so the air slows them
-                    # fast; they burn out in the air (real footage: hardly any land)
-                    v = v_car * float(rng.uniform(0.6, 0.9)) - fwd * float(rng.uniform(0.0, 3.0)) \
-                        + side * float(rng.normal(0.0, 2.5)) + Vector((0.0, 0.0, float(rng.uniform(1.5, 5.5))))
-                    life = int(fps * float(rng.uniform(0.12, 0.3)))
-                    # sparks read as tiny, very bright dots with short trails
-                    tracks.append([None] * k0 + fly(o, v, max(2, life), ground, 0.35, v_car, 1.0 / 100.0, 0.02,
-                                                    tau=0.18, grav=0.6, burn=True, turb=110.0,
-                                                    car=(Vector(tuple(P[j])), v_car, fwd, side)))
-                _burst("spark", i + 1, tracks, fps, 0.005)
-                n_sp += 1
+                peak = float(hp[a_:b_ + 1].max())
+                for k in range(a_, b_ + 1):
+                    v_car = Vector(tuple(vel[k]))
+                    ground = float(P[k, 2]) + 0.01
+                    amount = max(0.0, (hp[k] - thr * 0.5) / max(1e-3, peak - thr * 0.5))
+                    for _ in range(int((10 + 28 * min(2.5, (peak - thr * 0.7) / 8.0)) * amount * max(1.0, ks))):
+                        along_car = float(rng.uniform(1.6, 2.0)) if nose else float(rng.uniform(-1.7, 0.3))
+                        across = float(np.clip(rng.normal(kside * 0.6, 0.35), -0.9, 0.9))
+                        o = Vector(tuple(P[k])) + fwd * along_car + side * across + Vector((0, 0, 0.03))
+                        # off the skid block: back along the road, a little up and out
+                        v = v_car * float(rng.uniform(0.6, 0.9)) - fwd * float(rng.uniform(0.0, 3.0)) \
+                            + side * float(rng.normal(across * 1.5, 2.0)) + Vector((0.0, 0.0, float(rng.uniform(1.0, 4.5))))
+                        life = int(fps * float(rng.uniform(0.12, 0.3)))
+                        tracks.append([None] * (k - a_) + fly(o, v, max(2, life), ground, 0.35, v_car, 1.0 / 100.0, 0.02,
+                                                              tau=0.18, grav=0.6, burn=True, turb=110.0,
+                                                              car=(Vector(tuple(P[k])), v_car, fwd, side)))
+                if tracks:
+                    _burst("spark", a_ + 1, tracks, fps, 0.004)
+                    FX_EVENTS.append(("spark", a_ + 1, c))
+                    n_sp += 1
+                i = b_ + 1
                 if n_sp > 150:
                     break
         if kd > 0 and grid:
@@ -3695,6 +3720,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                         + Vector((0.0, 0.0, float(rng.uniform(0.8, 3.5))))
                     tracks.append(fly(o, v, int(fps * float(rng.uniform(0.3, 0.6))), ground, 0.2, v_car))
                 _burst("debris", i + 1, tracks, fps, 0.018)
+                FX_EVENTS.append(("debris", i + 1, c))
                 n_db += 1
                 if n_db > 250:
                     break
@@ -3741,6 +3767,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     cbox = [(Vector(tuple(P[min(len(P) - 1, g_start + k)])),
                              Vector((vel[min(len(P) - 1, g_start + k), 0], vel[min(len(P) - 1, g_start + k), 1], 0.0)).normalized())
                             for k in range(int(fps * 4))]
+                    FX_EVENTS.append(("dust", g_start + 1, c))
                     if os.environ.get("LMU_DUST_SMOKE", "1") == "0" or _smoke_cloud(g_start + 1, group, n_du, cbox) is None:
                         _puffs(g_start + 1, group)
                     n_du += 1
@@ -3784,10 +3811,15 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                                           car=(Vector(tuple(P[i])), Vector(tuple(vel[i])), fwd, side)))
                 if tracks:
                     _burst("rubber", i + 1, tracks, fps, 0.014)
+                    FX_EVENTS.append(("rubber", i + 1, c))
                     n_rb += 1
                 if n_rb > 200:
                     break
     print(f"rubber bits: {n_rb} flicks (x{kr:.2f})", flush=True)
+    try:
+        json.dump(FX_EVENTS, open(os.path.join(shot.get("out_dir", "."), "fx_events.json"), "w"))
+    except Exception:  # noqa: BLE001
+        pass
     print(f"car fx: {n_sp} spark bursts, {n_db} kerb debris flicks (x{ks:.2f} / x{kd:.2f}), "
           f"{sum(len(v) for v in grid.values())} kerb cells", flush=True)
 
