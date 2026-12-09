@@ -543,7 +543,9 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
             let n = view.to_lowercase();
             let kv = if n.contains("bumper") || n.contains("wing") || n.contains("splitter") { 1.6 } else { 1.0 };
             let sp = (speed / 45.0).clamp(0.05, 2.0).powf(set.kerb_speed);
-            let a = set.kerb * sp * (on as f32 / 2.0).min(1.0) * kv;
+            // x4: at 1x a COTA onboard export shook only ~1 px more on kerbs than off them
+            // (0.07 vs 0.045 deg per frame) - invisible; real onboards shudder hard
+            let a = 4.0 * set.kerb * sp * (on as f32 / 2.0).min(1.0) * kv;
             // the kerb's ridges: a fresh random kick every ~1/60 s
             let h = |s: f32| -> f32 { (((t * 60.0).floor() * 12.9898 + s * 78.233).sin() * 43758.547).fract() * 2.0 - 1.0 };
             pos += Vec3::new(h(1.0) * 0.3, h(2.0), h(3.0) * 0.2) * 0.006 * a;
