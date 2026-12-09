@@ -353,7 +353,7 @@ impl Default for ExportSettings {
                 .ok()
                 .and_then(|v| MIRROR_KEYS.iter().position(|k| k.eq_ignore_ascii_case(&v)))
                 .unwrap_or(1) as u8,
-            aperture_fstop: 4.0,
+            aperture_fstop: std::env::var("LMU_APERTURE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(4.0),
             autofocus: true,
             focus_distance: 30.0,
             exposure: 0.0,

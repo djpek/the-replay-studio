@@ -311,7 +311,7 @@ pub fn apply_conditions(
             }
             // the session's actual time of day (the replay's settings block holds
             // the race's start, which other sessions of the event don't share)
-            if let Some((h, at)) = tod {
+            if let Some((h, at)) = tod.filter(|_| std::env::var("LMU_HOUR").is_err()) {
                 cond.hour = (h - (at - l.replay.start_time) * cond.time_scale / 3600.0).rem_euclid(24.0);
                 cond.source.push_str(", LMU telemetry time");
             }
