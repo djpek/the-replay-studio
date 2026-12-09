@@ -3518,10 +3518,76 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None):
     return ob
 
 
-def dust_trail(rng, c0, v_car, side, fps):
+_WAKE = [None]   # wind tunnel result (FluidX3D, 720S GT3, moving road): mean air + gustiness round a car
+
+
+def _wake():
+    """The car's wake from the wind tunnel: mean air velocity relative to the
+    car and its rms gustiness on a 35 mm grid (tunnel frame: x across, y back
+    along the car - front at -y, air moving +y at 45 m/s - z up from the road).
+    LMU_WAKE = folder with field.json / u_mean.npy / u_rms.npy, or 0 for off."""
+    if _WAKE[0] is None:
+        _WAKE[0] = False
+        d = os.environ.get("LMU_WAKE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs",
+                                                    "windtunnel", "fx3d_data"))
+        try:
+            if d != "0":
+                j = json.load(open(os.path.join(d, "field.json")))
+                u = np.load(os.path.join(d, "u_mean.npy")).astype(np.float16)
+                r = np.load(os.path.join(d, "u_rms.npy")).astype(np.float16)
+                _WAKE[0] = (np.array(j["origin_m"], dtype=np.float64), float(j["spacing_m"]), u, r, float(j["speed_m_s"]))
+                print(f"wake: wind tunnel field {u.shape[2]}x{u.shape[1]}x{u.shape[0]} from {d}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"wake: none ({e})", flush=True)
+    return _WAKE[0]
+
+
+def _car_pose(car, t):
+    """(centre, velocity, fwd, side) of a car t s after launch: from its real
+    path when the car tuple carries one ((P, V, i0, fps) as 5th item), else
+    a straight line at the launch velocity."""
+    if len(car) > 4 and car[4] is not None:
+        P, V, i0, fps = car[4]
+        k = min(len(P) - 1, max(0, int(round(i0 + t * fps))))
+        cv = Vector(tuple(V[k]))
+        h = Vector((cv.x, cv.y, 0.0))
+        cf = h.normalized() if h.length > 0.5 else car[2]
+        return Vector(tuple(P[k])), cv, cf, Vector((cf.y, -cf.x, 0.0))
+    c0, cv, cf, cs = car[:4]
+    return c0 + cv * t, cv, cf, cs
+
+
+def air_at(p, car, t):
+    """Air velocity (world, m/s) and gustiness (rms m/s) at p, t s after
+    launch, from the wind tunnel wake of a car going car's speed (scaled from
+    the 45 m/s run). Still air (and no gusts) outside the tunnel box."""
+    w = _wake()
+    if not w or car is None:
+        return None, 0.0
+    o, h, u, r, U = w
+    cc, cv, cf, cs = _car_pose(car, t)
+    d = p - cc
+    tx, ty, tz = d.dot(cs), -d.dot(cf), p.z - cc.z
+    i, j, k = int((tx - o[0]) / h + 0.5), int((ty - o[1]) / h + 0.5), int((tz - o[2]) / h + 0.5)
+    if i < 0 or j < 0 or k < 0 or k >= u.shape[0] or j >= u.shape[1] or i >= u.shape[2]:
+        return Vector((0.0, 0.0, 0.0)), 0.0
+    hv = Vector((cv.x, cv.y, 0.0))
+    s = hv.length / U
+    a = u[k, j, i].astype(np.float64)
+    if a[0] == 0.0 and a[1] == 0.0 and a[2] == 0.0:      # inside the car's body
+        return hv.copy(), 0.0
+    # fade to still air over the last metre to the box's sides, top and ends
+    m = min(i, u.shape[2] - 1 - i, j, u.shape[1] - 1 - j, u.shape[0] - 1 - k) * h
+    f = min(1.0, m / 1.0)
+    return (cs * (a[0] * s) - cf * (a[1] * s) + Vector((0.0, 0.0, a[2] * s)) + hv) * f, float(r[k, j, i]) * s * f
+
+
+def dust_trail(rng, c0, v_car, side, fps, car=None):
     """Path of one dust puff kicked up at c0 by a car going v_car: it's
     thrown back and out a little, slows fast in the air, spreads and grows,
-    and stays low (the bottom of the puff rides on the ground)."""
+    and stays low (the bottom of the puff rides on the ground). With car
+    (pose, see _car_pose) it's carried by the car's wind-tunnel wake: dragged
+    along behind it, lifted by the up-wash, swirled by the gusts."""
     dt = 1.0 / fps
     ground = c0.z - 0.3
     v = v_car * float(rng.uniform(0.05, 0.3)) + side * float(rng.normal(0, 1.6)) \
@@ -3530,8 +3596,17 @@ def dust_trail(rng, c0, v_car, side, fps):
     r0, r1 = float(rng.uniform(0.15, 0.35)), float(rng.uniform(1.4, 3.0))
     p = c0.copy()
     tr = []
+    ph = rng.uniform(0, 6.283, 3)
     for kf in range(life):
-        v = v * math.exp(-dt / 0.35) + Vector((0, 0, 0.15)) * dt
+        air, gust = air_at(p, car, kf * dt)
+        if air is not None:
+            # a puff is big and soft: it follows the air (gusts wobble its path)
+            ta = kf * dt
+            wob = Vector((math.sin(7.0 * ta + ph[0]), math.sin(5.3 * ta + ph[1]), 0.5 * math.sin(6.1 * ta + ph[2])))
+            a = air + wob * (0.35 * gust)
+            v = a + (v - a) * math.exp(-dt / 0.35) + Vector((0, 0, 0.15)) * dt
+        else:
+            v = v * math.exp(-dt / 0.35) + Vector((0, 0, 0.15)) * dt
         p = p + v * dt
         r_ = r0 + (r1 - r0) * (1 - math.exp(-kf / (0.5 * fps)))
         p.z = max(p.z, ground + 0.4 * r_)
@@ -3564,10 +3639,13 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     g = Vector((0.0, 0.0, -9.81))
 
     def fly(p, v, life, ground, bounce, v_ref=None, blur=1.0 / 120.0, min_len=0.015, tau=0.3, grav=1.0, burn=False,
-            turb=0.0, car=None):
+            turb=0.0, car=None, floor=True):
         """Ballistic particle with drag and a bounce; each frame a short streak
         of its motion relative to the car (the camera follows the car, so
-        that's the blur a ~1/120 s shutter shows)."""
+        that's the blur a ~1/120 s shutter shows). With car, the drag pulls it
+        towards the air of that car's wind-tunnel wake (not still air), and
+        the swirl follows the wake's gustiness; floor keeps it under the
+        car's floor until it's clear of the body."""
         v_ref = v_ref if v_ref is not None else Vector((0.0, 0.0, 0.0))
         tr = []
         # wake turbulence: a swirl force that keeps turning, so light bits
@@ -3580,14 +3658,21 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
             for _s in range(2):                 # half-frame steps
                 t_ += 0.5 * dt
                 sw = Vector((math.sin(om[0] * t_ + ph[0]), math.sin(om[1] * t_ + ph[1]), 0.6 * math.sin(om[2] * t_ + ph[2])))
-                v = v * math.exp(-0.5 * dt / tau) + g * (0.5 * dt * grav) + sw * (turb * 0.5 * dt)
+                air, gust = air_at(p, car, t_) if car is not None else (None, 0.0)
+                if air is not None:
+                    # the wake carries it; gusty air (shear layers, the swirl
+                    # behind the car) throws it about, calm air doesn't
+                    tw = turb * min(2.0, max(0.15, gust / 6.0))
+                    v = air + (v - air) * math.exp(-0.5 * dt / tau) + g * (0.5 * dt * grav) + sw * (tw * 0.5 * dt)
+                else:
+                    v = v * math.exp(-0.5 * dt / tau) + g * (0.5 * dt * grav) + sw * (turb * 0.5 * dt)
                 p = p + v * (0.5 * dt)
-                if car is not None:
+                if car is not None and floor:
                     # car = (centre at launch, its velocity, fwd, side): under
                     # the car a particle can't rise above the floor - it only
                     # flies up once it's out at the back or the sides
-                    c0, cv, cf, cs = car
-                    d = p - (c0 + cv * t_)
+                    c0, cv, cf, cs = _car_pose(car, t_)
+                    d = p - c0
                     # (a GT3 floor is ~4-6 cm up; the diffuser rises behind the
                     # rear axle, so they're free only once clear of the tail)
                     if -2.7 < d.dot(cf) < 2.4 and abs(d.dot(cs)) < 1.0 and p.z > ground + 0.03:
@@ -3683,7 +3768,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                         life = int(fps * float(rng.uniform(0.12, 0.3)))
                         tracks.append([None] * (k - a_) + fly(o, v, max(2, life), ground, 0.35, v_car, 1.0 / 100.0, 0.02,
                                                               tau=0.18, grav=0.6, burn=True, turb=110.0,
-                                                              car=(Vector(tuple(P[k])), v_car, fwd, side)))
+                                                              car=(Vector(tuple(P[k])), v_car, fwd, side, (P, vel, k, fps))))
                 if tracks:
                     _burst("spark", a_ + 1, tracks, fps, 0.004)
                     FX_EVENTS.append(("spark", a_ + 1, c))
@@ -3723,7 +3808,8 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     o = o0 + side * float(rng.uniform(-0.25, 0.35)) * (1 if r > 0 else -1) + Vector((0, 0, 0.03))
                     v = v_car * float(rng.uniform(0.3, 0.6)) + side * float(rng.normal(0.0, 1.5)) * (1 if r > 0 else -1) \
                         + Vector((0.0, 0.0, float(rng.uniform(0.8, 3.5))))
-                    tracks.append(fly(o, v, int(fps * float(rng.uniform(0.3, 0.6))), ground, 0.2, v_car))
+                    tracks.append(fly(o, v, int(fps * float(rng.uniform(0.3, 0.6))), ground, 0.2, v_car,
+                                      car=(Vector(tuple(P[i])), v_car, fwd, side, (P, vel, i, fps)), floor=False))
                 _burst("debris", i + 1, tracks, fps, 0.018)
                 FX_EVENTS.append(("debris", i + 1, c))
                 n_db += 1
@@ -3765,7 +3851,8 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                             c0 = Vector(tuple(P[i])) + side * (r * 1.2) + fwd * (f - 0.4) \
                                 + Vector((0, 0, 0.3))
                             group.append([None] * (i - g_start)
-                                         + dust_trail(rng, c0, Vector(tuple(vel[i])), side * (1 if r > 0 else -1), fps))
+                                         + dust_trail(rng, c0, Vector(tuple(vel[i])), side * (1 if r > 0 else -1), fps,
+                                                        car=(Vector(tuple(P[i])), Vector(tuple(vel[i])), fwd, side, (P, vel, i, fps))))
                 end = (not on) or i == len(P) - 1 or (g_start is not None and i - g_start > fps)
                 if group and end:
                     # where the car is during the cloud: the smoke never fills its body
@@ -3813,7 +3900,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                         o = w + Vector((0, 0, 0.03))
                         tracks.append(fly(o, v, int(fps * float(rng.uniform(0.6, 1.4))), float(P[i, 2]) + 0.005,
                                           0.15, Vector(tuple(vel[i])), 1.0 / 300.0, 0.012, tau=0.25, grav=0.55, turb=45.0,
-                                          car=(Vector(tuple(P[i])), Vector(tuple(vel[i])), fwd, side)))
+                                          car=(Vector(tuple(P[i])), Vector(tuple(vel[i])), fwd, side, (P, vel, i, fps))))
                 if tracks:
                     _burst("rubber", i + 1, tracks, fps, 0.014)
                     FX_EVENTS.append(("rubber", i + 1, c))
