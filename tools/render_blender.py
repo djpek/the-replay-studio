@@ -1692,7 +1692,7 @@ def add_rain(scene, shot, rain):
     print(f"rain: {len(faces)} streaks", flush=True)
 
 
-TAIL_LIGHT = float(os.environ.get("LMU_TAIL", "0.6"))
+TAIL_LIGHT = float(os.environ.get("LMU_TAIL", "0.3"))
 # stop lamps are ~5x the tail lamps (21 W vs 5 W bulbs; LED clusters the same ratio): at 1.0 vs
 # 0.6 braking hardly showed. LMU_BRAKE sets the braking level (tail stays LMU_TAIL)
 BRAKE_LIGHT = float(os.environ.get("LMU_BRAKE", "3.0"))
