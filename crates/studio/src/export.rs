@@ -359,8 +359,9 @@ impl Default for ExportSettings {
             exposure: 0.0,
             sun_exposure: 9.5,
             car_radius: 250.0,
-            wind_noise: false,
-            wind_level: 1.0,
+            // scripted renders: LMU_WIND=1.2 turns wind noise on at 120%
+            wind_noise: std::env::var("LMU_WIND").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|w| w > 0.0),
+            wind_level: std::env::var("LMU_WIND").ok().and_then(|v| v.parse::<f32>().ok()).filter(|w| *w > 0.0).unwrap_or(1.0),
             preview_frames: false,
             telemetry_overlay: false,
             look: std::env::var("LMU_CAMLOOK")

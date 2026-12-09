@@ -3531,8 +3531,10 @@ def _wake():
     LMU_WAKE = folder with field.json / u_mean.npy / u_rms.npy, or 0 for off."""
     if _WAKE[0] is None:
         _WAKE[0] = False
-        d = os.environ.get("LMU_WAKE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs",
-                                                    "windtunnel", "fx3d_data"))
+        wt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "windtunnel")
+        # the run with radiator air (intake sink + bonnet vent jet) when it's there
+        d = os.environ.get("LMU_WAKE", os.path.join(wt, "fx3d_vents") if os.path.exists(os.path.join(wt, "fx3d_vents", "field.json"))
+                           else os.path.join(wt, "fx3d_data"))
         try:
             if d != "0":
                 j = json.load(open(os.path.join(d, "field.json")))
