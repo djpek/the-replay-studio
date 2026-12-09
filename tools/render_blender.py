@@ -3540,6 +3540,7 @@ def dust_trail(rng, c0, v_car, side, fps):
 
 
 FX_EVENTS = []      # (kind, frame, car index) - logged for finding test windows
+SKIDS = (1.25, 0.0, -1.15)   # skid block positions along the car (m from centre)
 
 
 def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
@@ -3626,11 +3627,11 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
         w = max(3, int(0.3 * fps))
         hp = acc - np.convolve(acc, np.ones(w) / w, mode="same")
         gv = telemetry_vert_g(shot, car, t0 + np.arange(len(P)) / fps)
-        thr = 14.0                     # replay heights: only the clear big ones
+        thr = 22.0                     # replay heights: only big, clear bottoming
         if gv is not None and np.isfinite(gv).sum() > 10:
             gv = np.nan_to_num(gv - np.nanmedian(gv))
             hp = (gv - np.convolve(gv, np.ones(w) / w, mode="same")) * 9.81 * 1.6
-            thr = 13.0                 # telemetry: ~0.85 g sudden compression
+            thr = 19.0                 # telemetry: ~1.2 g sudden compression
         last = -1e9
         if ks > 0:
             # longitudinal acceleration: braking pitches the nose down (splitter
@@ -3669,8 +3670,12 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     ground = float(P[k, 2]) + 0.01
                     amount = max(0.0, (hp[k] - thr * 0.5) / max(1e-3, peak - thr * 0.5))
                     for _ in range(int((10 + 28 * min(2.5, (peak - thr * 0.7) / 8.0)) * amount * max(1.0, ks))):
-                        along_car = float(rng.uniform(1.6, 2.0)) if nose else float(rng.uniform(-1.7, 0.3))
-                        across = float(np.clip(rng.normal(kside * 0.6, 0.35), -0.9, 0.9))
+                        # metal only: the titanium skid blocks set into the plank
+                        # (front / middle / rear on the centreline); the nose skid
+                        # under braking, otherwise the middle or rear one
+                        skid = SKIDS[0] if nose else SKIDS[1 + int(rng.random() < 0.5)]
+                        along_car = skid + float(rng.normal(0, 0.06))
+                        across = float(np.clip(rng.normal(kside * 0.15, 0.05), -0.25, 0.25))
                         o = Vector(tuple(P[k])) + fwd * along_car + side * across + Vector((0, 0, 0.03))
                         # off the skid block: back along the road, a little up and out
                         v = v_car * float(rng.uniform(0.6, 0.9)) - fwd * float(rng.uniform(0.0, 3.0)) \
