@@ -4807,6 +4807,16 @@ def photo_motion_steps(scene, shot):
     print(f"shutter: {frames:.1f} frames, motion steps {n} on {moved} objects", flush=True)
 
 
+NEAR_TEX = 6.0          # m: textures of things this close to the camera (the car it rides on) skip the global cap
+# ...up to this size (full 2048 px pushed an 8 GB card into system memory: 26 s a frame instead of ~10)
+NEAR_TEX_CAP = int(os.environ.get("LMU_NEAR_TEX_CAP", "1024"))
+NEAR_TEX_DIST = {}      # image name -> closest approach to the camera (shrink_far_textures)
+
+
+def _near_tex(im):
+    return NEAR_TEX_DIST.get(im.name, 1e9) < NEAR_TEX
+
+
 def shrink_far_textures(cam_points, frames_n):
     """Downscale each image to what its nearest user can show: closest
     approach to the camera <25 m -> 2048, <120 m -> 1024, <500 m -> 512,
@@ -4814,6 +4824,7 @@ def shrink_far_textures(cam_points, frames_n):
     import numpy as _np
     cams = _np.array([tuple(p) for p in cam_points], dtype=_np.float64)
     best = {}
+    near_med = {}
     scene = bpy.context.scene
     sample_frames = list(range(1, frames_n + 1, max(1, frames_n // 12))) or [1]
     car_pos = {}
@@ -4834,7 +4845,17 @@ def shrink_far_textures(cam_points, frames_n):
             continue
         r = root_of(o)
         if r.name in car_pos:
-            d = min(_np.linalg.norm(cams[min(f - 1, len(cams) - 1)] - _np.array(p)) for f, p in car_pos[r.name])
+            ds = [_np.linalg.norm(cams[min(f - 1, len(cams) - 1)] - _np.array(p)) for f, p in car_pos[r.name]]
+            d = min(ds)
+            # "right at the camera" means for most of the shot (the car it rides on),
+            # not a car that passes close by once
+            med = float(_np.median(ds))
+            for slot in o.material_slots:
+                m = slot.material
+                if m and m.node_tree:
+                    for n in m.node_tree.nodes:
+                        if n.type == "TEX_IMAGE" and n.image:
+                            near_med[n.image.name] = min(near_med.get(n.image.name, 1e9), med)
         else:
             bb = _np.array([tuple(o.matrix_world @ Vector(c)) for c in o.bound_box])
             lo, hi = bb.min(0), bb.max(0)
@@ -4846,6 +4867,8 @@ def shrink_far_textures(cam_points, frames_n):
                 for n in m.node_tree.nodes:
                     if n.type == "TEX_IMAGE" and n.image:
                         best[n.image.name] = min(best.get(n.image.name, 1e9), d)
+    NEAR_TEX_DIST.clear()
+    NEAR_TEX_DIST.update(near_med)
     shrunk = 0
     tight = bool(scene.get("lmu_spray")) and os.environ.get("LMU_TEX_TIGHT", "0") == "1"
     for name, d in best.items():
@@ -4877,16 +4900,20 @@ def tex_full_exceeds(budget):
 
 def cap_textures(limit):
     """Downscale every image bigger than `limit` px, except the road / kerb
-    surfaces. Returns (shrunk, kept)."""
+    surfaces and what's right at the camera. Returns (shrunk, kept)."""
     shrunk = kept = 0
     for im in bpy.data.images:
         w, h = im.size
         if max(w, h) <= limit or w * h == 0:
             continue
         if ROAD_TEX.match(im.name) or ROAD_TEX.match(os.path.basename(im.filepath or "")):
+            kept += 1       # road / kerb surfaces stay sharp
+            continue
+        lim = max(limit, NEAR_TEX_CAP) if _near_tex(im) else limit      # the car the camera rides on: sharper
+        if max(w, h) <= lim:
             kept += 1
             continue
-        k = limit / max(w, h)
+        k = lim / max(w, h)
         try:
             im.scale(max(1, int(w * k)), max(1, int(h * k)))
             shrunk += 1
@@ -4957,7 +4984,8 @@ def estimate_vram(limit):
         w, h = im.size
         if w * h == 0:
             continue
-        k = min(1.0, limit / max(w, h)) if limit else 1.0
+        lim = max(limit, NEAR_TEX_CAP) if limit and _near_tex(im) else limit
+        k = min(1.0, lim / max(w, h)) if lim else 1.0
         bpp = 8 if im.is_float else 4
         tex += int(w * k) * int(h * k) * bpp
     geo = tris * 120  # vertices, normals, uvs, BVH nodes
