@@ -1693,6 +1693,9 @@ def add_rain(scene, shot, rain):
 
 
 TAIL_LIGHT = float(os.environ.get("LMU_TAIL", "0.6"))
+# stop lamps are ~5x the tail lamps (21 W vs 5 W bulbs; LED clusters the same ratio): at 1.0 vs
+# 0.6 braking hardly showed. LMU_BRAKE sets the braking level (tail stays LMU_TAIL)
+BRAKE_LIGHT = float(os.environ.get("LMU_BRAKE", "3.0"))
 
 
 LIGHTS = {}       # shot["lights"] (studio Lights tab)
@@ -1801,7 +1804,7 @@ def light_series(car, frames_n, fps):
     brake = list(car.get("brake") or [0.0] * frames_n)
     # race cars run their tail lights all the time; the brake lights the same
     # LEDs at full (the game blends only switch them on with the brake)
-    brake_on = [brake_k if b > 0.25 else TAIL_LIGHT * tail_k for b in brake]
+    brake_on = [BRAKE_LIGHT * brake_k if b > 0.25 else TAIL_LIGHT * tail_k for b in brake]
     glow, g = [], 0.0
     for b in brake:
         g = min(1.0, g + b * 0.5 / fps) if b > 0.25 else max(0.0, g - 0.12 / fps)
