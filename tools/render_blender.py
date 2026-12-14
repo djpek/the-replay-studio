@@ -470,6 +470,57 @@ def brighten_world(scene):
         bg.inputs["Strength"].default_value = 0.9
 
 
+ALBR = re.compile(r"_albr(?:_|\.|$)", re.I)       # LMU: albedo + ROUGHNESS in alpha
+ALBA = re.compile(r"_alba?(?:_|\.|$)", re.I)      # LMU: albedo (+ transparency in alpha for _Alba)
+
+
+def fix_albr_alpha(objs):
+    """LMU textures named *_Albr carry roughness in their alpha, not
+    transparency (*_Alba is the one with real alpha). The track conversion
+    wired every albedo's alpha into transparency, so sign boards, tyre-wall
+    covers, pit signs and painted logos rendered see-through. Here: an _Albr
+    alpha drives roughness instead, and the surface is opaque. A material
+    whose colour comes from an _Albr layer while a plain albedo (the first
+    stage, e.g. the advert sheet on ground sign boards) sits unused gets that
+    albedo for its colour."""
+    seen, fixed, swapped = set(), 0, 0
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or m.name in seen or not m.use_nodes:
+                continue
+            seen.add(m.name)
+            nt = m.node_tree
+            bs = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bs is None:
+                continue
+            def img_of(sock):
+                if not sock.links:
+                    return None
+                n = sock.links[0].from_node
+                return n if n.type == "TEX_IMAGE" and n.image else None
+            bc = img_of(bs.inputs["Base Color"])
+            if bc is not None and ALBR.search(bc.image.name):
+                plain = [n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image and n is not bc
+                         and ALBA.search(n.image.name) and not ALBR.search(n.image.name)
+                         and not n.outputs["Color"].links]
+                if plain:
+                    nt.links.new(plain[0].outputs["Color"], bs.inputs["Base Color"])
+                    swapped += 1
+            al = img_of(bs.inputs["Alpha"])
+            if al is not None and ALBR.search(al.image.name):
+                nt.links.remove(bs.inputs["Alpha"].links[0])
+                bs.inputs["Alpha"].default_value = 1.0
+                if not bs.inputs["Roughness"].links:
+                    nt.links.new(al.outputs["Alpha"], bs.inputs["Roughness"])
+                try:
+                    m.blend_method = "OPAQUE"
+                except Exception:  # noqa: BLE001
+                    pass
+                fixed += 1
+    print(f"_Albr alpha: {fixed} materials made opaque (alpha -> roughness), {swapped} given their plain albedo", flush=True)
+
+
 def fix_track_materials(objs):
     seen = set()
     stats = {"grass": 0, "cut": 0, "blend": 0}
@@ -4784,6 +4835,7 @@ def build(shot):
                 o.parent = root
         if not is_game_asset(tr["model"]):
             fix_track_materials(objs)
+        fix_albr_alpha(objs)
         # Cycles on an 8 GB card: leave out track pieces that are both outside
         # the camera's view and far away (they can't show up in reflections).
         for o in objs:
