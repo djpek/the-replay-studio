@@ -21,6 +21,9 @@ pub enum KeyCam {
     /// Locked to the car like BeamNG's relative camera: position and
     /// rotation (x y z w) in the car's frame.
     Relative { car: u8, pos: [f32; 3], rot: [f32; 4] },
+    /// Your own TV camera: stands where you put it (`pos`, world) and pans
+    /// and zooms to follow the car; `frame` = metres of height in frame.
+    TvCustom { car: u8, pos: [f32; 3], frame: f32 },
 }
 
 impl KeyCam {
@@ -36,6 +39,7 @@ impl KeyCam {
             KeyCam::Fan { .. } => "fan",
             KeyCam::Onboard { .. } => "onboard",
             KeyCam::Relative { .. } => "relative",
+            KeyCam::TvCustom { .. } => "my TV",
         }
     }
 }

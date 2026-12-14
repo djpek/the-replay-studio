@@ -107,6 +107,7 @@ fn parse_args() -> Args {
                     "onboard" => Some(CamMode::Onboard),
                     "relative" => Some(CamMode::Relative),
                     "tv" => Some(CamMode::Tv),
+                    "mytv" | "tvcustom" => Some(CamMode::TvCustom),
                     "fan" => Some(CamMode::Fan),
                     "path" => Some(CamMode::Path),
                     _ => None,
@@ -325,6 +326,8 @@ enum CamMode {
     Path,
     /// Trackside fan with a handheld telephoto behind the catch fence.
     Fan,
+    /// Your own TV camera: fly it anywhere (WASD/QE), it pans and zooms after the car.
+    TvCustom,
 }
 
 #[derive(Resource, Default)]
@@ -353,6 +356,8 @@ struct CamState {
     tuner: bool,
     /// camera shake window
     shake_win: bool,
+    /// your own TV camera: metres of height the car's surroundings fill in frame
+    tvc_frame: f32,
 }
 
 impl CamState {
@@ -388,6 +393,11 @@ fn key_for(cam: &CamState, t: f32, tf: &Transform, fov: f32) -> path::Key {
                 car,
                 pos: cam.rel_pos.to_array(),
                 rot: cam.rel_quat().to_array(),
+            },
+            CamMode::TvCustom => path::KeyCam::TvCustom {
+                car,
+                pos: tf.translation.to_array(),
+                frame: if cam.tvc_frame > 0.0 { cam.tvc_frame } else { 8.0 },
             },
             CamMode::Free | CamMode::Path => path::KeyCam::Free,
         };
@@ -1755,6 +1765,7 @@ fn keyboard(
         (KeyCode::Digit5, CamMode::Onboard),
         (KeyCode::Digit6, CamMode::Relative),
         (KeyCode::Digit7, CamMode::Fan),
+        (KeyCode::Digit8, CamMode::TvCustom),
     ] {
         if keys.just_pressed(k) {
             cam.mode = m;
@@ -1972,6 +1983,40 @@ fn camera_control(
             }
         }
         CamMode::Path => {}
+        CamMode::TvCustom => {
+            // fly the camera stand like the free camera; the lens follows the car by itself
+            if cam.tvc_frame <= 0.0 {
+                cam.tvc_frame = 8.0;
+            }
+            // wheel zooms (how much of the scene round the car is in frame)
+            cam.tvc_frame = (cam.tvc_frame * (1.0 - wheel * 0.1)).clamp(1.0, 200.0);
+            let rot0 = tf.rotation;
+            let fwd = (rot0 * Vec3::NEG_Z).with_y(0.0).normalize_or(Vec3::NEG_Z);
+            let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+            let mut v = Vec3::ZERO;
+            if !flags.egui_keyboard {
+                for (k, d) in [(KeyCode::KeyW, fwd), (KeyCode::KeyS, -fwd), (KeyCode::KeyA, -right), (KeyCode::KeyD, right)] {
+                    if keys.pressed(k) {
+                        v += d;
+                    }
+                }
+                if keys.pressed(KeyCode::KeyE) {
+                    v += Vec3::Y;
+                }
+                if keys.pressed(KeyCode::KeyQ) {
+                    v -= Vec3::Y;
+                }
+            }
+            let boost = if keys.pressed(KeyCode::ShiftLeft) { 4.0 } else { 1.0 };
+            tf.translation += v.normalize_or_zero() * cam.fly_speed * boost * dt;
+            if let (Some(car), Some(l)) = (cam.car, loaded.as_ref()) {
+                if let Some((p, r, f)) = cams::tv_custom(&l.replay, &l.odo, car, tf.translation, cam.tvc_frame, playback.t) {
+                    tf.translation = p;
+                    tf.rotation = r;
+                    fov = f.to_radians();
+                }
+            }
+        }
         CamMode::Relative => {
             if let (Some(car), Some(l)) = (cam.car, loaded.as_ref()) {
                 if let Some((p, r)) = cams::car_pose(&l.replay, &l.odo, car, playback.t) {
@@ -2189,7 +2234,7 @@ fn ui(
     if !flags.egui_keyboard && !clean {
         if keys.just_pressed(KeyCode::KeyK) {
             if let Ok(tf) = cam_tf.single() {
-                let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard | CamMode::Fan) {
+                let fov = if matches!(cam.mode, CamMode::Tv | CamMode::TvCustom | CamMode::Onboard | CamMode::Fan) {
                     cur_fov
                 } else if cam.fov > 1.0 {
                     cam.fov
@@ -2232,7 +2277,7 @@ fn ui(
             let now = (cam.mode, cam.car, cam.onboard_view);
             if cam.mode != CamMode::Path && cam.rec_last != Some(now) {
                 if let Ok(tf) = cam_tf.single() {
-                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard | CamMode::Fan) {
+                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::TvCustom | CamMode::Onboard | CamMode::Fan) {
                         cur_fov
                     } else if cam.fov > 1.0 {
                         cam.fov
@@ -2353,9 +2398,15 @@ fn ui(
                     (CamMode::Onboard, "5 Onboard"),
                     (CamMode::Relative, "6 Relative"),
                     (CamMode::Fan, "7 Fan"),
+                    (CamMode::TvCustom, "8 My TV"),
                     (CamMode::Path, "P Path"),
                 ] {
                     ui.selectable_value(&mut cam.mode, m, label);
+                }
+                if cam.mode == CamMode::TvCustom {
+                    ui.label(egui::RichText::new("WASD/QE move the camera · wheel zoom · it follows the car (Tab picks it)").weak().small())
+                        .on_hover_text("Your own TV camera: put it anywhere, it pans and zooms after the car. Press K to keyframe it; keyframes keep following.");
+                    ui.add(egui::Slider::new(&mut cam.tvc_frame, 1.0..=200.0).logarithmic(true).suffix(" m").text("framing"));
                 }
                 if cam.mode == CamMode::Relative {
                     ui.label(egui::RichText::new("RMB look · WASD/QE move · Z/C roll · wheel speed").weak().small())
@@ -2804,6 +2855,11 @@ fn go_to_key(
             cam.car = Some(car);
             cam.onboard_view = view;
         }
+        path::KeyCam::TvCustom { car, frame, .. } => {
+            cam.mode = CamMode::TvCustom;
+            cam.car = Some(car);
+            cam.tvc_frame = frame;
+        }
         path::KeyCam::Relative { car, pos, rot } => {
             cam.mode = CamMode::Relative;
             cam.car = Some(car);
@@ -2851,7 +2907,7 @@ fn path_panel(
             if ui.button("➕ Keyframe  [K]").on_hover_text("keyframe the camera on screen; chase / orbit / TV / onboard keep following the car").clicked() {
                 if let Ok(tf) = cam_tf.single() {
                     let fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
-                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::Onboard | CamMode::Fan) { cur_fov } else { fov };
+                    let fov = if matches!(cam.mode, CamMode::Tv | CamMode::TvCustom | CamMode::Onboard | CamMode::Fan) { cur_fov } else { fov };
                     cam_path.add(key_for(cam, playback.t, tf, fov));
                 }
             }
@@ -2925,7 +2981,8 @@ fn path_panel(
                         | path::KeyCam::Fan { car }
                         | path::KeyCam::Orbit { car, .. }
                         | path::KeyCam::Onboard { car, .. }
-                        | path::KeyCam::Relative { car, .. } => {
+                        | path::KeyCam::Relative { car, .. }
+                        | path::KeyCam::TvCustom { car, .. } => {
                             l.replay.driver(car).map(|d| format!(" #{}", d.number)).unwrap_or_default()
                         }
                         path::KeyCam::Free => String::new(),

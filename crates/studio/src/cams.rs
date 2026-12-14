@@ -787,6 +787,24 @@ pub fn fan(replay: &vcr::Replay, odo: &anim::Odometers, spots: &[Vec3], id: u8, 
     Some((spot, rot, fov))
 }
 
+/// Your own TV camera: fixed where you put it, panning after the car like a
+/// broadcast operator (aims a touch behind the car, so it leads the pan the
+/// way a real one lags), zooming so the car fills `frame` metres of the
+/// frame's height, with a slight hand-held drift on the long lens.
+pub fn tv_custom(replay: &vcr::Replay, odo: &anim::Odometers, car: u8, pos: Vec3, frame: f32, t: f32) -> Option<(Vec3, Quat, f32)> {
+    let (p, _) = car_pose(replay, odo, car, t)?;
+    let lag = car_pose(replay, odo, car, t - 0.12).map(|(q, _)| q).unwrap_or(p);
+    let aim = lag.lerp(p, 0.6) + Vec3::Y * 0.6;
+    let tf = Transform::from_translation(pos).looking_at(aim, Vec3::Y);
+    let dist = pos.distance(p).max(1.0);
+    let fov = (2.0 * (0.5 * frame.max(0.5) / dist).atan()).clamp(1.5f32.to_radians(), 70f32.to_radians());
+    // drift grows with the zoom (a long lens shows every wobble)
+    let k = (8f32.to_radians() / fov).clamp(0.3, 3.0);
+    let yaw = 0.0015 * k * ((t * 1.3).sin() + 0.5 * (t * 3.7 + 1.0).sin() + 0.25 * (t * 9.1 + 2.0).sin());
+    let pitch = 0.0011 * k * ((t * 1.1 + 0.5).sin() + 0.5 * (t * 4.1 + 2.0).sin() + 0.25 * (t * 8.3).sin());
+    Some((pos, tf.rotation * Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0), fov.to_degrees()))
+}
+
 /// Pose and FOV (degrees, None = use the key's) of a live keyframe camera.
 pub fn live(
     cam: &KeyCam,
@@ -810,6 +828,9 @@ pub fn live(
         KeyCam::Onboard { car, view } => onboard(replay, odo, onb, car, view, t).map(|(p, r, _)| (p, r, None)),
         KeyCam::Relative { car, pos, rot } => {
             relative(replay, odo, car, Vec3::from_array(pos), Quat::from_array(rot), t).map(|(p, r)| (p, r, None))
+        }
+        KeyCam::TvCustom { car, pos, frame } => {
+            tv_custom(replay, odo, car, Vec3::from_array(pos), frame, t).map(|(p, r, f)| (p, r, Some(f)))
         }
     }
 }
