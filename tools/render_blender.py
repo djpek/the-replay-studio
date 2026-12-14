@@ -2179,6 +2179,389 @@ def bake_car_lights(objs, series, frames):
             slot.material = mats[m.name]
 
 
+# ---------------------------------------------------------------- heat effects
+# Glowing brake discs, exhaust pops, heat haze: driven by the replay's real
+# braking / rpm / throttle / speed. LMU_DISC_GLOW, LMU_FLAMES, LMU_HAZE scale
+# them (0 = off).
+
+def _car_series(car, n):
+    """(brake, rpm, throttle, speed m/s) per frame, as float arrays of length n."""
+    b = np.zeros(n)
+    bs = np.array([v if v is not None else 0.0 for v in (car.get("brake") or [])][:n], dtype=np.float64)
+    b[:len(bs)] = bs
+    rpm, thr, spd = np.zeros(n), np.zeros(n), np.zeros(n)
+    for i, e in enumerate((car.get("engine") or [])[:n]):
+        if e:
+            rpm[i], thr[i], spd[i] = float(e[0]), float(e[1]), float(e[2])
+    return b, rpm, thr, spd
+
+
+def disc_temps(brake, spd, fps, front=True):
+    """Brake disc temperature (deg C) per frame: braking heats it (power ~
+    brake x speed; the fronts take ~70 % of it), the air cools it, faster at
+    speed. A GT3 carbon-steel / iron disc runs ~300-450 C between corners and
+    peaks ~700-800 C after a long hard stop (e.g. the end of a long straight)."""
+    dt = 1.0 / fps
+    heat = 4.2 if front else 2.9
+    t, out = 350.0, np.empty(len(spd))
+    for i in range(len(spd)):
+        tau = 20.0 / (1.0 + spd[i] / 40.0)
+        t += heat * brake[i] * spd[i] * dt + (250.0 - t) * dt / tau
+        out[i] = t
+    return out
+
+
+def brake_disc_glow(objs, car, n, fps, frames):
+    """Discs that glow through the rims after hard braking (blackbody colour
+    of their temperature), only visibly above ~550 C - mostly a night thing."""
+    k = float(os.environ.get("LMU_DISC_GLOW", "1.0"))
+    if k <= 0:
+        return 0
+    brake, _rpm, _thr, spd = _car_series(car, n)
+    temps = {True: disc_temps(brake, spd, fps, True), False: disc_temps(brake, spd, fps, False)}
+    mats, done = {}, 0
+    for o in objs:
+        nm = o.name.lower()
+        if o.type != "MESH" or not ("_bd_" in nm or "disc" in nm or "rotor" in nm) or "decal" in nm:
+            continue
+        front = "_lf" in nm or "_rf" in nm or "front" in nm or "_f_" in nm
+        for slot in o.material_slots:
+            m = slot.material
+            if not m or not m.use_nodes:
+                continue
+            key = (m.name, front)
+            if key not in mats:
+                c = m.copy()
+                c.name = f"{m.name}_hot{'F' if front else 'R'}_{car.get('id')}"
+                nt = c.node_tree
+                out = next((x for x in nt.nodes if x.type == "OUTPUT_MATERIAL" and x.is_active_output), None) \
+                    or next((x for x in nt.nodes if x.type == "OUTPUT_MATERIAL"), None)
+                if out is None or not out.inputs["Surface"].links:
+                    continue
+                src = out.inputs["Surface"].links[0].from_socket
+                bsdf = src.node
+                # the game's disc material masks the disc with its texture's alpha:
+                # glow only where the disc is drawn
+                mask = bsdf.inputs["Alpha"].links[0].from_socket \
+                    if bsdf.type == "BSDF_PRINCIPLED" and "Alpha" in bsdf.inputs and bsdf.inputs["Alpha"].links else None
+                bb = nt.nodes.new("ShaderNodeBlackbody")
+                bb.name = "lmu_disc_bb"
+                em = nt.nodes.new("ShaderNodeEmission")
+                em.name = "lmu_disc_em"
+                kk = nt.nodes.new("ShaderNodeMath")
+                kk.operation = "MULTIPLY"
+                kk.name = "lmu_disc_k"
+                kk.inputs[0].default_value = 1.0
+                if mask is not None:
+                    nt.links.new(mask, kk.inputs[0])
+                nt.links.new(kk.outputs[0], em.inputs["Strength"])
+                add = nt.nodes.new("ShaderNodeAddShader")
+                nt.links.new(bb.outputs[0], em.inputs["Color"])
+                nt.links.new(src, add.inputs[0])
+                nt.links.new(em.outputs[0], add.inputs[1])
+                nt.links.new(add.outputs[0], out.inputs["Surface"])
+                T = temps[front]
+                glow = np.clip((T - 520.0) / 280.0, 0.0, 1.0) ** 1.5 * 6.0 * k
+                animate(nt, 'nodes["lmu_disc_bb"].inputs[0].default_value', [list(T + 273.0)], frames)
+                animate(nt, 'nodes["lmu_disc_k"].inputs[1].default_value', [list(glow)], frames)
+                mats[key] = c
+            slot.link = "OBJECT"
+            slot.material = mats[key]
+            done += 1
+    if done:
+        print(f"disc glow: car {car.get('id')} {done} disc slots, peak {temps[True].max():.0f} C front", flush=True)
+    return done
+
+
+_AXES = {}
+
+
+def _car_axes(root, path, frames_n, fps):
+    """The car's forward axis in the root's own frame (from its travel at
+    speed), so effects can be placed behind / ahead of it."""
+    if root.name in _AXES:
+        return _AXES[root.name]
+    _AXES[root.name] = None
+    P = np.array([tuple(v) for v in path[:frames_n]], dtype=np.float64)
+    if len(P) < 4:
+        return None
+    vel = np.gradient(P, axis=0) * fps
+    sp = np.linalg.norm(vel[:, :2], axis=1)
+    i = int(np.argmax(sp))
+    if sp[i] < 5.0:
+        return None
+    sc = bpy.context.scene
+    sc.frame_set(i + 1)
+    fw = root.matrix_world.to_3x3().inverted() @ Vector(tuple(vel[i])).normalized()
+    fw.normalize()
+    _AXES[root.name] = fw
+    return fw
+
+
+def _exhaust_tips(objs, root):
+    """Exhaust pipe ends in the root's frame: the polygons of materials named
+    like exhausts, the rear-most points of each cluster."""
+    inv = root.matrix_world.inverted()
+    pts = []
+    for o in objs:
+        if o.type != "MESH":
+            continue
+        idx = [i for i, s in enumerate(o.material_slots)
+               if s.material and any(w in s.material.name.lower() for w in ("exhaust", "echap", "exhst", "muffler"))]
+        if not idx:
+            continue
+        M = inv @ o.matrix_world
+        for p in o.data.polygons:
+            if p.material_index in idx:
+                pts.append(M @ p.center)
+    return pts
+
+
+def _flame_material():
+    m = bpy.data.materials.get("lmu_fx_flame")
+    if m:
+        return m
+    m = bpy.data.materials.new("lmu_fx_flame")
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes.new, nt.links.new
+    out = N("ShaderNodeOutputMaterial")
+    # a short pop: blue-white at the pipe, orange further out, fading to nothing
+    tc = N("ShaderNodeTexCoord")
+    sep = N("ShaderNodeSeparateXYZ")
+    L(tc.outputs["Generated"], sep.inputs[0])
+    ramp = N("ShaderNodeValToRGB")
+    cr = ramp.color_ramp
+    cr.elements[0].position, cr.elements[0].color = 0.0, (0.45, 0.6, 1.0, 1.0)
+    cr.elements[1].position, cr.elements[1].color = 0.35, (1.0, 0.55, 0.18, 1.0)
+    e3 = cr.elements.new(1.0)
+    e3.color = (0.8, 0.2, 0.02, 1.0)
+    L(sep.outputs["Z"], ramp.inputs[0])
+    fade = N("ShaderNodeMath")
+    fade.operation = "POWER"
+    one = N("ShaderNodeMath")
+    one.operation = "SUBTRACT"
+    one.inputs[0].default_value = 1.0
+    L(sep.outputs["Z"], one.inputs[1])
+    L(one.outputs[0], fade.inputs[0])
+    fade.inputs[1].default_value = 1.6
+    em = N("ShaderNodeEmission")
+    em.name = "lmu_flame_em"
+    L(ramp.outputs["Color"], em.inputs["Color"])
+    mul = N("ShaderNodeMath")
+    mul.operation = "MULTIPLY"
+    mul.name = "lmu_flame_k"
+    L(fade.outputs[0], mul.inputs[0])
+    mul.inputs[1].default_value = 1.0
+    L(mul.outputs[0], em.inputs["Strength"])
+    tr = N("ShaderNodeBsdfTransparent")
+    add = N("ShaderNodeAddShader")
+    L(em.outputs[0], add.inputs[0])
+    L(tr.outputs[0], add.inputs[1])
+    L(add.outputs[0], out.inputs["Surface"])
+    try:
+        m.blend_method = "BLEND"
+    except Exception:  # noqa: BLE001
+        pass
+    return m
+
+
+def flame_events(rpm, thr, spd, brake, fps, rng):
+    """Frames where the exhaust pops: some downshifts (rpm jumps up while
+    slowing) and big lifts at high rpm. Kept rare and short on purpose."""
+    ev = []
+    n = len(rpm)
+    lag = max(1, int(0.05 * fps))
+    i = lag
+    while i < n - lag:
+        up = rpm[i + lag] - rpm[i - lag]
+        slowing = spd[min(n - 1, i + lag)] < spd[i - lag] - 0.2
+        if up > 700 and slowing and (brake[i] > 0.2 or thr[i] < 0.2) and spd[i] > 12:
+            if rng.random() < 0.22:
+                ev.append((i, 1.0))
+            i += int(0.25 * fps)
+            continue
+        if thr[i - lag] > 0.9 and thr[i + lag] < 0.1 and rpm[i] > 6500 and rng.random() < 0.08:
+            ev.append((i, 0.6))
+            i += int(0.4 * fps)
+            continue
+        i += 1
+    return ev
+
+
+def exhaust_flames(scene, objs, root, car, path, n, fps, frames):
+    """Small, short exhaust pops (not a flamethrower): a cone at each pipe end
+    that flickers for ~0.05-0.1 s on the events above."""
+    k = float(os.environ.get("LMU_FLAMES", "1.0"))
+    if k <= 0:
+        return 0
+    tips = _exhaust_tips(objs, root)
+    fw = _car_axes(root, path, n, fps)
+    if not tips or fw is None:
+        return 0
+    # the rear-most exhaust points: one or two pipe ends
+    back = [p for p in tips if (p.dot(fw)) < min(q.dot(fw) for q in tips) + 0.06]
+    side = fw.cross(Vector((0, 0, 1)))
+    ends = []
+    for p in sorted(back, key=lambda q: q.dot(side)):
+        if not ends or (p - ends[-1][0]).length > 0.12:
+            ends.append([p, 1])
+        else:
+            ends[-1][0] = (ends[-1][0] * ends[-1][1] + p) / (ends[-1][1] + 1)
+            ends[-1][1] += 1
+    brake, rpm, thr, spd = _car_series(car, n)
+    rng = np.random.default_rng(77 + int(car.get("id", 0)))
+    ev = flame_events(rpm, thr, spd, brake, fps, rng)
+    if not ev:
+        return 0
+    strength = np.zeros(n)
+    length = np.full(n, 0.01)
+    for f, a in ev:
+        dur = max(2, int(rng.uniform(0.04, 0.1) * fps))
+        for j in range(dur):
+            if f + j < n:
+                fl = float(rng.uniform(0.5, 1.0))          # flicker
+                strength[f + j] = max(strength[f + j], a * fl * (1.0 - j / dur) * 25.0 * k)
+                length[f + j] = max(length[f + j], a * float(rng.uniform(0.12, 0.3)))
+    mat = _flame_material()
+    for e, _c in ends[:2]:
+        bpy.ops.mesh.primitive_cone_add(vertices=12, radius1=0.035, radius2=0.006, depth=1.0)
+        ob = bpy.context.active_object
+        ob.name = f"fx_flame_{car.get('id')}"
+        for v in ob.data.vertices:          # cone base at the pipe, tip 1 unit out along +Z
+            v.co.z += 0.5
+        ob.data.materials.append(mat.copy())
+        ob.parent = root
+        ob.location = e - fw * 0.01
+        ob.rotation_mode = "QUATERNION"
+        ob.rotation_quaternion = (-fw).to_track_quat("Z", "Y")
+        if hasattr(ob, "visible_shadow"):
+            ob.visible_shadow = False
+        nt = ob.data.materials[0].node_tree
+        animate(nt, 'nodes["lmu_flame_k"].inputs[1].default_value', [list(strength)], frames, "CONSTANT")
+        animate(ob, "scale", [list(np.maximum(0.3, length * 4)), list(np.maximum(0.3, length * 4)), list(length)], frames, "CONSTANT")
+        animate(ob, "hide_render", [list((strength <= 0).astype(float))], frames, "CONSTANT")
+    print(f"exhaust pops: car {car.get('id')} {len(ev)} pops at {len(ends[:2])} pipe(s)", flush=True)
+    return len(ev)
+
+
+def _haze_material(strength):
+    m = bpy.data.materials.new("lmu_fx_haze")
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes.new, nt.links.new
+    out = N("ShaderNodeOutputMaterial")
+    # air that bends light a little: refraction at IOR 1 through a wobbling
+    # normal (animated 4D noise), fading out to plain transparent at the edges
+    co = N("ShaderNodeTexCoord")
+    nz = N("ShaderNodeTexNoise")
+    nz.noise_dimensions = "4D"
+    nz.name = "lmu_haze_noise"
+    nz.inputs["Scale"].default_value = 9.0
+    nz.inputs["Detail"].default_value = 3.0
+    L(co.outputs["Object"], nz.inputs["Vector"])
+    bump = N("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = strength
+    bump.inputs["Distance"].default_value = 0.02
+    L(nz.outputs["Fac"], bump.inputs["Height"])
+    rf = N("ShaderNodeBsdfRefraction")
+    rf.inputs["IOR"].default_value = 1.0
+    rf.inputs["Roughness"].default_value = 0.0
+    L(bump.outputs["Normal"], rf.inputs["Normal"])
+    tr = N("ShaderNodeBsdfTransparent")
+    # soft box edges: generated coords 0..1, 1 in the middle, 0 at the faces
+    sep = N("ShaderNodeSeparateXYZ")
+    L(co.outputs["Generated"], sep.inputs[0])
+    f = None
+    for ax in ("X", "Y", "Z"):
+        a = N("ShaderNodeMath")
+        a.operation = "PINGPONG"
+        a.inputs[1].default_value = 0.5
+        L(sep.outputs[ax], a.inputs[0])
+        s = N("ShaderNodeMath")
+        s.operation = "MULTIPLY"
+        s.use_clamp = True
+        s.inputs[1].default_value = 4.0
+        L(a.outputs[0], s.inputs[0])
+        if f is None:
+            f = s
+        else:
+            mm = N("ShaderNodeMath")
+            mm.operation = "MULTIPLY"
+            L(f.outputs[0], mm.inputs[0])
+            L(s.outputs[0], mm.inputs[1])
+            f = mm
+    mix = N("ShaderNodeMixShader")
+    L(f.outputs[0], mix.inputs[0])
+    L(tr.outputs[0], mix.inputs[1])
+    L(rf.outputs[0], mix.inputs[2])
+    L(mix.outputs[0], out.inputs["Surface"])
+    return m
+
+
+def heat_haze(scene, objs, root, car, path, n, fps, frames):
+    """Shimmer in the hot air behind the exhausts and over the bonnet vent
+    (where the wind tunnel run sends the radiator air): a clear box whose air
+    bends light a little, wobbling over time. Cycles only."""
+    k = float(os.environ.get("LMU_HAZE", "1.0"))
+    if k <= 0 or SHOT_ENGINE[0] not in (None, "CYCLES"):
+        return 0
+    fw = _car_axes(root, path, n, fps)
+    if fw is None:
+        return 0
+    inv = root.matrix_world.inverted()
+    pts = []
+    for o in objs:
+        if o.type == "MESH" and len(o.data.vertices) > 50 and "glass" not in o.name.lower():
+            M = inv @ o.matrix_world
+            vs = o.data.vertices
+            step = max(1, len(vs) // 400)
+            pts += [M @ vs[i].co for i in range(0, len(vs), step)]
+    if len(pts) < 50:
+        return 0
+    up = Vector((0, 0, 1))
+    side = fw.cross(up)
+    al = [p.dot(fw) for p in pts]
+    front, rear = max(al), min(al)
+    zs = [p.z for p in pts]
+    z0 = min(zs)
+    made = 0
+    tips = _exhaust_tips(objs, root)
+    boxes = []
+    if tips:
+        e = sum(tips, Vector()) / len(tips)
+        # behind the pipes: rises and spreads a little as it trails
+        boxes.append((e - fw * 0.55 + up * 0.08, (0.55, 0.9, 0.35), 0.35))
+    # over the bonnet vent: ~0.3 of the length back from the nose, just above the bodywork there
+    sl = [p for p in pts if front - 0.85 < p.dot(fw) < front - 0.45 and abs(p.dot(side)) < 0.35]
+    if sl:
+        zt = max(p.z for p in sl)
+        c = fw * (front - 0.65) + up * (zt + 0.12)
+        boxes.append((c, (0.6, 0.5, 0.25), 0.25))
+    t_ = np.arange(n) / fps
+    for c, (w, l, h), s in boxes:
+        bpy.ops.mesh.primitive_cube_add(size=1.0)
+        ob = bpy.context.active_object
+        ob.name = f"fx_haze_{car.get('id')}"
+        ob.parent = root
+        ob.location = c
+        ob.rotation_mode = "QUATERNION"
+        ob.rotation_quaternion = fw.to_track_quat("Y", "Z")
+        ob.scale = (w, l, h)
+        mat = _haze_material(s * k)
+        ob.data.materials.append(mat)
+        for attr in ("visible_shadow", "visible_diffuse", "visible_glossy", "visible_volume_scatter"):
+            if hasattr(ob, attr):
+                setattr(ob, attr, False)
+        animate(mat.node_tree, 'nodes["lmu_haze_noise"].inputs["W"].default_value', [list(t_ * 2.5)], frames)
+        made += 1
+    if made:
+        print(f"heat haze: car {car.get('id')} {made} hot-air boxes", flush=True)
+    return made
+
+
 _livery_cache = {}
 
 
@@ -3413,7 +3796,23 @@ def _smoke_material():
     return m
 
 
-def _smoke_cloud(f0, tracks, seed=0, car_box=None):
+def _tyre_smoke_material():
+    """Tyre smoke: the dust volume in a cool grey-white, a bit thinner."""
+    m = bpy.data.materials.get("lmu_fx_tyresmoke")
+    if m:
+        return m
+    m = _smoke_material().copy()
+    m.name = "lmu_fx_tyresmoke"
+    for nd in m.node_tree.nodes:
+        if nd.type == "PRINCIPLED_VOLUME":
+            nd.inputs["Color"].default_value = (0.86, 0.87, 0.9, 1.0)
+            nd.inputs["Anisotropy"].default_value = 0.35
+        if nd.type == "MATH" and nd.operation == "MULTIPLY" and not nd.inputs[1].links:
+            nd.inputs[1].default_value *= 0.7
+    return m
+
+
+def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None):
     """Dust as one smoke volume instead of separate puffs: every puff track
     is split into a handful of small particles that drift apart, and each
     frame they're splatted as soft gaussians into a density grid (mass kept,
@@ -3454,8 +3853,10 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None):
         return None
     allc = np.concatenate([p[1] for p in parts])
     smax = max(float(p[2].max()) for p in parts)
-    lo = allc.min(0) - 2.4 * smax
-    hi = allc.max(0) + 2.4 * smax
+    # room for the whole puff (the kernel reaches 2.6 sigma): a puff cut off by the
+    # grid's side shows as a flat-faced box of smoke
+    lo = allc.min(0) - 3.0 * smax
+    hi = allc.max(0) + 3.0 * smax
     ext = hi - lo
     vs = max(0.1, float((ext[0] * ext[1] * ext[2] / 2.5e6) ** (1 / 3)))
     dims = np.maximum(1, np.ceil(ext / vs).astype(int))
@@ -3475,12 +3876,15 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None):
             if j < 0 or j >= len(Ck) or mass[j] <= 1e-4:
                 continue
             sv = sig[j] / vs
-            rad = int(math.ceil(2.2 * sv))
+            rad = int(math.ceil(2.6 * sv))
             key = (rad, round(float(sv), 1))
             g_ = kern.get(key)
             if g_ is None:
                 ax = np.arange(-rad, rad + 1, dtype=np.float32)
-                g1 = np.exp(-0.5 * (ax / max(0.5, sv)) ** 2)
+                s_ = max(0.5, sv)
+                # a gaussian that falls to exactly zero at the kernel's edge: a plain cut-off
+                # one left a faint cube round every puff, and big puffs added up to visible boxes
+                g1 = np.maximum(0.0, np.exp(-0.5 * (ax / s_) ** 2) - math.exp(-0.5 * ((rad + 0.5) / s_) ** 2))
                 g_ = g1[:, None, None] * g1[None, :, None] * g1[None, None, :]
                 kern[key] = g_
             c = ((Ck[j] - lo) / vs).astype(int)
@@ -3515,7 +3919,7 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None):
     vol.frame_duration = n_fr
     vol.frame_start = f0
     vol.sequence_mode = "CLIP"
-    vol.materials.append(_smoke_material())
+    vol.materials.append(mat or _smoke_material())
     ob = bpy.data.objects.new(f"fx_smoke_{f0}", vol)
     bpy.context.scene.collection.objects.link(ob)
     return ob
@@ -3617,6 +4021,110 @@ def dust_trail(rng, c0, v_car, side, fps, car=None):
         p.z = max(p.z, ground + 0.4 * r_)
         tr.append((p.copy(), r_))
     return tr
+
+
+def wheel_locks(car, fps, n):
+    """Front wheels that stop turning while the car still moves (a lockup),
+    from the replay's own wheel rotations (the rim nodes, every frame).
+    Returns per frame: 0 none, +1 left front, -1 right front locked.
+    Rolling makes v / r / fps radians a frame; at 30 fps that folds over a
+    full turn at ~64 m/s, so frames near those speeds are skipped."""
+    nodes = [x.lower() for x in (car.get("nodes") or [])]
+    fr = car.get("frames") or []
+    out = np.zeros(n)
+    if not nodes or len(fr) < 4:
+        return out
+    P = np.array([f[0:3] if f else [np.nan] * 3 for f in fr[:n]], dtype=np.float64)
+    v = np.linalg.norm(np.gradient(P, axis=0), axis=1) * fps
+    R = 0.36
+    e = v / R / fps
+    fold = np.abs(e - 2 * np.pi * np.round(e / (2 * np.pi)))
+    usable = (v > 12.0) & ((e < 2.6) | (fold > 0.6))
+    w = max(2, int(0.1 * fps))
+    for side, keys in ((1.0, ("lf", "fl")), (-1.0, ("rf", "fr"))):
+        ri = next((i for i, nm in enumerate(nodes)
+                   if "rim" in nm and "blur" not in nm and any("_" + k in nm or k + "_" in nm for k in keys)), None)
+        if ri is None:
+            continue
+        o = 8 + 10 * ri
+        Q = np.array([f[o + 3:o + 7] if f and len(f) > o + 6 else [np.nan] * 4 for f in fr[:n]], dtype=np.float64)
+        d = np.abs(np.sum(Q[1:] * Q[:-1], axis=1)).clip(0, 1)
+        a = np.concatenate([[np.nan], 2 * np.arccos(d)])
+        stop = usable & np.isfinite(a) & (a < 0.12 * np.minimum(e, np.pi))
+        # needs a few frames in a row (one still frame can be a replay hiccup)
+        run = np.convolve(stop.astype(float), np.ones(w), mode="same") >= w - 0.5
+        out[run & (out == 0)] = side
+    return out
+
+
+def _skid_marks(marks, n):
+    """Fresh lockup marks: a dark rubber strip under the locked tyre that
+    appears as the tyre slides along (each point carries the frame it was
+    laid, the material shows it from then on) and stays on the road."""
+    verts, faces, born = [], [], []
+    for pts in marks:
+        if len(pts) < 2:
+            continue
+        for j, (p, k) in enumerate(pts):
+            q = pts[min(j + 1, len(pts) - 1)][0] - pts[max(j - 1, 0)][0]
+            q.z = 0.0
+            if q.length < 1e-4:
+                q = Vector((1, 0, 0))
+            s = Vector((q.y, -q.x, 0.0)).normalized()
+            # a lock leaves a ~25 cm wide mark, darkest in the middle of the slide
+            for sgn in (-1.0, 1.0):
+                verts.append(tuple(p + s * (0.13 * sgn) + Vector((0, 0, 0.006))))
+                born.append(float(k + 1))
+            if j:
+                b = len(verts) - 4
+                faces.append((b, b + 1, b + 3, b + 2))
+    if not faces:
+        return None
+    me = bpy.data.meshes.new("fx_skidmarks")
+    me.from_pydata(verts, [], faces)
+    at = me.attributes.new("born", "FLOAT", "POINT")
+    at.data.foreach_set("value", born)
+    ob = bpy.data.objects.new("fx_skidmarks", me)
+    bpy.context.scene.collection.objects.link(ob)
+    if hasattr(ob, "visible_shadow"):
+        ob.visible_shadow = False
+    m = bpy.data.materials.new("lmu_fx_skid")
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes.new, nt.links.new
+    out = N("ShaderNodeOutputMaterial")
+    bs = N("ShaderNodeBsdfPrincipled")
+    bs.inputs["Base Color"].default_value = (0.018, 0.017, 0.016, 1.0)
+    bs.inputs["Roughness"].default_value = 0.55
+    attr = N("ShaderNodeAttribute")
+    attr.attribute_name = "born"
+    now = N("ShaderNodeValue")
+    now.name = "lmu_skid_now"
+    gt = N("ShaderNodeMath")
+    gt.operation = "GREATER_THAN"
+    L(now.outputs[0], gt.inputs[0])
+    L(attr.outputs["Fac"], gt.inputs[1])
+    # streaky, not a flat strip: the tread leaves lines along the slide
+    tc = N("ShaderNodeTexCoord")
+    wave = N("ShaderNodeTexNoise")
+    wave.inputs["Scale"].default_value = 40.0
+    L(tc.outputs["Generated"], wave.inputs["Vector"])
+    al = N("ShaderNodeMath")
+    al.operation = "MULTIPLY"
+    L(gt.outputs[0], al.inputs[0])
+    mr = N("ShaderNodeMapRange")
+    mr.inputs["To Min"].default_value = 0.45
+    mr.inputs["To Max"].default_value = 0.85
+    L(wave.outputs["Fac"], mr.inputs["Value"])
+    L(mr.outputs[0], al.inputs[1])
+    L(al.outputs[0], bs.inputs["Alpha"])
+    L(bs.outputs[0], out.inputs["Surface"])
+    me.materials.append(m)
+    frames = np.arange(1, n + 1, dtype=np.float32)
+    animate(nt, 'nodes["lmu_skid_now"].outputs[0].default_value', [list(frames + 0.5)], frames)
+    print(f"skid marks: {len(marks)} marks, {len(faces)} quads", flush=True)
+    return ob
 
 
 FX_EVENTS = []      # (kind, frame, car index) - logged for finding test windows
@@ -3913,6 +4421,152 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                 if n_rb > 200:
                     break
     print(f"rubber bits: {n_rb} flicks (x{kr:.2f})", flush=True)
+    # lockups: a front wheel that stops turning in the replay while the car
+    # still moves: a puff of grey tyre smoke and a fresh black mark on the road
+    kl = float(os.environ.get("LMU_LOCKUP", "1.0"))
+    n_lk = 0
+    marks = []          # (contact points, frame of each point)
+    if kl > 0:
+        for c, path in enumerate(car_paths):
+            P = np.array([tuple(v) for v in path[:n]], dtype=np.float64)
+            if len(P) < 10:
+                continue
+            present = P[:, 2] > -5000
+            C = np.array([tuple(v) for v in cam_locs[:len(P)]])
+            near = present & (np.linalg.norm(P - C, axis=1) < 120.0)
+            if not near.any():
+                continue
+            car = CAR_ROOTS[c][1] if c < len(CAR_ROOTS) else {}
+            vel = np.gradient(P, axis=0) * fps
+            speed = np.linalg.norm(vel[:, :2], axis=1)
+            wl = wheel_locks(car, fps, len(P))
+            lock = near & (wl != 0)
+            per_car = 0
+            i = 0
+            while i < len(P):
+                if not lock[i]:
+                    i += 1
+                    continue
+                a_ = i
+                while i < len(P) and lock[i]:
+                    i += 1
+                b_ = min(len(P) - 1, i + int(0.1 * fps))
+                if per_car >= 6:
+                    continue
+                per_car += 1
+                inside = float(wl[a_])          # +1 left front, -1 right front
+                group, pts = [], []
+                for k in range(a_, b_ + 1):
+                    fx, fy = vel[k, 0] / (speed[k] + 1e-6), vel[k, 1] / (speed[k] + 1e-6)
+                    fwd = Vector((fx, fy, 0.0))
+                    side = Vector((fy, -fx, 0.0))
+                    wpt = Vector(tuple(P[k])) + fwd * 1.35 - side * (0.95 * inside)
+                    pts.append((wpt, k))
+                    for _ in range(int(1 + 2 * kl)):
+                        c0 = wpt + Vector((0, 0, 0.15))
+                        tr = dust_trail(rng, c0, Vector(tuple(vel[k])) * 0.5, -side * inside, fps,
+                                        car=(Vector(tuple(P[k])), Vector(tuple(vel[k])), fwd, side, (P, vel, k, fps)))
+                        group.append([None] * (k - a_) + [(p_, r_ * 0.55) for p_, r_ in tr[:int(fps * 1.2)]])
+                cbox = [(Vector(tuple(P[min(len(P) - 1, a_ + k)])),
+                         Vector((vel[min(len(P) - 1, a_ + k), 0], vel[min(len(P) - 1, a_ + k), 1], 0.0)).normalized())
+                        for k in range(int(fps * 2))]
+                _smoke_cloud(a_ + 1, group, 500 + n_lk, cbox, _tyre_smoke_material())
+                marks.append(pts)
+                FX_EVENTS.append(("lockup", a_ + 1, c))
+                n_lk += 1
+                if n_lk > 30:
+                    break
+    # slides and spins: the car's nose points away from where it's going, so the
+    # tyres scrub sideways: grey smoke from each sliding tyre (thicker the faster
+    # it slides sideways) and black marks along each tyre's path
+    n_sl = 0
+    if kl > 0:
+        for c, (_root, car) in enumerate(CAR_ROOTS):
+            # position and heading both from this car's own replay frames (so they always match)
+            fr = car.get("frames") or []
+            P = np.array([tuple(cv(fr[k][0:3])) if k < len(fr) and fr[k] else (0.0, 0.0, -1e4)
+                          for k in range(n)], dtype=np.float64)
+            if len(P) < 10:
+                continue
+            present = P[:, 2] > -5000
+            C = np.array([tuple(v) for v in cam_locs[:len(P)]])
+            # a spin's smoke cloud is big: it shows from a trackside camera far down the track
+            near = present & (np.linalg.norm(P - C, axis=1) < float(os.environ.get("LMU_SLIDE_RANGE", "600")))
+            if not near.any():
+                continue
+            nose = np.zeros((len(P), 3))
+            for k in range(min(len(P), len(fr))):
+                if fr[k]:
+                    nose[k] = tuple(cq(fr[k][3:7]) @ Vector((0.0, -1.0, 0.0)))
+            vel = np.gradient(P, axis=0) * fps
+            speed = np.linalg.norm(vel[:, :2], axis=1)
+            vh = vel[:, :2] / (speed[:, None] + 1e-9)
+            nh = nose[:, :2] / (np.linalg.norm(nose[:, :2], axis=1)[:, None] + 1e-9)
+            cosang = np.clip(np.sum(vh * nh, 1), -1.0, 1.0)
+            lat = speed * np.sqrt(np.maximum(0.0, 1.0 - cosang ** 2))   # sideways sliding speed
+            slide = near & (speed > 5.0) & (lat > 3.0)
+            # a slide needs a few frames (one odd frame of replay noise isn't one)
+            w = max(2, int(0.1 * fps))
+            slide &= np.convolve(slide.astype(float), np.ones(w), mode="same") >= w - 0.5
+            if os.environ.get("LMU_SLIDE_DEBUG"):
+                print(f"slide debug car {car.get('id')} cam {tuple(round(x) for x in C[0])} car {tuple(round(x) for x in P[0])}: near {int(near.sum())} frames, max speed {speed[near].max():.1f}, "
+                      f"max sideways {lat[near].max():.1f} m/s, slide frames {int(slide.sum())}, frames list {len(fr)}", flush=True)
+            if not slide.any():
+                continue
+            wheels = ((0.95, 1.35), (-0.95, 1.35), (0.95, -1.3), (-0.95, -1.3))
+            tracks = {wi: [] for wi in range(4)}
+            group, g_start = [], None
+            for k in range(len(P)):
+                if slide[k]:
+                    if g_start is None:
+                        g_start = k
+                    nf = Vector((nh[k, 0], nh[k, 1], 0.0))
+                    ns = Vector((nh[k, 1], -nh[k, 0], 0.0))
+                    v_k = Vector(tuple(vel[k]))
+                    vf = Vector((vh[k, 0], vh[k, 1], 0.0))
+                    vs = Vector((vh[k, 1], -vh[k, 0], 0.0))
+                    ang = math.degrees(math.acos(float(cosang[k])))
+                    for wi, (r, f) in enumerate(wheels):
+                        # the rears break away first; the fronts slide too once it's a real spin
+                        if f > 0 and ang < 30.0:
+                            if tracks[wi] and len(tracks[wi][-1]) > 1:
+                                tracks[wi].append([])
+                            continue
+                        wpt = Vector(tuple(P[k])) + nf * f + ns * r
+                        wpt.z = float(P[k, 2])
+                        if not tracks[wi]:
+                            tracks[wi].append([])
+                        tracks[wi][-1].append((wpt, k))
+                        if (k + wi) % 2 == 0:
+                            amt = min(1.0, (lat[k] - 3.0) / 12.0)
+                            for _ in range(1 + int(2 * amt * kl)):
+                                c0 = wpt + Vector((0, 0, 0.12))
+                                tr = dust_trail(rng, c0, v_k * 0.35, ns * (1 if r > 0 else -1), fps,
+                                                car=(Vector(tuple(P[k])), v_k, vf, vs, (P, vel, k, fps)))
+                                sc_ = 0.45 + 0.45 * amt
+                                group.append([None] * (k - g_start) + [(p_, r_ * sc_) for p_, r_ in tr[:int(fps * 2.2)]])
+                else:
+                    for wi in range(4):
+                        if tracks[wi] and tracks[wi][-1]:
+                            tracks[wi].append([])
+                end = (not slide[k]) or k == len(P) - 1 or (g_start is not None and k - g_start >= fps)
+                if group and end:
+                    cbox = [(Vector(tuple(P[min(len(P) - 1, g_start + j)])),
+                             Vector((nh[min(len(P) - 1, g_start + j), 0], nh[min(len(P) - 1, g_start + j), 1], 0.0)))
+                            for j in range(int(fps * 4))]
+                    _smoke_cloud(g_start + 1, group, 700 + n_sl, cbox, _tyre_smoke_material())
+                    FX_EVENTS.append(("slide", g_start + 1, c))
+                    n_sl += 1
+                    group, g_start = [], None
+                elif not slide[k]:
+                    g_start = None
+            for wi in range(4):
+                marks += [t for t in tracks[wi] if len(t) > 2]
+            if n_sl > 40:
+                break
+    if marks:
+        _skid_marks(marks, n)
+    print(f"lockups: {n_lk}, slide smoke clouds: {n_sl} (x{kl:.2f})", flush=True)
     try:
         json.dump(FX_EVENTS, open(os.path.join(shot.get("out_dir", "."), "fx_events.json"), "w"))
     except Exception:  # noqa: BLE001
@@ -4387,6 +5041,15 @@ def build(shot):
             if car.get("dash"):
                 apply_dash(copied, car, shot["out_dir"], n)
             bake_car_lights(copied, light_series(car, n, shot["fps"]), frames)
+            try:
+                brake_disc_glow(copied, car, n, shot["fps"], frames)
+                exhaust_flames(scene, copied, root, car, locs, n, shot["fps"], frames)
+                cam_near = shot.get("camera") or []
+                if cam_near and min((Vector(cv(cam_near[i][0:3])) - locs[i]).length
+                                    for i in range(0, min(len(locs), len(cam_near)), 5)) < 60.0:
+                    heat_haze(scene, copied, root, car, locs, n, shot["fps"], frames)
+            except Exception as e:  # never let the heat effects break a render
+                print(f"heat fx failed: {e}", flush=True)
 
         # Sharp vs motion-blurred rims.
         for names, show_when_fast in ((car["sharp_rims"], False), (car["blur_rims"], True)):
