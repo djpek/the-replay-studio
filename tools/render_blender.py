@@ -1288,6 +1288,11 @@ def add_ferns(shot, track_objs):
     if not ok.any():
         return None
     P = np.c_[px[ok], py[ok], z[ok]]
+    rd = _road_distance_sampler()
+    if rd is not None:                     # ferns / bushes only out past the mown verges
+        P = P[rd(P[:, 0], P[:, 1]) > float(os.environ.get("LMU_MOW_M", "35")) + 5.0]
+        if not len(P):
+            return None
     with bpy.data.libraries.load(blend) as (src, dst):
         dst.objects = [nm for nm in src.objects if nm.startswith("fern_02_")]
     lib = [o for o in dst.objects if o is not None and o.type == "MESH"]
@@ -1549,7 +1554,7 @@ def add_grass_clumps(shot, track_objs):
     weight = {k: (3.0 if "_large_" in k else 2.5 if "_mid_" in k else 1.5 if "_small_" in k else 1.0 if "_tall_" in k else 0.6) for k in kinds}
     wk = np.array([weight[k] for k in kinds])
     wk /= wk.sum()
-    P_all, I_all, S_all, Y_all = [], [], [], []
+    P_all, I_all, S_all, Y_all, H_all = [], [], [], [], []
     rng = np.random.default_rng(7)
     total = 0
     for o in track_objs:
@@ -1613,7 +1618,18 @@ def add_grass_clumps(shot, track_objs):
         P_all.append(p)
         lod = np.where(dist < 12, 0, np.where(dist < 28, 1, 2))
         kind = rng.choice(len(kinds), tot, p=wk)
-        dryc = rng.random(tot) < (0.08 if dry is not None else 0.0)
+        # mown verges next to the track: short turf, no dry clumps / flowers; long grass
+        # (and the flowers, ferns, bushes) only further out, past LMU_MOW_M (35 m, soft edge)
+        if rd is not None:
+            rdist = rd(p[:, 0], p[:, 1])
+            mown = rdist < float(os.environ.get("LMU_MOW_M", "35")) + rng.uniform(-5, 5, tot)
+        else:
+            mown = np.zeros(tot, dtype=bool)
+        if mown.any():
+            short = [k for k, nm in enumerate(kinds) if "_tall_" not in nm]
+            if short:
+                kind[mown] = rng.choice(short, int(mown.sum()))
+        dryc = (rng.random(tot) < (0.08 if dry is not None else 0.0)) & ~mown
         ii = np.array([idx.get(("zdry_" if dr else "") + f"{kinds[k]}_LOD{l}", idx.get(f"{kinds[k]}_LOD{l}", 0))
                        for k, l, dr in zip(kind, lod, dryc)], dtype=np.int32)
         if len(flower_idx) and rd is not None:
@@ -1621,11 +1637,12 @@ def add_grass_clumps(shot, track_objs):
             far_road = rd(p[:, 0], p[:, 1]) > float(os.environ.get("LMU_FLOWER_ROAD_M", "25"))
             patch = (np.sin(p[:, 0] * 0.13 + 1.7) * np.sin(p[:, 1] * 0.11 + 0.3)
                      + np.sin(p[:, 0] * 0.051 - p[:, 1] * 0.067)) > 0.9
-            fl = far_road & patch & (rng.random(tot) < float(os.environ.get("LMU_FLOWER_SHARE", "0.18")))
+            fl = far_road & patch & ~mown & (rng.random(tot) < float(os.environ.get("LMU_FLOWER_SHARE", "0.18")))
             ii[fl] = flower_idx[rng.integers(0, len(flower_idx), int(fl.sum()))]
         I_all.append(ii)
         # further away: fewer but bigger clumps so the cover stays even
         S_all.append((rng.uniform(1.0, 1.6, tot) * (1.0 + dist / R * 0.8)).astype(np.float32))
+        H_all.append(np.where(mown, rng.uniform(0.12, 0.2, tot), 1.0).astype(np.float32))
         Y_all.append(rng.uniform(0, 2 * math.pi, tot).astype(np.float32))
         total += tot
         if total > cap:
@@ -1637,10 +1654,11 @@ def add_grass_clumps(shot, track_objs):
     I = np.concatenate(I_all)[:cap]
     S = np.concatenate(S_all)[:cap]
     Y = np.concatenate(Y_all)[:cap]
+    H = np.concatenate(H_all)[:cap]
     me = bpy.data.meshes.new("lmu_grass")
     me.vertices.add(len(P))
     me.vertices.foreach_set("co", P.astype(np.float32).ravel())
-    for nm, vals, typ in (("g_idx", I, "INT"), ("g_scale", S, "FLOAT"), ("g_yaw", Y, "FLOAT")):
+    for nm, vals, typ in (("g_idx", I, "INT"), ("g_scale", S, "FLOAT"), ("g_yaw", Y, "FLOAT"), ("g_h", H, "FLOAT")):
         at = me.attributes.new(nm, typ, "POINT")
         at.data.foreach_set("value", vals)
     ob = bpy.data.objects.new("lmu_grass", me)
@@ -1674,13 +1692,24 @@ def add_grass_clumps(shot, track_objs):
         a_.inputs["Name"].default_value = name
         return [x for x in a_.outputs if x.enabled and x.name == "Attribute"][0]
     L(attr("g_idx", "INT"), iop.inputs["Instance Index"])
-    L(attr("g_scale", "FLOAT"), iop.inputs["Scale"])
+    # scale (s, s, s * g_h): mown turf is the same clump cut short
+    sc = attr("g_scale", "FLOAT")
+    hm = N("ShaderNodeMath")
+    hm.operation = "MULTIPLY"
+    L(sc, hm.inputs[0])
+    L(attr("g_h", "FLOAT"), hm.inputs[1])
+    sxyz = N("ShaderNodeCombineXYZ")
+    L(sc, sxyz.inputs["X"])
+    L(sc, sxyz.inputs["Y"])
+    L(hm.outputs[0], sxyz.inputs["Z"])
+    L(sxyz.outputs[0], iop.inputs["Scale"])
     cmb = N("ShaderNodeCombineXYZ")
     L(attr("g_yaw", "FLOAT"), cmb.inputs["Z"])
     L(cmb.outputs[0], iop.inputs["Rotation"])
     L(iop.outputs["Instances"], go.inputs["Geometry"])
     ob.modifiers.new("grass", "NODES").node_group = ng
-    print(f"grass: {len(P)} 3D clumps within {R:.0f} m of the camera ({len(names)} clump models)", flush=True)
+    print(f"grass: {len(P)} 3D clumps within {R:.0f} m of the camera ({len(names)} clump models), "
+          f"{int((H < 1).sum())} of them mown short by the track", flush=True)
     return ob
 
 
