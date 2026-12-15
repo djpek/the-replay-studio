@@ -942,6 +942,46 @@ def fix_collapsed_ad_uvs(objs):
         print(f"ad panels with collapsed UVs: {n_obj} given an ad band", flush=True)
 
 
+TINTABLE = ("VEH_", "HELICOPTER", "FOODTRUCK")     # tents stay white, like the real paddock
+TEAM_COLOURS = [(0.03, 0.10, 0.45), (0.60, 0.02, 0.02), (0.02, 0.02, 0.02), (0.12, 0.12, 0.13),
+                (0.55, 0.56, 0.58), (0.85, 0.30, 0.02), (0.03, 0.28, 0.08), (0.85, 0.65, 0.03),
+                (0.90, 0.90, 0.90), (0.02, 0.25, 0.60), (0.40, 0.02, 0.12)]
+
+
+def _tint_by_mask(nt, bs, tex, name):
+    """LMU's vehicle / tent sheets ('Alba') carry a paint mask in alpha: the
+    game tints those panels per vehicle (team colours); untinted they're
+    plain white. Tint them, a different colour per vehicle (mesh island)."""
+    if not base_name(name).upper().startswith(TINTABLE):
+        return False
+    N, L = nt.nodes.new, nt.links.new
+    geo = N("ShaderNodeObjectInfo")      # one colour per vehicle object (islands are single panels)
+    ramp = N("ShaderNodeValToRGB")
+    ramp.color_ramp.interpolation = "CONSTANT"
+    els = ramp.color_ramp.elements
+    k = len(TEAM_COLOURS)
+    while len(els) < k:
+        els.new(0.0)
+    for i, c in enumerate(TEAM_COLOURS):
+        els[i].position = i / k
+        els[i].color = (*c, 1.0)
+    L(geo.outputs["Random"], ramp.inputs["Fac"])
+    mul = N("ShaderNodeMix")
+    mul.data_type = "RGBA"
+    mul.blend_type = "MULTIPLY"
+    mul.inputs["Factor"].default_value = 1.0
+    L(tex.outputs["Color"], mul.inputs[6])
+    L(ramp.outputs["Color"], mul.inputs[7])
+    mx = N("ShaderNodeMix")
+    mx.data_type = "RGBA"
+    L(tex.outputs["Alpha"], mx.inputs["Factor"])
+    L(tex.outputs["Color"], mx.inputs[6])
+    L(mul.outputs[2], mx.inputs[7])
+    L(mx.outputs[2], bs.inputs["Base Color"])
+    tex.image.alpha_mode = "CHANNEL_PACKED"
+    return True
+
+
 def fill_untextured_props(objs):
     """Shared trackside props (parked cars, trucks, trailers, motorhomes, tents,
     the TV cameraman, gantries...) live in LMU's common packs, so a track build
@@ -952,7 +992,7 @@ def fill_untextured_props(objs):
     idx = _texture_index()
     if not idx:
         return
-    seen, done, skipped = set(), [], []
+    seen, done, skipped, tinted = set(), [], [], []
     for o in objs:
         for slot in getattr(o, "material_slots", []):
             m = slot.material
@@ -988,6 +1028,9 @@ def fill_untextured_props(objs):
             tex.image = img
             tex.location = (bs.location.x - 400, bs.location.y)
             nt.links.new(tex.outputs["Color"], bs.inputs["Base Color"])
+            if "alba" in maps and alb == maps.get("alba") or os.path.basename(alb).lower().find("_alba") >= 0:
+                if _tint_by_mask(nt, bs, tex, m.name):
+                    tinted.append(base_name(m.name))
             nm = maps.get("nm")
             if nm and nm.lower().endswith("_nmgl.png"):
                 try:
@@ -1021,6 +1064,8 @@ def fill_untextured_props(objs):
         print(f"prop textures from other LMU builds: {len(done)} ({', '.join(done[:12])}{' ...' if len(done) > 12 else ''})", flush=True)
     if skipped:
         print(f"prop textures that wouldn't load (python3 tools/dds_cache.py): {', '.join(skipped[:12])}", flush=True)
+    if tinted:
+        print(f"team colours on the paintable areas: {', '.join(tinted)}", flush=True)
 
 
 def _shot_views(shot, n=80):
