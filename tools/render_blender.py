@@ -726,7 +726,8 @@ def _tree_library():
     info = []
     for var in sorted(idx):
         e = idx[var]
-        for lod in (0, 1, 2):
+        # LMU_TREE_LODS=1,2 skips the heavy LOD0 (CPU previews short on RAM)
+        for lod in [int(x) for x in os.environ.get("LMU_TREE_LODS", "0,1,2").split(",") if x.strip()]:
             f = os.path.join(d, e.get(f"lod{lod}", ""))
             if not e.get(f"lod{lod}") or not os.path.exists(f):
                 continue
@@ -934,10 +935,89 @@ def replace_trees(shot, track_objs):
     return ob
 
 
+def _track_footprint(track_objs, cell=50.0):
+    """Grid mask (cell metres) of everywhere the game's own track model has
+    geometry: real triangles for the far terrain, bounding boxes for the rest.
+    Returns (mask, x0, y0, cell) or None."""
+    far, rects = [], []
+    for o in track_objs:
+        if o.type != "MESH" or not o.data.polygons:
+            continue
+        nm = base_name(o.name).lower()
+        if nm.startswith("terrainfar"):
+            far.append(o)
+            continue
+        if "sky" in nm:
+            continue
+        bb = [o.matrix_world @ Vector(c) for c in o.bound_box]
+        xs, ys = [p.x for p in bb], [p.y for p in bb]
+        if max(xs) - min(xs) > 4000 or max(ys) - min(ys) > 4000:
+            continue
+        rects.append((min(xs), min(ys), max(xs), max(ys)))
+    pts = []
+    for o in far:
+        me = o.data
+        co = np.empty(len(me.vertices) * 3)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        M = np.array(o.matrix_world)
+        W = co @ M[:3, :3].T + M[:3, 3]
+        n = len(me.polygons)
+        ls = np.empty(n, dtype=np.int32)
+        me.polygons.foreach_get("loop_start", ls)
+        lv = np.empty(len(me.loops), dtype=np.int32)
+        me.loops.foreach_get("vertex_index", lv)
+        pts.append(W[lv, :2])                  # every corner of every face
+        # plus face centres so big faces fill their cells
+        lt = np.empty(n, dtype=np.int32)
+        me.polygons.foreach_get("loop_total", lt)
+        if (lt == 3).all():
+            pts.append(W[lv].reshape(-1, 3, 3)[:, :, :2].mean(1))
+    if not pts and not rects:
+        return None
+    allx = [r[0] for r in rects] + [r[2] for r in rects]
+    ally = [r[1] for r in rects] + [r[3] for r in rects]
+    if pts:
+        P = np.concatenate(pts)
+        allx += [P[:, 0].min(), P[:, 0].max()]
+        ally += [P[:, 1].min(), P[:, 1].max()]
+    x0, y0 = min(allx) - cell * 2, min(ally) - cell * 2
+    nx = int((max(allx) - x0) / cell) + 3
+    ny = int((max(ally) - y0) / cell) + 3
+    mask = np.zeros((ny, nx), dtype=bool)
+    if pts:
+        ix = ((P[:, 0] - x0) / cell).astype(int)
+        iy = ((P[:, 1] - y0) / cell).astype(int)
+        mask[iy, ix] = True
+        # far-terrain faces can be several cells wide: close the gaps between corners
+        for _ in range(3):
+            m2 = mask.copy()
+            m2[1:-1, 1:-1] |= (mask[:-2, 1:-1] & mask[2:, 1:-1]) | (mask[1:-1, :-2] & mask[1:-1, 2:])
+            mask = m2
+    for a, b, c, d in rects:
+        mask[int((b - y0) / cell):int((d - y0) / cell) + 1, int((a - x0) / cell):int((c - x0) / cell) + 1] = True
+    # fill enclosed holes (the track's own interior)
+    from collections import deque
+    outside = np.zeros_like(mask)
+    q = deque([(0, 0)])
+    outside[0, 0] = True
+    while q:
+        y, x = q.popleft()
+        for yy, xx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+            if 0 <= yy < ny and 0 <= xx < nx and not outside[yy, xx] and not mask[yy, xx]:
+                outside[yy, xx] = True
+                q.append((yy, xx))
+    return ~outside, x0, y0, cell
+
+
 def add_backdrop(shot, track_objs):
     """Real-terrain hills and forest beyond the track model, out to ~24 km
-    (models/terrain/<track>_backdrop.npz, tools/build_backdrop.py). Replaces
-    the track's own flat far terrain. LMU_BACKDROP=0 turns it off."""
+    (models/terrain/<track>_backdrop.npz, tools/build_backdrop.py).
+    The game's own terrain keeps its shape everywhere: the backdrop is cut
+    away wherever the track model has geometry and only fills in past it
+    (dipping just under the game's edge so the seam doesn't show). The game's
+    far terrain gets the forest/field colouring (LMU_FAR_TERRAIN_LOOK=game
+    keeps its own texture). LMU_BACKDROP=0 turns it all off."""
     if os.environ.get("LMU_BACKDROP") == "0":
         return None
     name = shot.get("track_name") or ""
@@ -945,7 +1025,36 @@ def add_backdrop(shot, track_objs):
     if not name or not os.path.exists(f):
         return None
     d = np.load(f)
-    V, T, F = d["verts"], d["tris"], d["forest"].astype(np.float32)
+    V, T, F = d["verts"].copy(), d["tris"], d["forest"].astype(np.float32)
+    fp = _track_footprint(track_objs)
+    cut = 0
+    if fp is not None:
+        mask, x0, y0, cell = fp
+        ny, nx = mask.shape
+        # distance (cells) from the game's footprint, for the dip at the seam
+        dist = np.where(mask, 0, 9999).astype(np.int32)
+        for k in range(1, 9):
+            grown = np.zeros_like(mask)
+            core = dist < k
+            grown[1:, :] |= core[:-1, :]; grown[:-1, :] |= core[1:, :]
+            grown[:, 1:] |= core[:, :-1]; grown[:, :-1] |= core[:, 1:]
+            dist[(dist == 9999) & grown] = k
+
+        def look(x, y, grid, fill):
+            ix = ((x - x0) / cell).astype(int)
+            iy = ((y - y0) / cell).astype(int)
+            ok = (ix >= 0) & (iy >= 0) & (ix < nx) & (iy < ny)
+            out = np.full(len(x), fill, dtype=grid.dtype)
+            out[ok] = grid[iy[ok], ix[ok]]
+            return out
+        C = V[T].mean(1)
+        keep = ~look(C[:, 0], C[:, 1], mask, False)
+        cut = int((~keep).sum())
+        T = T[keep]
+        # vertices next to the footprint sink up to 30 m: the game's edge hides the seam
+        dv = look(V[:, 0], V[:, 1], dist, 9999).astype(np.float32)
+        sink = np.clip(1.0 - dv / 8.0, 0.0, 1.0) * 30.0
+        V[:, 2] -= sink
     me = bpy.data.meshes.new("lmu_backdrop")
     me.vertices.add(len(V))
     me.vertices.foreach_set("co", V.ravel())
@@ -959,18 +1068,34 @@ def add_backdrop(shot, track_objs):
     at = me.attributes.new("forest", "FLOAT", "POINT")
     at.data.foreach_set("value", F)
     me.polygons.foreach_set("use_smooth", np.ones(len(T), dtype=bool))
-    me.materials.append(_backdrop_material())
+    mat = _backdrop_material()
+    me.materials.append(mat)
     ob = bpy.data.objects.new("lmu_backdrop", me)
     bpy.context.scene.collection.objects.link(ob)
-    hidden = 0
-    for o in track_objs:
-        if o.type == "MESH" and base_name(o.name).lower().startswith("terrainfar"):
-            o.hide_render = True
-            o.hide_viewport = True
-            hidden += 1
-    print(f"terrain backdrop: {len(V)} verts, {len(T)} tris from real elevation; track's far terrain hidden ({hidden})", flush=True)
+    # the game's far terrain: same shape, forest/field colouring
+    painted = 0
+    if os.environ.get("LMU_FAR_TERRAIN_LOOK", "backdrop") != "game" and "fgrid" in d:
+        g = d["fgrid"].astype(np.float32)
+        gx0, gy0, gs = d["fgrid_origin"]
+        for o in track_objs:
+            if o.type != "MESH" or not base_name(o.name).lower().startswith("terrainfar"):
+                continue
+            om = o.data
+            co = np.empty(len(om.vertices) * 3)
+            om.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3)
+            M = np.array(o.matrix_world)
+            W = co @ M[:3, :3].T + M[:3, 3]
+            ix = np.clip(((W[:, 0] - gx0) / gs).astype(int), 0, g.shape[1] - 1)
+            iy = np.clip(((W[:, 1] - gy0) / gs).astype(int), 0, g.shape[0] - 1)
+            a = om.attributes.get("forest") or om.attributes.new("forest", "FLOAT", "POINT")
+            a.data.foreach_set("value", g[iy, ix])
+            om.materials.clear()
+            om.materials.append(mat)
+            painted += 1
+    print(f"terrain backdrop: {len(V)} verts, {len(T)} tris past the game's terrain "
+          f"({cut} cut where the track model is); game terrain shape untouched, {painted} far-terrain pieces recoloured", flush=True)
     return ob
-
 
 def fix_track_materials(objs):
     seen = set()
@@ -6982,7 +7107,10 @@ def main():
         pass
     build(shot)
     scene0 = bpy.context.scene
-    if scene0.render.engine == "CYCLES":
+    if os.environ.get("LMU_NO_FIT"):
+        # CPU previews: no GPU to fit, and the resized copies cost RAM
+        say("STAGE", "texture fitting skipped (LMU_NO_FIT)")
+    elif scene0.render.engine == "CYCLES":
         fit_to_vram(scene0, shot)
     else:
         # EEVEE keeps every texture on the GPU too: same distance-based shrink

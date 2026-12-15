@@ -75,15 +75,33 @@ fn env_f(name: &str, d: f32) -> f32 {
 /// Spawn the scanned trees when a native track appears.
 pub fn spawn_trees(
     mut commands: Commands,
-    tracks: Query<&TrackLocation, Added<TrackLocation>>,
+    tracks_new: Query<&TrackLocation, Added<TrackLocation>>,
+    tracks_all: Query<&TrackLocation>,
+    old: Query<Entity, With<ScannedTree>>,
+    settings: Res<crate::settings::AppSettings>,
+    mut last: Local<Option<(bool, u32, f32, f32)>>,
     assets: Res<AssetServer>,
     mut hidden: ResMut<HiddenTreeMats>,
     mut tmats: ResMut<TreeMats>,
     mut lib: Local<HashMap<String, (Vec<(Handle<Mesh>, Handle<StandardMaterial>)>, Vec<(Handle<Mesh>, Handle<StandardMaterial>)>)>>,
 ) {
-    for loc in &tracks {
+    // the viewport tree settings changed: rebuild the trees on the loaded track
+    let cfg = (settings.trees_viewport, settings.tree_viewport_max, settings.tree_viewport_near_m, settings.tree_viewport_far_m);
+    let changed = last.is_some_and(|l| l != cfg);
+    *last = Some(cfg);
+    let locs: Vec<String> = if changed {
+        for e in &old {
+            commands.entity(e).despawn();
+        }
+        tracks_all.iter().map(|l| l.0.clone()).collect()
+    } else {
+        tracks_new.iter().map(|l| l.0.clone()).collect()
+    };
+    for loc_name in &locs {
+        let loc = TrackLocation(loc_name.clone());
+        let loc = &loc;
         hidden.0.clear();
-        if std::env::var("LMU_TREES").as_deref() == Ok("0") {
+        if std::env::var("LMU_TREES").as_deref() == Ok("0") || !settings.trees_viewport {
             continue;
         }
         let f = models_dir().join("pbr/trees/placements").join(format!("{}.json", loc.0));
@@ -92,8 +110,8 @@ pub fn spawn_trees(
             continue;
         };
         // LOD switch and far limit (metres), with a cross-fade band
-        let near = env_f("LMU_TREE_NEAR_M", 150.0);
-        let far = env_f("LMU_TREE_FAR_M", 4000.0);
+        let near = env_f("LMU_TREE_NEAR_M", settings.tree_viewport_near_m);
+        let far = env_f("LMU_TREE_FAR_M", settings.tree_viewport_far_m);
         let lod1 = VisibilityRange { start_margin: 0.0..0.0, end_margin: near..near + 20.0, use_aabb: false };
         let card = VisibilityRange { start_margin: near..near + 20.0, end_margin: far..far + 200.0, use_aabb: false };
         let mut parts = Vec::new();
@@ -107,7 +125,7 @@ pub fn spawn_trees(
             parts.push(e.clone());
         }
         // the viewport thins big forests (Barcelona has 100k trees); renders keep all
-        let cap = env_f("LMU_TREE_MAX", 30000.0).max(1.0) as usize;
+        let cap = env_f("LMU_TREE_MAX", settings.tree_viewport_max as f32).max(1.0) as usize;
         let step = pl.trees.len().div_ceil(cap).max(1);
         let mut n = 0;
         let mut batch = Vec::new();
@@ -135,22 +153,36 @@ pub fn spawn_trees(
     }
 }
 
-/// Hide the track's own billboard trees once their scene entities exist.
+/// Marks a billboard-tree entity this module hid.
+#[derive(Component)]
+pub struct HiddenBillboard;
+
+/// Hide the track's own billboard trees once their scene entities exist
+/// (and bring them back if the scanned trees are turned off).
 pub fn hide_billboard_trees(
+    mut commands: Commands,
     hidden: Res<HiddenTreeMats>,
-    mut q: Query<(Ref<bevy::gltf::GltfMaterialName>, &mut Visibility), Without<ScannedTree>>,
+    mut q: Query<(Entity, Ref<bevy::gltf::GltfMaterialName>, &mut Visibility), (Without<ScannedTree>, Without<HiddenBillboard>)>,
+    mut ours: Query<(Entity, &mut Visibility), With<HiddenBillboard>>,
     mut last: Local<usize>,
 ) {
     if hidden.0.is_empty() {
+        if *last != 0 {
+            for (e, mut v) in &mut ours {
+                *v = Visibility::Inherited;
+                commands.entity(e).remove::<HiddenBillboard>();
+            }
+        }
         *last = 0;
         return;
     }
     // the list can arrive after the track entities: sweep everything once then
     let sweep = *last != hidden.0.len();
     *last = hidden.0.len();
-    for (n, mut v) in &mut q {
-        if (sweep || n.is_added()) && hidden.0.contains(&n.0) && *v != Visibility::Hidden {
+    for (e, n, mut v) in &mut q {
+        if (sweep || n.is_added()) && hidden.0.contains(&n.0) {
             *v = Visibility::Hidden;
+            commands.entity(e).insert(HiddenBillboard);
         }
     }
 }

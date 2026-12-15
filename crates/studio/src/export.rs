@@ -1059,7 +1059,8 @@ fn launch_blender(
             .args(["--user", "--scope", "--quiet", "-p"])
             .arg(format!(
                 "MemoryMax={}",
-                std::env::var("LMU_BLENDER_MEM").unwrap_or_else(|_| "26G".into())
+                std::env::var("LMU_BLENDER_MEM")
+                    .unwrap_or_else(|_| format!("{:.0}G", crate::settings::AppSettings::load().blender_mem_gb))
             ))
             .args(["nice", "-n", "10"])
             // line-buffered stdout, so the "Sample n/m" progress reaches the log live
@@ -1069,6 +1070,13 @@ fn launch_blender(
     } else {
         std::process::Command::new(&blender)
     };
+    // ⚙ Settings: trees, backdrop, texture cap (an LMU_* already set in the
+    // studio's own environment wins)
+    for (k, v) in crate::settings::AppSettings::load().render_env() {
+        if std::env::var(k).is_err() {
+            cmd.env(k, v);
+        }
+    }
     let mut child = cmd
         .arg("-b")
         .arg("--factory-startup")

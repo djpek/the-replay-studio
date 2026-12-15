@@ -153,8 +153,16 @@ def main():
     grid(30.0, NEAR)
     grid(120.0, R_OUT, hole=NEAR - 120.0, sink=3.0)
     V = np.concatenate(verts)
+    # forest map on a 60 m grid in track coords, for colouring the game's own
+    # far terrain without touching its shape
+    FS, FH = 60.0, 12000.0
+    gx = np.arange(cx - FH, cx + FH + 0.1, FS)
+    gy = np.arange(cy - FH, cy + FH + 0.1, FS)
+    GX, GY = np.meshgrid(gx, gy)
+    fgrid = sample(forest, GX, GY).astype(np.float16)
     out = os.path.join(MODELS, "terrain", f"{track}_backdrop.npz")
-    np.savez_compressed(out, verts=V, tris=np.concatenate(tris), forest=np.concatenate(fz))
+    np.savez_compressed(out, verts=V, tris=np.concatenate(tris), forest=np.concatenate(fz),
+                        fgrid=fgrid, fgrid_origin=np.array([gx[0], gy[0], FS]))
     print(f"{len(V)} verts -> {os.path.normpath(out)} ({os.path.getsize(out) / 1e6:.1f} MB)")
 
 
