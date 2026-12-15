@@ -544,6 +544,13 @@ def _texture_index():
     return _TEX_INDEX[0]
 
 
+PROP_ALIASES = {
+    "cmwladvertled": ("advertisementsled", "advertisements_led"),    # LED screens on the overhead gantries
+    "cmwladvertpanel": ("advertisementswec",),
+}
+LED_MATERIALS = ("cmwladvertled",)
+
+
 def _prop_family(name, idx):
     """The texture family for a material name: exact, or a close variant
     (TSO_OVERHEADS -> tso_overheads_spa, JUMBOSCREENS -> jumboscreen), and
@@ -552,6 +559,10 @@ def _prop_family(name, idx):
     # glTF splits a model's materials as <Model>_material_<n> (Bld_House_001_material_1)
     m = re.sub(r"_material_?\d*$", "", m)
     has_alb = lambda f: any(k in idx[f] for k in ("alb", "alba", "albr"))
+    # materials whose texture is named differently in the game's packs
+    for f in PROP_ALIASES.get(m, ()):
+        if f in idx and has_alb(f):
+            return f
     if m in idx and has_alb(m):
         return m
     c = [f for f in idx if (f.startswith(m + "_") or f == m.rstrip("s") or f + "s" == m
@@ -865,6 +876,11 @@ def fill_untextured_props(objs):
                     nt.links.new(nmap.outputs["Normal"], bs.inputs["Normal"])
                 except Exception:  # noqa: BLE001
                     pass
+            if base_name(m.name).lower() in LED_MATERIALS:
+                # LED screen: it lights itself
+                if bs.inputs.get("Emission Color") is not None:
+                    nt.links.new(tex.outputs["Color"], bs.inputs["Emission Color"])
+                    bs.inputs["Emission Strength"].default_value = float(os.environ.get("LMU_LED_STRENGTH", "1.2"))
             done.append(f"{base_name(m.name)}<-{os.path.basename(alb)}")
     if done:
         print(f"prop textures from other LMU builds: {len(done)} ({', '.join(done[:12])}{' ...' if len(done) > 12 else ''})", flush=True)
@@ -1105,6 +1121,7 @@ def add_ferns(shot, track_objs):
         at.data.foreach_set("value", vals)
     ob = bpy.data.objects.new("lmu_ferns", me)
     bpy.context.scene.collection.objects.link(ob)
+    light_foliage(ob, keep_glossy=False)
     ng = bpy.data.node_groups.new("lmu_fern_scatter", "GeometryNodeTree")
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
     ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
@@ -1208,6 +1225,41 @@ def _mow_stripes(nt, col):
 
 
 USER_PBR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "pbr", "user")
+
+
+def cheap_cutouts(mat):
+    """Leaf / blade cut-outs are see-through only to the camera: bounce and
+    shadow rays treat them as solid, so a ray stops at the first leaf instead
+    of threading through dozens of alpha layers (the big cost of foliage in
+    Cycles). The camera still sees every leaf edge."""
+    if not mat or not mat.use_nodes or mat.get("lmu_cheap_alpha"):
+        return
+    nt = mat.node_tree
+    for bs in [n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"]:
+        a = bs.inputs["Alpha"]
+        if not a.is_linked:
+            continue
+        src = a.links[0].from_socket
+        lp = nt.nodes.new("ShaderNodeLightPath")
+        inv = nt.nodes.new("ShaderNodeMath")
+        inv.operation = "SUBTRACT"
+        inv.inputs[0].default_value = 1.0
+        nt.links.new(lp.outputs["Is Camera Ray"], inv.inputs[1])
+        mx = nt.nodes.new("ShaderNodeMath")
+        mx.operation = "MAXIMUM"
+        nt.links.new(src, mx.inputs[0])
+        nt.links.new(inv.outputs[0], mx.inputs[1])
+        nt.links.new(mx.outputs[0], a)
+    mat["lmu_cheap_alpha"] = True
+
+
+def light_foliage(ob, keep_glossy=True):
+    """Ray types foliage doesn't need: smoke (volume) and glass
+    (transmission) rays skip it; reflections stay unless keep_glossy=False."""
+    for attr, val in (("visible_volume_scatter", False), ("visible_transmission", False),
+                      ("visible_glossy", keep_glossy)):
+        if hasattr(ob, attr):
+            setattr(ob, attr, val)
 
 
 def add_grass_clumps(shot, track_objs):
@@ -1386,6 +1438,13 @@ def add_grass_clumps(shot, track_objs):
         at.data.foreach_set("value", vals)
     ob = bpy.data.objects.new("lmu_grass", me)
     bpy.context.scene.collection.objects.link(ob)
+    light_foliage(ob, keep_glossy=False)
+    if os.environ.get("LMU_CHEAP_FOLIAGE", "1") != "0":
+        # grass far from the camera: solid for bounce / shadow rays
+        for o in col.objects:
+            if not o.name.endswith("_LOD0"):
+                for m in o.data.materials:
+                    cheap_cutouts(m)
     ng = bpy.data.node_groups.new("lmu_grass_scatter", "GeometryNodeTree")
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
     ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
@@ -1634,6 +1693,9 @@ def _tree_library():
                         m.blend_method = "HASHED"
                     except Exception:  # noqa: BLE001
                         pass
+            if lod >= 1 and os.environ.get("LMU_CHEAP_FOLIAGE", "1") != "0":
+                for m in o.data.materials:
+                    cheap_cutouts(m)
             info.append((var, lod, e["height"], e["width"], e.get("kind", "conifer")))
     col.hide_render = True
     col.hide_viewport = True
@@ -1813,6 +1875,7 @@ def replace_trees(shot, track_objs):
         a.data.foreach_set("value", vals)
     ob = bpy.data.objects.new("lmu_trees", me)
     bpy.context.scene.collection.objects.link(ob)
+    light_foliage(ob)
     ng = bpy.data.node_groups.new("lmu_tree_scatter", "GeometryNodeTree")
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
     ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
@@ -7159,7 +7222,7 @@ def build(shot):
         # scanned trees: looking through a forest crosses many leaf/card
         # cutouts; past the limit Cycles paints black blocks
         if bpy.data.objects.get("lmu_trees"):
-            cyc.transparent_max_bounces = int(os.environ.get("LMU_TREE_ALPHA_BOUNCES", "48"))
+            cyc.transparent_max_bounces = int(os.environ.get("LMU_TREE_ALPHA_BOUNCES", "24"))
         # gravel dust smoke needs multiple scattering to look like bright dust
         # (single scattering turns a dense cloud grey); only when there is some
         if any(o.type == "VOLUME" and o.name.startswith("fx_smoke") for o in bpy.data.objects):
