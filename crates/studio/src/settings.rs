@@ -105,10 +105,10 @@ pub fn settings_ui(
         .anchor(egui::Align2::LEFT_TOP, [545.0, 8.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.selectable_label(s.open, "⚙ Settings").on_hover_text("Memory caps, trees and terrain").clicked() {
+                if ui.add(egui::Button::new("⚙ Settings").selected(s.open)).on_hover_text("Memory caps, trees and terrain").clicked() {
                     s.open = !s.open;
                 }
-                if ui.selectable_label(snd.open, "🔊 Sound").on_hover_text("Tyre squeal, kerbs, mic; redo a render's sound").clicked() {
+                if ui.add(egui::Button::new("🔊 Sound").selected(snd.open)).on_hover_text("Tyre squeal, kerbs, mic; redo a render's sound").clicked() {
                     snd.open = !snd.open;
                 }
             });
@@ -119,7 +119,7 @@ pub fn settings_ui(
     let before = s.clone();
     let mut open = s.open;
     let ram = total_ram_gb();
-    egui::Window::new("⚙ Settings").open(&mut open).resizable(false).default_width(380.0).show(ctx, |ui| {
+    egui::Window::new("⚙ Settings").open(&mut open).resizable(true).default_width(380.0).max_width(560.0).vscroll(true).show(ctx, |ui| {
         ui.heading("Memory");
         ui.add(egui::Slider::new(&mut s.blender_mem_gb, 8.0..=(ram - 4.0).max(8.0)).suffix(" GB").text("Blender render RAM cap"))
             .on_hover_text(format!(

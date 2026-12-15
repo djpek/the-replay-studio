@@ -169,7 +169,7 @@ pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, captur
     let ctx = contexts.ctx_mut();
     let before = s.clone();
     let mut open = s.open;
-    egui::Window::new("🔊 Sound").open(&mut open).resizable(false).default_width(420.0).show(ctx, |ui| {
+    egui::Window::new("🔊 Sound").open(&mut open).resizable(true).default_width(430.0).max_width(640.0).vscroll(true).show(ctx, |ui| {
         ui.heading("Tyres");
         ui.add(egui::Slider::new(&mut s.squeal_volume, 0.0..=4.0).text("tyre squeal volume"))
             .on_hover_text("Squeal mixed on top of the game's own tyre sounds (which sit far under the engine). 0 = off.");
@@ -235,7 +235,7 @@ pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, captur
         });
         ui.separator();
         ui.heading("Redo the sound of a finished render");
-        ui.label("Rebuilds just the sound with the settings above and swaps it into the video (and Jellyfin). The picture isn't rendered again: about a minute.");
+        ui.add(egui::Label::new("Rebuilds just the sound with the settings above and swaps it into the video (and Jellyfin). The picture isn't rendered again: about a minute.").wrap());
         if s.renders.is_empty() || ui.small_button("↻ refresh list").clicked() {
             s.scan_renders();
         }
