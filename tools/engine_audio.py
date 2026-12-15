@@ -1055,7 +1055,23 @@ def main():
         # tyre squeal only when the car really slides sideways. The old cornering
         # (lateral g) and braking guesses made every car squeal in every corner
         # and braking zone once the tyre sounds actually played (Dec 14)
-        slip = np.clip((side - 2.5) * 1.3, 0, 40)
+        # LMU_SLIP_START: sideways m/s where the squeal starts (2.5 = only real slides;
+        # ~1.2 also lets a hard-loaded tyre scrub / squeal mid-corner, like on TV)
+        slip = np.clip((side - float(os.environ.get("LMU_SLIP_START", "2.5"))) * 1.3, 0, 40)
+        # LMU_SQUEAL_G: also a tyre squeal on the hardest cornering (lateral g over
+        # this, e.g. 1.8 = only Eau Rouge / Pouhon-type corners), rising over 0.6 g
+        if os.environ.get("LMU_SQUEAL_G"):
+            sp_f = np.linalg.norm(vh, axis=1)
+            hd = np.unwrap(np.arctan2(vh[:, 0], vh[:, 2] + 1e-9))
+            yaw = np.gradient(hd) / max(1e-6, float(tf[1] - tf[0]) if len(tf) > 1 else 1.0)
+            latg = np.abs(sp_f * yaw) / 9.81
+            latg = np.where(present & (sp_f > 15), latg, 0)
+            latg = np.convolve(latg, np.ones(7) / 7, mode="same")
+            g0 = float(os.environ["LMU_SQUEAL_G"])
+            corner = np.interp(t_emit, tf, np.clip((latg - g0) / 0.6, 0, 1)) * 6.0
+            slip = np.maximum(slip, corner)
+            print(f"  car {car.get('id', '?')}: hard-cornering squeal {100 * (corner > 0.5).mean():.0f}% of the time "
+                  f"(max {latg.max():.1f} g)")
         if os.environ.get("LMU_SLIP_DEBUG"):
             print(f"  slipdbg car {car.get('id')}: slip>2 {100*(slip>2).mean():.0f}% of time, side>4 {100*(side>4).mean():.0f}%")
         if (side_f > 4).any():
