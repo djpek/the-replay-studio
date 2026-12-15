@@ -924,6 +924,7 @@ def main():
     right = np.array([cam_right(q) for q in camq])
     L = np.zeros(n, dtype=np.float32)
     R = np.zeros(n, dtype=np.float32)
+    DIFF = np.zeros(n, dtype=np.float32)          # hidden cars' diffuse sound
     snd_cache = {}
     used = 0
     onboard_speed = None
@@ -1195,46 +1196,60 @@ def main():
         i0 = np.clip(src.astype(np.int64), 0, n - 2)
         fr = (src - i0).astype(np.float32)
         mono = mono[i0] * (1 - fr) + mono[i0 + 1] * fr
-        # air and ground soak up the highs with distance: a car 100+ m away is a
-        # dull roar, not its engine's 3-5 kHz overtones (which, swept by the
-        # Doppler shift as each car went by, chirped like birdsong).
-        # LMU_AIR_DAMP scales it (0 = off).
+        # --- propagation: one 3-band split (<1.2 kHz, 1.2-3.5 kHz, >3.5 kHz) per car,
+        # gains per band from real air absorption (ISO 9613-ish, ~20 C / 70 %:
+        # ~0.4 / 1.2 / 5 dB per 100 m), the bend over / round whatever blocks the
+        # line (Maekawa, from the traced sound paths), and the car's body shadowing
+        # its exhaust. Absorption rises with the square of the pitch, so a car
+        # 300 m away keeps some rasp, not a 1.8 kHz muffled hum (Dec 15).
+        # Everything the car makes (engine, tyres, squeal, kerbs) goes through it.
+        from scipy.signal import butter as _bt, sosfilt as _sf
         _ad = float(os.environ.get("LMU_AIR_DAMP", "1.0"))
-        if _ad > 0:
-            from scipy.signal import lfilter as _lf
-            d_s = np.interp(ts, tf, np.where(present, dist, 1e4))
-            fc = np.clip(16000.0 * (10.0 / np.maximum(d_s, 10.0)) ** (0.75 * _ad), 1800.0, 16000.0)
-            B = 1024
-            y = np.empty_like(mono)
-            z1 = z2 = np.zeros(1)
-            for b0 in range(0, n, B):
-                a1 = float(np.exp(-2 * np.pi * fc[min(n - 1, b0 + B // 2)] / SR))
-                seg, z1 = _lf([1 - a1], [1, -a1], mono[b0:b0 + B], zi=z1)
-                seg, z2 = _lf([1 - a1], [1, -a1], seg, zi=z2)
-                y[b0:b0 + B] = seg
-            mono = y.astype(np.float32)
+        d_s = np.interp(ts, tf, np.where(present, dist, 1e4))
+        lo_b = _sf(_bt(2, 1200, "low", fs=SR, output="sos"), mono).astype(np.float32)
+        rest = mono - lo_b
+        mid_b = _sf(_bt(2, 3500, "low", fs=SR, output="sos"), rest).astype(np.float32)
+        hi_b = rest - mid_b
+        att = [0.004 * _ad * d_s, 0.012 * _ad * d_s, 0.05 * _ad * d_s]          # dB
         ci_a = acou_ids.get(str(car.get("id"))) if acou is not None else None
+        occl = np.zeros(n, dtype=np.float32)
         if ci_a is not None and not _rides:
-            # what's in the way: the sound bends over / round it (Maekawa: the
-            # longer the detour and the higher the pitch, the more it loses), and
-            # the car's own body shadows the exhaust when it comes at the camera
-            from scipy.signal import butter as _bt, sosfilt as _sf
             tA = acou["frames"] / fps
             occ_k = float(os.environ.get("LMU_OCCLUSION", "1.0"))
-            dl = np.interp(ts, tA, acou["delta"][ci_a]) * occ_k
+            # smooth the traced detour over ~0.25 s so cars don't pump in and out
+            dl_f = acou["delta"][ci_a].astype(np.float64)
+            w_ = max(1, int(round(0.25 * fps / max(1, int(acou["step"])))))
+            dl_f = np.convolve(np.pad(dl_f, w_, mode="edge"), np.ones(2 * w_ + 1) / (2 * w_ + 1), mode="same")[w_:-w_]
+            dl = np.interp(ts, tA, dl_f) * occ_k
             rc = np.interp(ts, tA, acou["rear_cos"][ci_a])
-
-            def _att(f):
-                N = 2 * dl * f / SPEED_OF_SOUND
-                return np.minimum(10 * np.log10(3 + 20 * N) - 10 * np.log10(3), 24.0)
             front = np.clip((1 - rc) / 2, 0, 1)
-            g_lo = 10 ** (-(_att(250.0) + 2.0 * front) / 20)
-            g_hi = 10 ** (-(_att(2500.0) + 7.0 * front) / 20)
-            lo = _sf(_bt(2, 700, "low", fs=SR, output="sos"), mono).astype(np.float32)
-            mono = (lo * g_lo + (mono - lo) * g_hi).astype(np.float32)
-            if (dl > 1).any():
-                print(f"  car {car.get('id', '?')}: blocked {100 * (dl > 1).mean():.0f}% of the time "
-                      f"(detour up to {dl.max():.0f} m)")
+            for b, (f_, sh) in enumerate(((500.0, 1.5), (2000.0, 4.0), (6000.0, 7.0))):
+                N = 2 * dl * f_ / SPEED_OF_SOUND
+                att[b] = att[b] + np.minimum(10 * np.log10(3 + 20 * N) - 10 * np.log10(3), 22.0) + sh * front
+            occl = np.clip(dl / 6.0, 0, 1).astype(np.float32)        # how hidden: for the diffuse send
+            near_ = d_s < 400
+            if ((dl > 1) & near_).any():
+                print(f"  car {car.get('id', '?')}: blocked {100 * ((dl > 1) & near_).sum() / max(1, near_.sum()):.0f}% of its time in earshot")
+        # a hidden car is still heard through the diffuse sound off the hills,
+        # trees and stands round it: send that share to a long reverb (below)
+        diffuse = (lo_b * 10 ** (-0.004 * _ad * d_s / 20) + 0.3 * mid_b * 10 ** (-0.012 * _ad * d_s / 20)) * occl
+        mono = (lo_b * 10 ** (-att[0] / 20) + mid_b * 10 ** (-att[1] / 20) + hi_b * 10 ** (-att[2] / 20)).astype(np.float32)
+        # ground reflection: the second path off the track surface, a few ms
+        # later; its interference with the direct sound is the "flanging" of a
+        # car going past. Only where the direct path is open.
+        if os.environ.get("LMU_GROUND_REFLECT", "1") != "0" and not _rides:
+            hs = 0.45
+            hv = np.abs(cam[:, 1] - pos[:, 1])
+            hr = np.maximum(1.5, hv)
+            horiz = np.sqrt(np.maximum(dist ** 2 - hv ** 2, 0.0))
+            d_dir = np.sqrt(horiz ** 2 + (hr - hs) ** 2)
+            d_ref = np.sqrt(horiz ** 2 + (hr + hs) ** 2)
+            extra = np.interp(ts, tf, np.where(present, d_ref - d_dir, 0.0))
+            te = np.clip(t_emit - extra / SPEED_OF_SOUND, 0, tf[-1]) * SR
+            j0 = np.clip(te.astype(np.int64), 0, n - 2)
+            fj = (te - j0).astype(np.float32)
+            gref = onepole(src_mono[j0] * (1 - fj) + src_mono[j0 + 1] * fj, 0.45)   # tarmac / grass take the top off
+            mono = mono + gref * (0.55 * (1.0 - occl) * 10 ** (-att[0] / 20)).astype(np.float32)
         # distance falloff + stereo pan
         # LMU_AUDIO_FOCUS=<car id>: a trackside effects mic near that car (TV
         # style) -- it's never heard from further than LMU_AUDIO_FOCUS_M (40 m)
@@ -1258,6 +1273,8 @@ def main():
         else:
             L += mono * gain * np.sqrt(0.5 * (1 - pan)).astype(np.float32)
             R += mono * gain * np.sqrt(0.5 * (1 + pan)).astype(np.float32)
+            if acou is not None:
+                DIFF[:] += (diffuse * gain * 0.35 * float(os.environ.get("LMU_REVERB", "1.0"))).astype(np.float32)
             # echoes off the hard surfaces round the camera: each its own path
             # length, so its own delay and Doppler, from where it really is
             echo_k = float(os.environ.get("LMU_ECHO", "1.0"))
@@ -1294,6 +1311,9 @@ def main():
         rv_len = float(np.clip(0.6 + float(acou["mean_range"]) / 150.0, 0.7, 2.2))
         print(f"  reverb from the surroundings: wet {rv_wet:.2f}, tail {rv_len:.1f} s")
         mix = reverb(np.stack([L, R], axis=1), wet=rv_wet, length=rv_len)
+        if np.abs(DIFF).max() > 0:
+            dwet = reverb(np.stack([DIFF, DIFF], axis=1), wet=1.0, length=max(rv_len, 1.6))
+            mix = mix + dwet
     else:
         mix = np.stack([L, R], axis=1) if onboard else reverb(np.stack([L, R], axis=1))
     if onboard and cockpit_bank:
