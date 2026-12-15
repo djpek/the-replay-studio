@@ -640,6 +640,166 @@ def upgrade_track_textures(objs):
     print(f"track textures: {done} swapped for full-size versions (+{mp:.0f} Mpx)", flush=True)
 
 
+def _img_mean(img):
+    """Mean RGB of an image (sampled), for normalising detail layers."""
+    try:
+        n = img.size[0] * img.size[1]
+        if not n:
+            return None
+        px = np.empty(n * img.channels, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        px = px.reshape(-1, img.channels)[::97, :3]
+        return px.mean(0)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def relayer_ground(objs):
+    """LMU's road and terrain shaders stack several texture layers; the
+    export wires only the first, so the track, run-off and grass come out as
+    one flat colour. Rebuild the stack from the game's own layers:
+      roads / run-off: base strip x aggregate grain (ova / ov, world-tiled,
+        normalised so the colour stays), darkened by the rubber/wear masks
+        (bwm, Gr), roughness from the base map's alpha;
+      grass: the four grass layers blended by the variation mask (Mx) plus a
+        slow world-space variation so big areas aren't one tone;
+      gravel: the stone overlay over the base strip.
+    LMU_GROUND_LAYERS=0 turns it off."""
+    if os.environ.get("LMU_GROUND_LAYERS") == "0":
+        return
+    seen, n_road, n_grass, n_grvl = set(), 0, 0, 0
+    tile = float(os.environ.get("LMU_GROUND_TILE_M", "3.0"))
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or m.name in seen or not m.use_nodes:
+                continue
+            seen.add(m.name)
+            nt = m.node_tree
+            bs = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bs is None or not bs.inputs["Base Color"].is_linked:
+                continue
+            base = bs.inputs["Base Color"].links[0].from_node
+            if base.type != "TEX_IMAGE" or not base.image:
+                continue
+            tex = {n.image.name.lower(): n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image and n.image.size[0]}
+
+            def find(*keys):
+                for k, n in tex.items():
+                    if any(x in k for x in keys):
+                        return n
+                return None
+            N, L = nt.nodes.new, nt.links.new
+            bname = base.image.name.lower()
+
+            def world_uv(scale):
+                g = N("ShaderNodeNewGeometry")
+                vm = N("ShaderNodeVectorMath")
+                vm.operation = "SCALE"
+                L(g.outputs["Position"], vm.inputs[0])
+                vm.inputs["Scale"].default_value = 1.0 / scale
+                return vm.outputs[0]
+
+            def mult(col_socket, fac_socket_or_val, strength=1.0):
+                mx = N("ShaderNodeMix")
+                mx.data_type = "RGBA"
+                mx.blend_type = "MULTIPLY"
+                mx.inputs["Factor"].default_value = strength
+                L(col_socket, mx.inputs[6])
+                if isinstance(fac_socket_or_val, (int, float)):
+                    mx.inputs[7].default_value = (fac_socket_or_val,) * 3 + (1,)
+                else:
+                    L(fac_socket_or_val, mx.inputs[7])
+                return mx.outputs[2]
+
+            def mask_darken(col, img_node, channel, amount):
+                sep = N("ShaderNodeSeparateColor")
+                L(img_node.outputs["Color"], sep.inputs["Color"])
+                mr = N("ShaderNodeMapRange")
+                L(sep.outputs[channel], mr.inputs["Value"])
+                mr.inputs["To Min"].default_value = 1.0
+                mr.inputs["To Max"].default_value = 1.0 - amount
+                return mult(col, mr.outputs["Result"])
+
+            col = base.outputs["Color"]
+            grass = [find(f"grass{c}_") for c in "abcd"]
+            if "grass" in bname and all(grass):
+                # four grass layers by the variation mask, then slow variation
+                mxn = find("_mx_", "main_mx")
+                a_, b_, c_, d_ = grass
+                cur = a_.outputs["Color"]
+                if mxn is not None:
+                    sep = N("ShaderNodeSeparateColor")
+                    L(mxn.outputs["Color"], sep.inputs["Color"])
+                    for layer, ch, k in ((b_, "Green", 1.0), (c_, "Red", 0.7)):
+                        mx = N("ShaderNodeMix")
+                        mx.data_type = "RGBA"
+                        mr = N("ShaderNodeMath")
+                        mr.operation = "MULTIPLY"
+                        L(sep.outputs[ch], mr.inputs[0])
+                        mr.inputs[1].default_value = k
+                        L(mr.outputs[0], mx.inputs["Factor"])
+                        L(cur, mx.inputs[6])
+                        L(layer.outputs["Color"], mx.inputs[7])
+                        cur = mx.outputs[2]
+                noise = N("ShaderNodeTexNoise")
+                noise.inputs["Scale"].default_value = 1.0
+                noise.inputs["Detail"].default_value = 3.0
+                L(world_uv(40.0), noise.inputs["Vector"])
+                mr = N("ShaderNodeMapRange")
+                L(noise.outputs["Fac"], mr.inputs["Value"])
+                mr.inputs["From Min"].default_value = 0.35
+                mr.inputs["From Max"].default_value = 0.65
+                mx = N("ShaderNodeMix")
+                mx.data_type = "RGBA"
+                L(mr.outputs["Result"], mx.inputs["Factor"])
+                L(cur, mx.inputs[6])
+                L(d_.outputs["Color"], mx.inputs[7])
+                cur = mx.outputs[2]
+                bright = N("ShaderNodeMapRange")
+                L(noise.outputs["Fac"], bright.inputs["Value"])
+                bright.inputs["To Min"].default_value = 0.85
+                bright.inputs["To Max"].default_value = 1.12
+                comb = N("ShaderNodeCombineColor")
+                for k in ("Red", "Green", "Blue"):
+                    L(bright.outputs["Result"], comb.inputs[k])
+                col = mult(cur, comb.outputs["Color"])
+                n_grass += 1
+            elif "gravel" in bname or "grvl" in bname:
+                ov = find("gravel_ova", "_ova")
+                if ov is None:
+                    continue
+                L(world_uv(tile * 0.7), ov.inputs["Vector"])
+                mean = _img_mean(ov.image)
+                k = 1.0 / max(0.05, float(mean.mean())) if mean is not None else 1.6
+                col = mult(col, mult(ov.outputs["Color"], k), 0.85)
+                n_grvl += 1
+            elif any(x in bname for x in ("road", "runoff", "asphalt", "track_rd")):
+                ov = find("asphalt_ova", "_ova", "decal_a_ov", "_ov_")
+                if ov is not None:
+                    L(world_uv(tile), ov.inputs["Vector"])
+                    mean = _img_mean(ov.image)
+                    k = 1.0 / max(0.05, float(mean.mean())) if mean is not None else 1.6
+                    col = mult(col, mult(ov.outputs["Color"], k), 0.8)
+                bwm = find("_bwm")
+                if bwm is not None:
+                    col = mask_darken(col, bwm, "Green", 0.35)
+                gr = find("main_gr_")
+                if gr is not None:
+                    col = mask_darken(col, gr, "Green", 0.25)
+                if not bs.inputs["Roughness"].is_linked and "albr" in bname:
+                    mr = N("ShaderNodeMapRange")
+                    L(base.outputs["Alpha"], mr.inputs["Value"])
+                    mr.inputs["To Min"].default_value = 0.45
+                    mr.inputs["To Max"].default_value = 0.95
+                    L(mr.outputs["Result"], bs.inputs["Roughness"])
+                n_road += 1
+            else:
+                continue
+            L(col, bs.inputs["Base Color"])
+    print(f"ground layers rebuilt: {n_road} road/run-off, {n_grass} grass, {n_grvl} gravel materials", flush=True)
+
+
 def fill_untextured_props(objs):
     """Shared trackside props (parked cars, trucks, trailers, motorhomes, tents,
     the TV cameraman, gantries...) live in LMU's common packs, so a track build
@@ -5710,6 +5870,12 @@ def build(shot):
             upgrade_track_textures(objs)
         except Exception as e:  # noqa: BLE001
             print(f"texture upgrade failed: {e}", flush=True)
+        try:
+            relayer_ground(objs)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            print(f"ground layers failed: {e}", flush=True)
         # Cycles on an 8 GB card: leave out track pieces that are both outside
         # the camera's view and far away (they can't show up in reflections).
         for o in objs:
