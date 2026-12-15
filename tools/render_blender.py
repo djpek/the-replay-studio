@@ -706,6 +706,234 @@ def _backdrop_material():
     return m
 
 
+TREE_MAT_RE = re.compile(r"^(FOLIAGE_TREES?[A-Z0-9_]*|TREE[A-Z0-9]?|FOLIAGE_?0?\d+)$", re.I)
+TREE_SKIP_RE = re.compile(r"PALM|HEDGE|BUSH|SHRUB|LINE|GRASS", re.I)
+
+
+def _tree_library():
+    """The LOD'd scanned trees (tools/build_tree_lods.py), each LOD of each
+    variant one object in a hidden collection, base at the origin.
+    Returns (collection, [(variant, lod, height, width, kind)]) in collection order."""
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "pbr", "trees")
+    jf = os.path.join(d, "trees.json")
+    if not os.path.exists(jf):
+        return None, []
+    idx = json.load(open(jf))
+    col = bpy.data.collections.new("lmu_tree_lib")
+    bpy.context.scene.collection.children.link(col)
+    lay = bpy.context.view_layer.layer_collection.children[col.name]
+    lay.exclude = False
+    info = []
+    for var in sorted(idx):
+        e = idx[var]
+        for lod in (0, 1, 2):
+            f = os.path.join(d, e.get(f"lod{lod}", ""))
+            if not e.get(f"lod{lod}") or not os.path.exists(f):
+                continue
+            before = set(bpy.data.objects)
+            bpy.ops.import_scene.gltf(filepath=f)
+            new = [o for o in bpy.data.objects if o not in before]
+            meshes = [o for o in new if o.type == "MESH"]
+            if not meshes:
+                continue
+            o = meshes[0]
+            for x in new:
+                for c in list(x.users_collection):
+                    c.objects.unlink(x)
+                if x is not o:
+                    bpy.data.objects.remove(x)
+            o.parent = None
+            o.matrix_world = Matrix.Identity(4)
+            o.name = f"tree_{var}_lod{lod}"
+            col.objects.link(o)
+            for m in o.data.materials:
+                if m and m.use_nodes:
+                    try:
+                        m.blend_method = "HASHED"
+                    except Exception:  # noqa: BLE001
+                        pass
+            info.append((var, lod, e["height"], e["width"], e.get("kind", "conifer")))
+    col.hide_render = True
+    col.hide_viewport = True
+    return col, info
+
+
+def replace_trees(shot, track_objs):
+    """Swap the track's flat billboard trees for scanned 3D trees, on every
+    track. Each billboard card (a vertical quad with a tree material) becomes
+    1-4 trees standing where it stood, scaled to its height; narrow cards get
+    conifers, wide ones the leafy tree. Palms, hedges, bushes and tree-line
+    walls are left alone. Trees near the camera path use LOD0, further out
+    LOD1, beyond LMU_TREE_CARD_M the baked cards. All one geometry-nodes
+    instancer, so every variant is in memory once.
+    LMU_TREES=0 keeps the original cards; LMU_TREE_MIN_H (3 m) smallest card replaced."""
+    if os.environ.get("LMU_TREES") == "0":
+        return None
+    col, info = _tree_library()
+    if not info:
+        return None
+    min_h = float(os.environ.get("LMU_TREE_MIN_H", "1.0"))
+    near_m = float(os.environ.get("LMU_TREE_LOD0_M", "250"))
+    card_m = float(os.environ.get("LMU_TREE_CARD_M", "1200"))
+    variants = sorted({v for v, *_ in info})
+    vinfo = {v: next(i for i in info if i[0] == v) for v in variants}
+    con = [v for v in variants if vinfo[v][4] == "conifer" and vinfo[v][2] > 4.0]
+    leafy = [v for v in variants if vinfo[v][4] != "conifer"] or con
+    slot = {(v, l): k for k, (v, l, *_ ) in enumerate(info)}
+    cam = np.array([cv(c[0:3]) for c in shot.get("camera") or []], dtype=np.float64)
+    if len(cam) > 400:
+        cam = cam[:: max(1, len(cam) // 400)]
+    P_all, V_all, S_all, R_all = [], [], [], []
+    cards = 0
+    for o in track_objs:
+        if o.type != "MESH" or not o.data.polygons:
+            continue
+        mi = [i for i, m in enumerate(o.data.materials) if m and TREE_MAT_RE.match(base_name(m.name)) and not TREE_SKIP_RE.search(m.name)]
+        if not mi:
+            continue
+        me = o.data
+        nv, npl = len(me.vertices), len(me.polygons)
+        co = np.empty(nv * 3)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        M = np.array(o.matrix_world)
+        W = co @ M[:3, :3].T + M[:3, 3]
+        pm = np.empty(npl, dtype=np.int32)
+        me.polygons.foreach_get("material_index", pm)
+        ls = np.empty(npl, dtype=np.int32)
+        lt = np.empty(npl, dtype=np.int32)
+        me.polygons.foreach_get("loop_start", ls)
+        me.polygons.foreach_get("loop_total", lt)
+        lv = np.empty(len(me.loops), dtype=np.int32)
+        me.loops.foreach_get("vertex_index", lv)
+        sel = np.isin(pm, mi)
+        if not sel.any():
+            continue
+        # vertex islands among the tree faces (label propagation)
+        lab = np.arange(nv)
+        fl = [lv[ls[i]:ls[i] + lt[i]] for i in np.nonzero(sel)[0]]
+        flat = np.concatenate(fl)
+        owner = np.repeat(np.arange(len(fl)), [len(x) for x in fl])
+        for _ in range(12):
+            fm = np.full(len(fl), nv, dtype=np.int64)
+            np.minimum.at(fm, owner, lab[flat])
+            new = lab.copy()
+            np.minimum.at(new, flat, fm[owner])
+            if np.array_equal(new, lab):
+                break
+            lab = new
+        used = np.unique(flat)
+        roots = lab[used]
+        order = np.argsort(roots, kind="stable")
+        r_s, u_s = roots[order], used[order]
+        cuts = np.nonzero(np.diff(r_s))[0] + 1
+        collapse = np.zeros(nv, dtype=bool)
+        for grp in np.split(u_s, cuts):
+            Q = W[grp]
+            h = Q[:, 2].max() - Q[:, 2].min()
+            xy = Q[:, :2] - Q[:, :2].mean(0)
+            if len(Q) < 3 or h < min_h:
+                continue
+            # horizontal axis of the card and its width
+            ev, evec = np.linalg.eigh(xy.T @ xy)
+            ax = evec[:, -1]
+            proj = xy @ ax
+            w = proj.max() - proj.min()
+            if w > h * 3:            # lying flat / ground card
+                continue
+            cards += 1
+            collapse[grp] = True
+            n = int(np.clip(round(w / (0.55 * h)), 1, 4))
+            ctr = Q[:, :2].mean(0)
+            seed = int(abs(ctr[0] * 7.13 + ctr[1] * 3.71) * 100) & 0x7FFFFFFF
+            rng = np.random.default_rng(seed)
+            for k in range(n):
+                off = ((k + 0.5) / n - 0.5) * w * 0.8 if n > 1 else 0.0
+                p = np.array([ctr[0] + ax[0] * off + rng.normal(0, 0.4), ctr[1] + ax[1] * off + rng.normal(0, 0.4), Q[:, 2].min()])
+                pool = leafy if w / n > 0.85 * h else con
+                v = pool[rng.integers(len(pool))]
+                P_all.append(p)
+                V_all.append(v)
+                S_all.append(h / vinfo[v][2] * rng.uniform(0.9, 1.08))
+                R_all.append(rng.uniform(0, 2 * math.pi))
+        if collapse.any():
+            # flatten the replaced cards to nothing (cheaper than deleting faces)
+            c2 = co.copy()
+            ids = np.nonzero(collapse)[0]
+            c2[ids] = co[ids[0]]
+            me.vertices.foreach_set("co", c2.ravel())
+            me.update()
+    # the studio's placements (tools/tree_placements.py), so the render shows
+    # the same trees as the viewport
+    pf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "pbr", "trees",
+                      "placements", f"{shot.get('track_name') or ''}.json")
+    if os.path.exists(pf):
+        pl = json.load(open(pf))
+        vn = pl["variants"]
+        P_all = [cv(t[0:3]) for t in pl["trees"] if vn[t[3]] in vinfo]
+        V_all = [vn[t[3]] for t in pl["trees"] if vn[t[3]] in vinfo]
+        S_all = [t[4] for t in pl["trees"] if vn[t[3]] in vinfo]
+        R_all = [t[5] for t in pl["trees"] if vn[t[3]] in vinfo]
+    if not P_all:
+        bpy.data.collections.remove(col)
+        return None
+    P = np.array(P_all)
+    if len(cam):
+        d = np.full(len(P), 1e9)
+        for i in range(0, len(cam), 32):
+            dd = np.linalg.norm(P[:, None, :] - cam[None, i:i + 32, :], axis=2).min(1)
+            d = np.minimum(d, dd)
+    else:
+        d = np.zeros(len(P))
+    lod = np.where(d < near_m, 0, np.where(d < card_m, 1, 2))
+    idx = np.array([slot.get((v, int(l)), slot.get((v, 1), slot.get((v, 0)))) for v, l in zip(V_all, lod)], dtype=np.int32)
+    me = bpy.data.meshes.new("lmu_trees")
+    me.vertices.add(len(P))
+    me.vertices.foreach_set("co", P.astype(np.float32).ravel())
+    for name, vals, typ in (("tree_idx", idx, "INT"), ("tree_scale", np.array(S_all, np.float32), "FLOAT"), ("tree_yaw", np.array(R_all, np.float32), "FLOAT")):
+        a = me.attributes.new(name, typ, "POINT")
+        a.data.foreach_set("value", vals)
+    ob = bpy.data.objects.new("lmu_trees", me)
+    bpy.context.scene.collection.objects.link(ob)
+    ng = bpy.data.node_groups.new("lmu_tree_scatter", "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    N, L = ng.nodes.new, ng.links.new
+    gi, go = N("NodeGroupInput"), N("NodeGroupOutput")
+    m2p = N("GeometryNodeMeshToPoints")
+    L(gi.outputs["Geometry"], m2p.inputs["Mesh"])
+    ci = N("GeometryNodeCollectionInfo")
+    ci.inputs["Collection"].default_value = col
+    ci.inputs["Separate Children"].default_value = True
+    ci.inputs["Reset Children"].default_value = True
+    ci.transform_space = "ORIGINAL"
+    iop = N("GeometryNodeInstanceOnPoints")
+    L(m2p.outputs["Points"], iop.inputs["Points"])
+    L(ci.outputs[0], iop.inputs["Instance"])
+    iop.inputs["Pick Instance"].default_value = True
+
+    def attr(name, typ):
+        a = N("GeometryNodeInputNamedAttribute")
+        a.data_type = typ
+        a.inputs["Name"].default_value = name
+        return [o for o in a.outputs if o.enabled and o.name == "Attribute"][0]
+    L(attr("tree_idx", "INT"), iop.inputs["Instance Index"])
+    L(attr("tree_scale", "FLOAT"), iop.inputs["Scale"])
+    cmb = N("ShaderNodeCombineXYZ")
+    L(attr("tree_yaw", "FLOAT"), cmb.inputs["Z"])
+    L(cmb.outputs[0], iop.inputs["Rotation"])
+    L(iop.outputs["Instances"], go.inputs["Geometry"])
+    mod = ob.modifiers.new("trees", "NODES")
+    mod.node_group = ng
+    # the library objects must sort in 'info' order inside the collection
+    names = [f"tree_{v}_lod{l}" for v, l, *_ in info]
+    if sorted(names) != names:
+        print("tree library order differs from name order; instance picks may be off", flush=True)
+    print(f"trees: {cards} billboard cards -> {len(P)} scanned trees "
+          f"(LOD0 {int((lod == 0).sum())}, LOD1 {int((lod == 1).sum())}, cards {int((lod == 2).sum())})", flush=True)
+    return ob
+
+
 def add_backdrop(shot, track_objs):
     """Real-terrain hills and forest beyond the track model, out to ~24 km
     (models/terrain/<track>_backdrop.npz, tools/build_backdrop.py). Replaces
@@ -5258,6 +5486,14 @@ def build(shot):
         import traceback
         traceback.print_exc()
         print(f"terrain backdrop failed: {e}", flush=True)
+    try:
+        tr_obj = replace_trees(shot, track_objs)
+        if tr_obj is not None:
+            track_objs.append(tr_obj)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print(f"tree replacement failed: {e}", flush=True)
     LIGHTS.clear()
     LIGHTS.update(shot.get("lights") or {})
     SHOT_CARS[:] = shot.get("cars") or []
@@ -5844,6 +6080,10 @@ def build(shot):
                      ("texture_limit_render", os.environ.get("LMU_TEXTURE_LIMIT", "2048"))):
             if hasattr(cyc, k):
                 setattr(cyc, k, v)
+        # scanned trees: looking through a forest crosses many leaf/card
+        # cutouts; past the limit Cycles paints black blocks
+        if bpy.data.objects.get("lmu_trees"):
+            cyc.transparent_max_bounces = int(os.environ.get("LMU_TREE_ALPHA_BOUNCES", "48"))
         # gravel dust smoke needs multiple scattering to look like bright dust
         # (single scattering turns a dense cloud grey); only when there is some
         if any(o.type == "VOLUME" and o.name.startswith("fx_smoke") for o in bpy.data.objects):

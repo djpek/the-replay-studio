@@ -29,6 +29,7 @@ mod carlights;
 mod ground;
 mod path;
 mod track;
+mod trees;
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
@@ -259,11 +260,16 @@ fn main() {
         )
         .add_systems(Update, live_audio::live_audio.after(camera_control))
         .add_systems(PostUpdate, mips::generate_mips)
+        .init_resource::<trees::HiddenTreeMats>()
+        .init_resource::<trees::TreeMats>()
         .add_systems(
             Update,
             (
                 fps_log,
                 track_no_shadow,
+                trees::spawn_trees,
+                trees::hide_billboard_trees,
+                trees::tree_alpha,
                 idle_while_rendering,
                 free_gpu_for_render,
             ),
@@ -417,7 +423,7 @@ struct UiFlags {
 }
 
 #[derive(Component)]
-struct SceneEntity;
+pub(crate) struct SceneEntity;
 
 #[derive(Component)]
 struct CarVis(u8);
@@ -1326,6 +1332,7 @@ fn load_pending(
             SceneEntity,
             TrackRoot,
             NativeTrack,
+            trees::TrackLocation(t.location.clone()),
         ));
         // already in replay coordinates: nothing to snap
         ground_state.done = true;
