@@ -549,11 +549,16 @@ def _prop_family(name, idx):
     (TSO_OVERHEADS -> tso_overheads_spa, JUMBOSCREENS -> jumboscreen), and
     only one that has a colour map."""
     m = base_name(name).lower()
+    # glTF splits a model's materials as <Model>_material_<n> (Bld_House_001_material_1)
+    m = re.sub(r"_material_?\d*$", "", m)
     has_alb = lambda f: any(k in idx[f] for k in ("alb", "alba", "albr"))
     if m in idx and has_alb(m):
         return m
     c = [f for f in idx if (f.startswith(m + "_") or f == m.rstrip("s") or f + "s" == m
                             or (m.startswith(f) and len(f) >= 6 and len(m) - len(f) <= 6)) and has_alb(f)]
+    if not c and len(m) >= 12:
+        # names cut at 24 characters (GSTAND_RALLYCROSS_PLASTI -> ..._plastic)
+        c = [f for f in idx if f.startswith(m) and has_alb(f)]
     return min(c, key=len) if c else None
 
 
@@ -567,7 +572,7 @@ def fill_untextured_props(objs):
     idx = _texture_index()
     if not idx:
         return
-    seen, done = set(), []
+    seen, done, skipped = set(), [], []
     for o in objs:
         for slot in getattr(o, "material_slots", []):
             m = slot.material
@@ -585,11 +590,19 @@ def fill_untextured_props(objs):
                 continue
             maps = idx[fam]
             alb = maps.get("alb") or maps.get("alba") or maps.get("albr")
+            if alb and alb.lower().endswith(".dds"):
+                # BC7 DDS: Blender opens it as an empty image; use the PNG
+                # copy from tools/dds_cache.py
+                png = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "tex_cache",
+                                   os.path.splitext(os.path.basename(alb))[0] + ".png")
+                if os.path.exists(png):
+                    alb = png
             try:
                 img = bpy.data.images.load(alb, check_existing=True)
             except Exception:  # noqa: BLE001
                 continue
             if not img.size[0]:
+                skipped.append(base_name(m.name))
                 continue
             tex = nt.nodes.new("ShaderNodeTexImage")
             tex.image = img
@@ -610,6 +623,8 @@ def fill_untextured_props(objs):
             done.append(f"{base_name(m.name)}<-{os.path.basename(alb)}")
     if done:
         print(f"prop textures from other LMU builds: {len(done)} ({', '.join(done[:12])}{' ...' if len(done) > 12 else ''})", flush=True)
+    if skipped:
+        print(f"prop textures that wouldn't load (python3 tools/dds_cache.py): {', '.join(skipped[:12])}", flush=True)
 
 
 def _backdrop_material():
