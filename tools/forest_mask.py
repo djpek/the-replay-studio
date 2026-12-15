@@ -80,6 +80,31 @@ for e in osm["elements"]:
             img.putpixel((int(x), int(y)), 4)
             singles += 1
 mask = np.asarray(img).copy()
+# tree cover OSM doesn't map (parks, gardens, field edges): where the 30 m surface model is
+# rough like a canopy and nothing is mapped, mixed trees. Buildings are cut out below.
+if os.environ.get("FOREST_FROM_DSM", "1") != "0":
+    from dem import load_dem
+    ii, jj = np.meshgrid(np.arange(n), np.arange(n))
+    Xc, Yc = x0 + (ii + 0.5) * CELL, y0 + (jj + 0.5) * CELL
+    Yg = Yc * geo["mirror_y"]
+    E = c * Xc - s * Yg + geo["tx"]
+    N = s * Xc + c * Yg + geo["ty"]
+    la, lo_ = geo["lat0"] + N / geo["ky"], geo["lon0"] + E / geo["kx"]
+    A, lt, ll, dla, dlo = load_dem(la.min() - .01, la.max() + .01, lo_.min() - .01, lo_.max() + .01)
+    rough = ndi.uniform_filter(np.abs(A - ndi.uniform_filter(A, 3)), 3)
+    rr = ndi.map_coordinates(rough, [(lt - la) / dla - .5, (lo_ - ll) / dlo - .5], order=1)
+    canopy = rr > float(os.environ.get("FOREST_DSM_ROUGH", "1.2"))
+    bimg = Image.new("1", (n, n), 0)
+    bdr = ImageDraw.Draw(bimg)
+    for e in osm["elements"]:
+        if "building" in e.get("tags", {}) and "geometry" in e:
+            pts = [px(p["lat"], p["lon"]) for p in e["geometry"] if p]
+            if len(pts) >= 3:
+                bdr.polygon(pts, fill=1)
+    built = ndi.binary_dilation(np.asarray(bimg, bool), iterations=1)
+    add = canopy & (mask == 0) & ~built
+    mask[add] = 3
+    print(f"  surface-model canopy adds {add.sum() * CELL * CELL / 1e4:.0f} ha of unmapped trees", flush=True)
 # row 0 of the image is y0 (we drew with y increasing downward = +Y)
 
 # keep clear of the track model's roads, run-off, pits and car parks
