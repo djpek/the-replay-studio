@@ -8755,10 +8755,25 @@ def main():
         scene.render.use_persistent_data = os.environ.get("LMU_NO_PERSIST") != "1"
     render_safely(animation=True)
 
+    # the frames are done: let go of the scene (GBs of geometry and textures)
+    # before the sound steps run as children in the same memory limit (the
+    # Spa 8pm render was OOM-killed right here, Dec 15)
+    try:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"couldn't free the scene: {e}", flush=True)
     say("STAGE", "engine audio")
     audio = os.path.join(out, "engine.wav")
     try:
-        subprocess.run(["python3", os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine_audio.py"),
+        tool_dir = os.path.dirname(os.path.abspath(__file__))
+        acou = os.path.join(out, "acoustics.npz")
+        tmodel = (shot.get("track") or {}).get("model") or ""
+        if (os.environ.get("LMU_ACOUSTICS") != "off" and not os.path.exists(acou) and tmodel.endswith(".blend")
+                and os.path.exists(tmodel)):
+            say("STAGE", "tracing sound paths")
+            subprocess.run([bpy.app.binary_path, "-b", tmodel, "--python", os.path.join(tool_dir, "acoustic_paths.py"),
+                            "--", shot_path, acou], timeout=3600)
+        subprocess.run(["python3", os.path.join(tool_dir, "engine_audio.py"),
                         shot_path, audio], timeout=1800)
     except Exception as e:  # noqa: BLE001
         print(f"engine audio failed: {e}", flush=True)

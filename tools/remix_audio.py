@@ -35,6 +35,9 @@ ENV = {
     "wind": "LMU_WIND",
     "wind_level": "LMU_WIND_LEVEL",
     "aero_whistle": "LMU_AERO_WHISTLE",
+    "occlusion": "LMU_OCCLUSION",
+    "echo": "LMU_ECHO",
+    "reverb": "LMU_REVERB",
 }
 
 
@@ -71,6 +74,13 @@ def main():
             del env[k]                        # only the Sound tab decides
     env.update(sound_env(settings))
     say("sound settings: " + " ".join(f"{k}={v}" for k, v in sound_env(settings).items()))
+    acou = os.path.join(out, "acoustics.npz")
+    tmodel = (json.load(open(shot)).get("track") or {}).get("model") or ""
+    blender = os.path.expanduser("~/opt/blender-5.3.0-linux-x64/blender")
+    if not os.path.exists(acou) and tmodel.endswith(".blend") and os.path.exists(tmodel) and os.path.exists(blender):
+        say("tracing sound paths through the track (echoes, what's in the way; about a minute)...")
+        subprocess.run(["nice", "-n", "10", blender, "-b", tmodel, "--python", os.path.join(HERE, "acoustic_paths.py"),
+                        "--", shot, acou], stdout=log, stderr=subprocess.STDOUT)
     say("building the sound (about a minute)...")
     wav, tmp = os.path.join(out, "engine.wav"), os.path.join(out, "engine_new.wav")
     r = subprocess.run(["nice", "-n", "10", "python3", os.path.join(HERE, "engine_audio.py"), shot, tmp], env=env,

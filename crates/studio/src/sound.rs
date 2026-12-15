@@ -28,6 +28,10 @@ pub struct SoundSettings {
     pub wind_level: f32,
     /// the game's "aeroflute" aero-whistle loops (Huracan, LMP3s, Valkyrie...)
     pub aero_whistle: f32,
+    /// traced sound paths through the track: blocking, echoes, reverb
+    pub occlusion: f32,
+    pub echo: f32,
+    pub reverb: f32,
     /// "none" = every car by its real distance to the camera, "shot" = a
     /// trackside mic that follows the shot's focus car, or a car id
     pub focus_car: String,
@@ -53,6 +57,9 @@ impl Default for SoundSettings {
             gearbox_whine: 1.0,
             wind_level: 0.5,
             aero_whistle: 0.15,
+            occlusion: 1.0,
+            echo: 1.0,
+            reverb: 1.0,
             focus_car: "none".into(),
             focus_max_m: 40.0,
             open: false,
@@ -96,6 +103,9 @@ impl SoundSettings {
             ("LMU_WHINE", format!("{:.2}", self.gearbox_whine)),
             ("LMU_WIND_LEVEL", format!("{:.2}", self.wind_level)),
             ("LMU_AERO_WHISTLE", format!("{:.2}", self.aero_whistle)),
+            ("LMU_OCCLUSION", format!("{:.2}", self.occlusion)),
+            ("LMU_ECHO", format!("{:.2}", self.echo)),
+            ("LMU_REVERB", format!("{:.2}", self.reverb)),
             ("LMU_AUDIO_FOCUS_M", format!("{:.0}", self.focus_max_m)),
         ];
         if self.corner_squeal_g > 0.0 {
@@ -171,6 +181,14 @@ pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, captur
             .on_hover_text("The game's high whistle on some cars (Huracan, LMP3s, Valkyrie). At full level it chirps like birds as each car goes past.");
         ui.add(egui::Slider::new(&mut s.wind_level, 0.0..=2.0).text("camera wind noise"))
             .on_hover_text("The wind rumble on the camera's mic (loudest when no cars are near). 0 = off.");
+        ui.separator();
+        ui.heading("Surroundings (traced through the track)");
+        ui.add(egui::Slider::new(&mut s.occlusion, 0.0..=2.0).text("blocking by hills / walls"))
+            .on_hover_text("Cars behind a crest, barrier or building get quieter and duller, by how far the sound has to bend round it.");
+        ui.add(egui::Slider::new(&mut s.echo, 0.0..=3.0).text("echoes off walls / buildings"))
+            .on_hover_text("Delayed reflections off the hard surfaces round the camera (pit building, stands, walls, rock).");
+        ui.add(egui::Slider::new(&mut s.reverb, 0.0..=2.0).text("reverb"))
+            .on_hover_text("The echo tail, sized from how enclosed the camera's spot is.");
         ui.separator();
         ui.heading("Microphone");
         let label = match s.focus_car.as_str() {

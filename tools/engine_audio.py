@@ -900,6 +900,14 @@ def main():
         else:
             os.environ.pop("LMU_AUDIO_FOCUS")
     kerbs = kerb_points(shot)
+    # traced sound paths (tools/acoustic_paths.py): occlusion, echoes, reverb
+    acou = None
+    _ap = os.environ.get("LMU_ACOUSTICS") or os.path.join(os.path.dirname(os.path.abspath(shot_path)), "acoustics.npz")
+    if os.environ.get("LMU_ACOUSTICS") != "off" and os.path.exists(_ap):
+        acou = np.load(_ap)
+        acou_ids = {str(x): i for i, x in enumerate(acou["ids"])}
+        print(f"  sound paths: {os.path.basename(_ap)} (enclosure {float(acou['enclosure']):.2f}, "
+              f"{acou['patch_pos'].shape[0]} echo patches)")
     fps = shot["fps"]
     nf = shot["frame_count"]
     n = int(nf / fps * SR)
@@ -951,6 +959,15 @@ def main():
         loops = [(sm, list(v) + [{"key": "slipSpeedAvg", "value": [[0, _sg, 0], [1e9, _sg, 0]]}], p_, ls)
                  if ("skid" in sm.lower() or "scrub" in sm.lower()) else (sm, v, p_, ls)
                  for sm, v, p_, ls in loops]
+        # the game keeps separate front / rear (exhaust) engine recordings so it
+        # needn't simulate the car body; with traced sound paths the exhaust ones
+        # are the source and the shadowing is done here. LMU_FRONT_SAMPLES=1 keeps both.
+        if acou is not None and os.environ.get("LMU_FRONT_SAMPLES") != "1":
+            def _eng(v):
+                return any(isinstance(g, dict) and g.get("key") == "engineRPM" for g in (v or []))
+            rear_eng = [l for l in loops if _eng(l[1]) and "front" not in l[0].lower()]
+            if len(rear_eng) >= 3:
+                loops = [l for l in loops if not (_eng(l[1]) and "front" in l[0].lower())]
         # the camera rides in this car: the cockpit recording, not the outside one
         frames = car["frames"]
         _pres = [f is not None for f in frames]
@@ -1172,6 +1189,7 @@ def main():
             if isinstance(loops, list) else False
         k_lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_KERB_SYNTH", "0.8")) * (0.4 if has_rmbl else 1.0)
         mono = mono + kerb_rumble(spd, kerb_f_emit, k_lvl, n, seed=int(car.get("id", 0)) + 3)
+        src_mono = mono
         # Doppler pitch: resample the mono signal along emitted time
         src = t_emit * SR
         i0 = np.clip(src.astype(np.int64), 0, n - 2)
@@ -1195,6 +1213,28 @@ def main():
                 seg, z2 = _lf([1 - a1], [1, -a1], seg, zi=z2)
                 y[b0:b0 + B] = seg
             mono = y.astype(np.float32)
+        ci_a = acou_ids.get(str(car.get("id"))) if acou is not None else None
+        if ci_a is not None and not _rides:
+            # what's in the way: the sound bends over / round it (Maekawa: the
+            # longer the detour and the higher the pitch, the more it loses), and
+            # the car's own body shadows the exhaust when it comes at the camera
+            from scipy.signal import butter as _bt, sosfilt as _sf
+            tA = acou["frames"] / fps
+            occ_k = float(os.environ.get("LMU_OCCLUSION", "1.0"))
+            dl = np.interp(ts, tA, acou["delta"][ci_a]) * occ_k
+            rc = np.interp(ts, tA, acou["rear_cos"][ci_a])
+
+            def _att(f):
+                N = 2 * dl * f / SPEED_OF_SOUND
+                return np.minimum(10 * np.log10(3 + 20 * N) - 10 * np.log10(3), 24.0)
+            front = np.clip((1 - rc) / 2, 0, 1)
+            g_lo = 10 ** (-(_att(250.0) + 2.0 * front) / 20)
+            g_hi = 10 ** (-(_att(2500.0) + 7.0 * front) / 20)
+            lo = _sf(_bt(2, 700, "low", fs=SR, output="sos"), mono).astype(np.float32)
+            mono = (lo * g_lo + (mono - lo) * g_hi).astype(np.float32)
+            if (dl > 1).any():
+                print(f"  car {car.get('id', '?')}: blocked {100 * (dl > 1).mean():.0f}% of the time "
+                      f"(detour up to {dl.max():.0f} m)")
         # distance falloff + stereo pan
         # LMU_AUDIO_FOCUS=<car id>: a trackside effects mic near that car (TV
         # style) -- it's never heard from further than LMU_AUDIO_FOCUS_M (40 m)
@@ -1218,6 +1258,27 @@ def main():
         else:
             L += mono * gain * np.sqrt(0.5 * (1 - pan)).astype(np.float32)
             R += mono * gain * np.sqrt(0.5 * (1 + pan)).astype(np.float32)
+            # echoes off the hard surfaces round the camera: each its own path
+            # length, so its own delay and Doppler, from where it really is
+            echo_k = float(os.environ.get("LMU_ECHO", "1.0"))
+            if ci_a is not None and echo_k > 0 and acou["patch_pos"].shape[0]:
+                tA = acou["frames"] / fps
+                pgain = acou["patch_gain"][ci_a]
+                src_lp = onepole(src_mono, 0.35)        # hard surfaces and air: echoes are darker
+                for k, Pk in enumerate(acou["patch_pos"]):
+                    gk_f = pgain[:, k]
+                    if gk_f.max() < 1e-3:
+                        continue
+                    Lk = np.linalg.norm(pos - Pk, axis=1) + np.linalg.norm(cam - Pk, axis=1)
+                    Lk_s = np.interp(ts, tf, np.where(present, Lk, 1e4))
+                    gk = np.interp(ts, tA, gk_f) * echo_k * 4.0 / np.maximum(Lk_s, 4.0)
+                    te = np.clip(ts - Lk_s / SPEED_OF_SOUND, 0, tf[-1]) * SR
+                    j0 = np.clip(te.astype(np.int64), 0, n - 2)
+                    fj = (te - j0).astype(np.float32)
+                    ek = (src_lp[j0] * (1 - fj) + src_lp[j0 + 1] * fj) * gk.astype(np.float32)
+                    sd = float(np.clip(np.dot((Pk - cam[0]) / max(1e-3, np.linalg.norm(Pk - cam[0])), right[0]), -1, 1))
+                    L += ek * np.float32(math.sqrt(0.5 * (1 - sd)))
+                    R += ek * np.float32(math.sqrt(0.5 * (1 + sd)))
         used += 1
         # the camera rides in this car? (onboard mic colouring below)
         inside = (dist[present] < 3.0).mean() if present.any() else 0.0
@@ -1226,7 +1287,15 @@ def main():
     mic = os.environ.get("LMU_MIC", "auto")
     onboard = onboard_speed is not None and mic != "off" or mic == "onboard"
     # inside a car there's no trackside reverb to speak of
-    mix = np.stack([L, R], axis=1) if onboard else reverb(np.stack([L, R], axis=1))
+    if acou is not None and not onboard:
+        enc = float(acou["enclosure"])
+        rv_k = float(os.environ.get("LMU_REVERB", "1.0"))
+        rv_wet = min(0.6, (0.10 + 0.35 * enc) * rv_k)
+        rv_len = float(np.clip(0.6 + float(acou["mean_range"]) / 150.0, 0.7, 2.2))
+        print(f"  reverb from the surroundings: wet {rv_wet:.2f}, tail {rv_len:.1f} s")
+        mix = reverb(np.stack([L, R], axis=1), wet=rv_wet, length=rv_len)
+    else:
+        mix = np.stack([L, R], axis=1) if onboard else reverb(np.stack([L, R], axis=1))
     if onboard and cockpit_bank:
         # onboard cameras sit off-centre: the real 720S onboard is ~6 dB left-heavy
         mix[:, 1] *= 10 ** (-CAM_LEFT_DB / 20.0)
