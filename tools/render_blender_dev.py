@@ -562,6 +562,84 @@ def _prop_family(name, idx):
     return min(c, key=len) if c else None
 
 
+def _img_file_size(path):
+    """(w, h) from a PNG or DDS header without loading it."""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            b = f.read(32)
+        if b[:8] == b"\x89PNG\r\n\x1a\n":
+            return struct.unpack_from(">II", b, 16)
+        if b[:4] == b"DDS ":
+            h, w = struct.unpack_from("<II", b, 12)
+            return w, h
+    except OSError:
+        pass
+    return None
+
+
+TEX_NAME_RE = re.compile(r"^(.*?)_(albr|alba|alb)(?:__[0-9a-f]{6,})?(?:\.\d{3})?(?:\.(?:png|dds|jpg|tga))?$", re.I)
+
+
+def upgrade_track_textures(objs):
+    """The '.lite' track builds carry their textures shrunk (the road at
+    1024x256). Swap each colour map for the full-size one of the same name
+    from the LMU textures extracted on this PC (texture_index.json; BC7 DDS
+    through the PNG cache of tools/dds_cache.py). Only same aspect ratio, so
+    the UV layout is the same; only bigger; capped at LMU_TEX_UPGRADE_MAX
+    (4096). fit_to_vram still shrinks far textures for the GPU afterwards.
+    LMU_TEX_UPGRADE=0 turns it off."""
+    if os.environ.get("LMU_TEX_UPGRADE") == "0":
+        return
+    idx = _texture_index()
+    if not idx:
+        return
+    cap = int(os.environ.get("LMU_TEX_UPGRADE_MAX", "4096"))
+    cache = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "tex_cache")
+    imgs = set()
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if m and m.use_nodes:
+                for n in m.node_tree.nodes:
+                    if n.type == "TEX_IMAGE" and n.image:
+                        imgs.add(n.image)
+    done, mp = 0, 0.0
+    for img in imgs:
+        nm = os.path.basename(img.filepath or img.name) or img.name
+        mt = TEX_NAME_RE.match(nm)
+        if not mt or not img.size[0]:
+            continue
+        fam, kind = mt.group(1).lower(), mt.group(2).lower()
+        path = (idx.get(fam) or {}).get(kind)
+        if not path:
+            continue
+        if path.lower().endswith(".dds"):
+            png = os.path.join(cache, os.path.splitext(os.path.basename(path))[0] + ".png")
+            if not os.path.exists(png):
+                continue
+            path = png
+        wh = _img_file_size(path)
+        if not wh:
+            continue
+        w, h = wh
+        cw, ch = img.size
+        if w <= cw or max(w, h) > cap or abs(w / h - cw / ch) > 0.01:
+            continue
+        try:
+            new = bpy.data.images.load(path, check_existing=True)
+        except Exception:  # noqa: BLE001
+            continue
+        if not new.size[0]:
+            continue
+        new.colorspace_settings.name = img.colorspace_settings.name
+        new.alpha_mode = img.alpha_mode
+        img.user_remap(new)
+        done += 1
+        mp += (w * h - cw * ch) / 1e6
+    print(f"track textures: {done} swapped for full-size versions (+{mp:.0f} Mpx)", flush=True)
+
+
 def fill_untextured_props(objs):
     """Shared trackside props (parked cars, trucks, trailers, motorhomes, tents,
     the TV cameraman, gantries...) live in LMU's common packs, so a track build
@@ -799,6 +877,14 @@ def replace_trees(shot, track_objs):
     cam = np.array([cv(c[0:3]) for c in shot.get("camera") or []], dtype=np.float64)
     if len(cam) > 400:
         cam = cam[:: max(1, len(cam) // 400)]
+    # only near the camera: further out the game's own dense forest cards read
+    # as solid woodland (as the real hills do); scanned pines there look thin
+    rep_m = float(os.environ.get("LMU_TREE_REPLACE_M", "400"))
+
+    def cam_dist(xy):
+        if not len(cam):
+            return 0.0
+        return float(np.sqrt(((cam[:, :2] - xy[None, :2]) ** 2).sum(1)).min())
     P_all, V_all, S_all, R_all = [], [], [], []
     cards = 0
     for o in track_objs:
@@ -857,6 +943,8 @@ def replace_trees(shot, track_objs):
             w = proj.max() - proj.min()
             if w > h * 3:            # lying flat / ground card
                 continue
+            if rep_m > 0 and cam_dist(Q[:, :2].mean(0)) > rep_m:
+                continue
             cards += 1
             collapse[grp] = True
             n = int(np.clip(round(w / (0.55 * h)), 1, 4))
@@ -886,10 +974,12 @@ def replace_trees(shot, track_objs):
     if os.path.exists(pf):
         pl = json.load(open(pf))
         vn = pl["variants"]
-        P_all = [cv(t[0:3]) for t in pl["trees"] if vn[t[3]] in vinfo]
-        V_all = [vn[t[3]] for t in pl["trees"] if vn[t[3]] in vinfo]
-        S_all = [t[4] for t in pl["trees"] if vn[t[3]] in vinfo]
-        R_all = [t[5] for t in pl["trees"] if vn[t[3]] in vinfo]
+        keep = [t for t in pl["trees"] if vn[t[3]] in vinfo
+                and (rep_m <= 0 or cam_dist(np.array(cv(t[0:3]))) <= rep_m)]
+        P_all = [cv(t[0:3]) for t in keep]
+        V_all = [vn[t[3]] for t in keep]
+        S_all = [t[4] for t in keep]
+        R_all = [t[5] for t in keep]
     if not P_all:
         bpy.data.collections.remove(col)
         return None
@@ -1737,7 +1827,8 @@ LOOKS = {
     # over-sharpened, distortion corrected in the phone, light noise reduction grain
     # graded against a real iPhone 17 Pro clip (Dec 14): bright and airy (mean
     # luma ~160/255), shadows lifted, highlights kept, moderate saturation
-    "iphone": {"exposure": 2.0, "distortion": 0.0, "dispersion": 0.002, "saturation": 0.92, "contrast": 1.0,
+    "iphone": {"exposure": 2.0, "distortion": 0.0, "dispersion": 0.002, "saturation": 1.1, "contrast": 1.0,
+               "agx_look": "Punchy",
                "day_exposure": 0.6, "black": 0.0, "noise": 3, "vignette": None, "crf": 23,
                "tonemap": "AgX", "sharpen": 0.45, "night_tint": 0.3},
     "tv": {"exposure": 4.4, "distortion": 0.0, "dispersion": 0.0, "saturation": 0.85, "contrast": 4.0,
@@ -1793,7 +1884,17 @@ def apply_look(scene, look, custom=None):
     vs = scene.view_settings
     try:
         vs.view_transform = L.get("tonemap", "Standard")
+        # AgX on its own is flat and grey; looks can ask for one of its
+        # contrast looks (the phone's processed punch)
+        want = L.get("agx_look")
         vs.look = "None"
+        if want and vs.view_transform == "AgX":
+            for nm in (f"AgX - {want}", want):
+                try:
+                    vs.look = nm
+                    break
+                except TypeError:
+                    continue
     except Exception:  # noqa: BLE001
         pass
     # the big push is for night (cockpit-metered); in daylight the scene is
@@ -5605,6 +5706,10 @@ def build(shot):
             fill_untextured_props(objs)
         except Exception as e:  # noqa: BLE001
             print(f"prop textures failed: {e}", flush=True)
+        try:
+            upgrade_track_textures(objs)
+        except Exception as e:  # noqa: BLE001
+            print(f"texture upgrade failed: {e}", flush=True)
         # Cycles on an 8 GB card: leave out track pieces that are both outside
         # the camera's view and far away (they can't show up in reflections).
         for o in objs:
