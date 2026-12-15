@@ -748,8 +748,8 @@ def relayer_ground(objs):
                 L(world_uv(40.0), noise.inputs["Vector"])
                 mr = N("ShaderNodeMapRange")
                 L(noise.outputs["Fac"], mr.inputs["Value"])
-                mr.inputs["From Min"].default_value = 0.35
-                mr.inputs["From Max"].default_value = 0.65
+                mr.inputs["From Min"].default_value = 0.42
+                mr.inputs["From Max"].default_value = 0.58
                 mx = N("ShaderNodeMix")
                 mx.data_type = "RGBA"
                 L(mr.outputs["Result"], mx.inputs["Factor"])
@@ -758,13 +758,19 @@ def relayer_ground(objs):
                 cur = mx.outputs[2]
                 bright = N("ShaderNodeMapRange")
                 L(noise.outputs["Fac"], bright.inputs["Value"])
-                bright.inputs["To Min"].default_value = 0.85
-                bright.inputs["To Max"].default_value = 1.12
+                bright.inputs["To Min"].default_value = 0.72
+                bright.inputs["To Max"].default_value = 1.22
                 comb = N("ShaderNodeCombineColor")
                 for k in ("Red", "Green", "Blue"):
                     L(bright.outputs["Result"], comb.inputs[k])
                 col = mult(cur, comb.outputs["Color"])
                 n_grass += 1
+            elif "rock" in bname:
+                col = apply_pbr_detail(nt, bs, col, "marble_rock_01", 4.0, 0.9, 1.0)
+                n_grvl += 1
+            elif ("gravel" in bname or "grvl" in bname) and _pbr_maps("clean_pebbles"):
+                col = apply_pbr_detail(nt, bs, col, "clean_pebbles", 1.6, 0.9, 0.8)
+                n_grvl += 1
             elif "gravel" in bname or "grvl" in bname:
                 ov = find("gravel_ova", "_ova")
                 if ov is None:
@@ -863,6 +869,256 @@ def fill_untextured_props(objs):
         print(f"prop textures from other LMU builds: {len(done)} ({', '.join(done[:12])}{' ...' if len(done) > 12 else ''})", flush=True)
     if skipped:
         print(f"prop textures that wouldn't load (python3 tools/dds_cache.py): {', '.join(skipped[:12])}", flush=True)
+
+
+USER_PBR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "pbr", "user")
+
+
+def add_grass_clumps(shot, track_objs):
+    """Real 3D grass (Poly Haven grass_medium_01 clumps) over the track's grass
+    near the camera's path: densest close to the camera, thinning out to
+    LMU_GRASS_RADIUS (45 m), with the detail level by distance, random
+    size / turn, and ~20% dry clumps. One geometry-nodes instancer, so every
+    clump model is in memory once. LMU_GRASS=0 turns it off."""
+    if os.environ.get("LMU_GRASS") == "0":
+        return None
+    blend = os.path.join(USER_PBR, "grass_medium_01", "grass_medium_01_4k.blend")
+    if not os.path.exists(blend):
+        return None
+    R = float(os.environ.get("LMU_GRASS_RADIUS", "45"))
+    dens0 = float(os.environ.get("LMU_GRASS_DENSITY", "90"))      # clumps / m2 at the camera
+    cap = int(float(os.environ.get("LMU_GRASS_MAX", "1500000")))
+    frames = shot.get("camera") or []
+    if not frames:
+        return None
+    fr = frames[:: max(1, len(frames) // 80)]
+    cam = np.array([cv(c[0:3]) for c in fr], dtype=np.float64)
+    fwd = np.array([tuple(cam_q(c[3:7]) @ Vector((0, 0, -1))) for c in fr], dtype=np.float64)
+    vfov = np.radians(np.array([c[7] for c in fr], dtype=np.float64))
+    aspect = (shot.get("width") or 16) / max(1, shot.get("height") or 9)
+    half_h = np.arctan(np.tan(vfov / 2) * aspect)
+    # how much closer the lens makes things look than a normal (50 deg) lens
+    zoom = np.tan(np.radians(25.0)) / np.tan(vfov / 2)
+    reach = R * float(zoom.max())
+    with bpy.data.libraries.load(blend) as (src, dst):
+        dst.objects = [n for n in src.objects if n.startswith("grass_medium_01_") and "_LOD" in n]
+    lib = [o for o in dst.objects if o is not None and o.type == "MESH"]
+    if not lib:
+        return None
+    col = bpy.data.collections.new("lmu_grass_lib")
+    bpy.context.scene.collection.children.link(col)
+    for o in lib:
+        o.location = (0, 0, 0)
+        col.objects.link(o)
+    # dry variant of the material for a share of the clumps
+    mat = lib[0].active_material
+    dry = None
+    dry_png = os.path.join(USER_PBR, "grass_medium_01", "textures", "grass_medium_01_dry_diff_4k.png")
+    if mat and mat.use_nodes and os.path.exists(dry_png):
+        dry = mat.copy()
+        dry.name = "grass_medium_01_dry"
+        for n in dry.node_tree.nodes:
+            if n.type == "TEX_IMAGE" and n.image and "diff" in n.image.name.lower():
+                n.image = bpy.data.images.load(dry_png, check_existing=True)
+    names = sorted(o.name for o in lib)
+    if dry is not None:
+        for o in list(lib):
+            c = o.copy()
+            c.data = o.data.copy()
+            c.data.materials.clear()
+            c.data.materials.append(dry)
+            c.name = "zdry_" + o.name
+            col.objects.link(c)
+        names = sorted(o.name for o in col.objects)
+    col.hide_render = True
+    col.hide_viewport = True
+    idx = {n: k for k, n in enumerate(names)}
+    kinds = sorted({n.split("_LOD")[0].replace("zdry_", "") for n in names})
+    weight = {k: (3.0 if "_large_" in k else 2.5 if "_mid_" in k else 1.5 if "_small_" in k else 1.0 if "_tall_" in k else 0.6) for k in kinds}
+    wk = np.array([weight[k] for k in kinds])
+    wk /= wk.sum()
+    P_all, I_all, S_all, Y_all = [], [], [], []
+    rng = np.random.default_rng(7)
+    total = 0
+    for o in track_objs:
+        if o.type != "MESH" or not o.data.polygons:
+            continue
+        mi = [i for i, m in enumerate(o.data.materials) if m and "GRASS" in base_name(m.name).upper()]
+        if not mi:
+            continue
+        me = o.data
+        me.calc_loop_triangles()
+        nt = len(me.loop_triangles)
+        if not nt:
+            continue
+        tv = np.empty(nt * 3, dtype=np.int32)
+        me.loop_triangles.foreach_get("vertices", tv)
+        tm = np.empty(nt, dtype=np.int32)
+        me.loop_triangles.foreach_get("material_index", tm)
+        co = np.empty(len(me.vertices) * 3)
+        me.vertices.foreach_get("co", co)
+        M = np.array(o.matrix_world)
+        W = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+        T = W[tv.reshape(-1, 3)]
+        keep = np.isin(tm, mi)
+        T = T[keep]
+        if not len(T):
+            continue
+        C = T.mean(1)
+        near = np.sqrt(((C[:, None, :2] - cam[None, :, :2]) ** 2).sum(2)).min(1) < reach
+        T, C = T[near], C[near]
+        if not len(C):
+            continue
+        # distance as the lens sees it: in view of some frame, divided by its
+        # zoom (a 5 deg telephoto at 300 m shows grass like a normal lens at
+        # 30 m); out of every frame's view only the camera's own surroundings
+        d = np.full(len(C), 1e9)
+        for i in range(len(cam)):
+            v = C - cam[i]
+            dist = np.linalg.norm(v, axis=1)
+            cosang = (v @ fwd[i]) / np.maximum(dist, 1e-6)
+            inview = cosang > np.cos(half_h[i] * 1.2)
+            de = np.where(inview, dist / zoom[i], np.where(dist < 15, dist, 1e9))
+            d = np.minimum(d, de)
+        nrm = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+        area = 0.5 * np.linalg.norm(nrm, axis=1)
+        up = np.abs(nrm[:, 2]) / np.maximum(1e-9, 2 * area)
+        sel = (d < R) & (up > 0.6) & (area > 1e-4)
+        if not sel.any():
+            continue
+        T, d, area = T[sel], d[sel], area[sel]
+        dens = dens0 * np.clip(1.0 - d / R, 0.05, 1.0) ** 1.5
+        n = rng.poisson(area * dens)
+        tot = int(n.sum())
+        if not tot:
+            continue
+        ti = np.repeat(np.arange(len(T)), n)
+        a, b = rng.random(tot), rng.random(tot)
+        flip = a + b > 1
+        a[flip], b[flip] = 1 - a[flip], 1 - b[flip]
+        p = T[ti, 0] + (T[ti, 1] - T[ti, 0]) * a[:, None] + (T[ti, 2] - T[ti, 0]) * b[:, None]
+        dist = d[ti]
+        P_all.append(p)
+        lod = np.where(dist < 12, 0, np.where(dist < 28, 1, 2))
+        kind = rng.choice(len(kinds), tot, p=wk)
+        dryc = rng.random(tot) < (0.08 if dry is not None else 0.0)
+        I_all.append(np.array([idx.get(("zdry_" if dr else "") + f"{kinds[k]}_LOD{l}", idx.get(f"{kinds[k]}_LOD{l}", 0))
+                               for k, l, dr in zip(kind, lod, dryc)], dtype=np.int32))
+        # further away: fewer but bigger clumps so the cover stays even
+        S_all.append((rng.uniform(1.0, 1.6, tot) * (1.0 + dist / R * 0.8)).astype(np.float32))
+        Y_all.append(rng.uniform(0, 2 * math.pi, tot).astype(np.float32))
+        total += tot
+        if total > cap:
+            break
+    if not P_all:
+        bpy.data.collections.remove(col)
+        return None
+    P = np.concatenate(P_all)[:cap]
+    I = np.concatenate(I_all)[:cap]
+    S = np.concatenate(S_all)[:cap]
+    Y = np.concatenate(Y_all)[:cap]
+    me = bpy.data.meshes.new("lmu_grass")
+    me.vertices.add(len(P))
+    me.vertices.foreach_set("co", P.astype(np.float32).ravel())
+    for nm, vals, typ in (("g_idx", I, "INT"), ("g_scale", S, "FLOAT"), ("g_yaw", Y, "FLOAT")):
+        at = me.attributes.new(nm, typ, "POINT")
+        at.data.foreach_set("value", vals)
+    ob = bpy.data.objects.new("lmu_grass", me)
+    bpy.context.scene.collection.objects.link(ob)
+    ng = bpy.data.node_groups.new("lmu_grass_scatter", "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    N, L = ng.nodes.new, ng.links.new
+    gi, go = N("NodeGroupInput"), N("NodeGroupOutput")
+    m2p = N("GeometryNodeMeshToPoints")
+    L(gi.outputs["Geometry"], m2p.inputs["Mesh"])
+    ci = N("GeometryNodeCollectionInfo")
+    ci.inputs["Collection"].default_value = col
+    ci.inputs["Separate Children"].default_value = True
+    ci.inputs["Reset Children"].default_value = True
+    iop = N("GeometryNodeInstanceOnPoints")
+    L(m2p.outputs["Points"], iop.inputs["Points"])
+    L(ci.outputs[0], iop.inputs["Instance"])
+    iop.inputs["Pick Instance"].default_value = True
+
+    def attr(name, typ):
+        a_ = N("GeometryNodeInputNamedAttribute")
+        a_.data_type = typ
+        a_.inputs["Name"].default_value = name
+        return [x for x in a_.outputs if x.enabled and x.name == "Attribute"][0]
+    L(attr("g_idx", "INT"), iop.inputs["Instance Index"])
+    L(attr("g_scale", "FLOAT"), iop.inputs["Scale"])
+    cmb = N("ShaderNodeCombineXYZ")
+    L(attr("g_yaw", "FLOAT"), cmb.inputs["Z"])
+    L(cmb.outputs[0], iop.inputs["Rotation"])
+    L(iop.outputs["Instances"], go.inputs["Geometry"])
+    ob.modifiers.new("grass", "NODES").node_group = ng
+    print(f"grass: {len(P)} 3D clumps within {R:.0f} m of the camera ({len(names)} clump models)", flush=True)
+    return ob
+
+
+def _pbr_maps(folder):
+    """diff / nor_gl / rough files of a Poly Haven texture folder."""
+    d = os.path.join(USER_PBR, folder, "textures")
+    if not os.path.isdir(d):
+        return None
+    out = {}
+    for f in os.listdir(d):
+        fl = f.lower()
+        for k in ("diff", "nor_gl", "rough"):
+            if f"_{k}_" in fl and "dry" not in fl:
+                out[k] = os.path.join(d, f)
+    return out if "diff" in out else None
+
+
+def apply_pbr_detail(nt, bs, base_col, folder, tile_m, strength=0.85, normal=1.0):
+    """Box-projected (world space) PBR detail over a game material: colour
+    as a normalised multiply on the game's own colour (keeps its tint),
+    normal and roughness from the PBR set. Returns the new colour socket."""
+    maps = _pbr_maps(folder)
+    if not maps:
+        return base_col
+    N, L = nt.nodes.new, nt.links.new
+    g = N("ShaderNodeNewGeometry")
+    vm = N("ShaderNodeVectorMath")
+    vm.operation = "SCALE"
+    L(g.outputs["Position"], vm.inputs[0])
+    vm.inputs["Scale"].default_value = 1.0 / tile_m
+
+    def img(path, noncolor):
+        t = N("ShaderNodeTexImage")
+        t.image = bpy.data.images.load(path, check_existing=True)
+        if noncolor:
+            t.image.colorspace_settings.name = "Non-Color"
+        t.projection = "BOX"
+        t.projection_blend = 0.3
+        L(vm.outputs[0], t.inputs["Vector"])
+        return t
+    dt = img(maps["diff"], False)
+    mean = _img_mean(dt.image)
+    k = 1.0 / max(0.05, float(mean.mean())) if mean is not None else 2.0
+    mx = N("ShaderNodeMix")
+    mx.data_type = "RGBA"
+    mx.blend_type = "MULTIPLY"
+    mx.inputs["Factor"].default_value = 1.0
+    L(dt.outputs["Color"], mx.inputs[6])
+    mx.inputs[7].default_value = (k, k, k, 1)
+    mx2 = N("ShaderNodeMix")
+    mx2.data_type = "RGBA"
+    mx2.blend_type = "MULTIPLY"
+    mx2.inputs["Factor"].default_value = strength
+    L(base_col, mx2.inputs[6])
+    L(mx.outputs[2], mx2.inputs[7])
+    if "nor_gl" in maps:
+        nm = img(maps["nor_gl"], True)
+        nn = N("ShaderNodeNormalMap")
+        nn.inputs["Strength"].default_value = normal
+        L(nm.outputs["Color"], nn.inputs["Color"])
+        L(nn.outputs["Normal"], bs.inputs["Normal"])
+    if "rough" in maps:
+        rt = img(maps["rough"], True)
+        L(rt.outputs["Color"], bs.inputs["Roughness"])
+    return mx2.outputs[2]
 
 
 def _backdrop_material():
@@ -1106,7 +1362,10 @@ def replace_trees(shot, track_objs):
             if rep_m > 0 and cam_dist(Q[:, :2].mean(0)) > rep_m:
                 continue
             cards += 1
-            collapse[grp] = True
+            # past ~80 m the game's card stays behind the scanned trees: it
+            # fills the gaps between them, so the forest reads dense
+            if cam_dist(Q[:, :2].mean(0)) < float(os.environ.get("LMU_TREE_CARD_KEEP_M", "80")):
+                collapse[grp] = True
             n = int(np.clip(round(w / (0.55 * h)), 1, 4))
             ctr = Q[:, :2].mean(0)
             seed = int(abs(ctr[0] * 7.13 + ctr[1] * 3.71) * 100) & 0x7FFFFFFF
@@ -5901,6 +6160,14 @@ def build(shot):
         tr_obj = replace_trees(shot, track_objs)
         if tr_obj is not None:
             track_objs.append(tr_obj)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print(f"tree replacement failed: {e}", flush=True)
+    try:
+        gr_obj = add_grass_clumps(shot, track_objs)
+        if gr_obj is not None:
+            track_objs.append(gr_obj)
     except Exception as e:  # noqa: BLE001
         import traceback
         traceback.print_exc()
