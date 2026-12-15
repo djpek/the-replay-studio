@@ -178,7 +178,7 @@ def outside_engine(snd):
                 continue
             node = next(iter(e.values()), None)
             name = node.get("name") if isinstance(node, dict) else None
-            if name in LAYERS:
+            if name in LAYERS and name not in MUTED:
                 engine_loops(e, loops)
             elif name in ("shiftUp", "shiftDown"):
                 found = []
@@ -191,6 +191,8 @@ def outside_engine(snd):
 
 
 INSIDE_LAYERS = LAYERS + ("transmission",)
+# LMU_MUTE_LAYERS=road,brakes: leave some of the game's sound layers out (for tracking down a sound)
+MUTED = set(x.strip() for x in os.environ.get("LMU_MUTE_LAYERS", "").split(",") if x.strip())
 
 
 def inside_engine(snd):
@@ -206,7 +208,7 @@ def inside_engine(snd):
                 continue
             node = next(iter(e.values()), None)
             name = node.get("name") if isinstance(node, dict) else None
-            if name in INSIDE_LAYERS:
+            if name in INSIDE_LAYERS and name not in MUTED:
                 engine_loops(e, loops)
             elif name in ("shiftUp", "shiftDown"):
                 found = []
@@ -1116,7 +1118,8 @@ def main():
             mono = synth_car(center, car_dir, env, n) * cut
         else:
             mono = synth_car(loops, car_dir, env, n) * cut
-        mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n, down_at=down_at)
+        if os.environ.get("LMU_NO_EXTRAS") != "1":
+            mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n, down_at=down_at)
         # our own tyre squeal on top of the game's (its skid loops are mixed far under
         # the engine and were inaudible on video). Matched to real GT3 squeal
         # (trackside clips, Dec 15): a narrow band at ~1-1.25 kHz with bands at
@@ -1131,15 +1134,18 @@ def main():
             rng_s = np.random.default_rng(int(car.get("id", 0) or 0) + 77)
             tt = np.arange(n) / SR
             # LMU_SQUEAL_HZ: middle pitch (650; ~1 kHz+ starts to sound like brake squeal)
-            hz = float(os.environ.get("LMU_SQUEAL_HZ", "900"))
+            hz = float(os.environ.get("LMU_SQUEAL_HZ", "650"))   # at racing speed
             f0 = float(rng_s.uniform(hz * 0.85, hz * 1.15))
             knots = np.arange(0, tt[-1] + 0.4, 0.4)
             drift = np.interp(tt, knots, rng_s.normal(0, 1, len(knots)))
             drift = np.convolve(drift, np.ones(9600) / 9600, mode="same") * 0.05
-            # a spinning car's squeal climbs as it slows (the 650S spin clip: 1.0 -> 1.15 kHz)
-            slow = np.clip((45.0 - spd) / 35.0, 0, 1) * (slip > 0.3)
+            # pitch follows the sliding speed: sharpest at racing speed, sinking to
+            # a lower groan / scrub (x0.75) as the car slows to a stop
+            # (the rise in the 650S spin clip is most likely Doppler, the car
+            # coming towards the camera)
+            slow = np.clip((50.0 - spd) / 42.0, 0, 1)
             slow = np.convolve(slow, np.ones(9600) / 9600, mode="same")
-            fr = f0 * (1 + drift + 0.18 * slow)
+            fr = f0 * (1 + drift - 0.25 * slow)
             ph = 2 * np.pi * np.cumsum(fr) / SR
             lp = _b2(2, 110, "low", fs=SR, output="sos")     # ~200 Hz wide bands like the clips: scrubby, not a whistle
             sq = np.zeros(n)

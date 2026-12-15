@@ -42,7 +42,7 @@ impl Default for SoundSettings {
     fn default() -> Self {
         Self {
             squeal_volume: 1.0,
-            squeal_pitch_hz: 900.0,
+            squeal_pitch_hz: 650.0,
             corner_squeal_g: 1.8,
             slide_start_ms: 2.0,
             game_skid_gain: 6.0,
@@ -151,8 +151,8 @@ pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, captur
         ui.heading("Tyres");
         ui.add(egui::Slider::new(&mut s.squeal_volume, 0.0..=4.0).text("tyre squeal volume"))
             .on_hover_text("Squeal mixed on top of the game's own tyre sounds (which sit far under the engine). 0 = off.");
-        ui.add(egui::Slider::new(&mut s.squeal_pitch_hz, 300.0..=1500.0).suffix(" Hz").text("squeal pitch"))
-            .on_hover_text("Middle pitch of the squeal (each car varies ±15%). Much above 1 kHz it starts to sound like brake squeal.");
+        ui.add(egui::Slider::new(&mut s.squeal_pitch_hz, 300.0..=1500.0).suffix(" Hz").text("squeal pitch at speed"))
+            .on_hover_text("Squeal pitch at racing speed (each car varies ±15%); it sinks to a lower groan (x0.75) as a car slows to a stop.");
         ui.add(egui::Slider::new(&mut s.corner_squeal_g, 0.0..=3.5).suffix(" g").text("squeal on hard corners from"))
             .on_hover_text("Cars also squeal when cornering harder than this (Eau Rouge ~2.5 g). 0 = only on real slides.");
         ui.add(egui::Slider::new(&mut s.slide_start_ms, 0.5..=6.0).suffix(" m/s").text("slide squeal starts at"))
