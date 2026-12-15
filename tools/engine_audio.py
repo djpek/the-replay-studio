@@ -891,6 +891,12 @@ def onboard_mic(mix, speed, cockpit=False):
 def main():
     shot_path, out_path = sys.argv[1], sys.argv[2]
     shot = json.load(open(shot_path))
+    # LMU_AUDIO_FOCUS=shot: the trackside mic follows the shot's own focus car
+    if os.environ.get("LMU_AUDIO_FOCUS") == "shot":
+        if shot.get("focus_car") is not None:
+            os.environ["LMU_AUDIO_FOCUS"] = str(shot["focus_car"])
+        else:
+            os.environ.pop("LMU_AUDIO_FOCUS")
     kerbs = kerb_points(shot)
     fps = shot["fps"]
     nf = shot["frame_count"]
@@ -1111,6 +1117,27 @@ def main():
         else:
             mono = synth_car(loops, car_dir, env, n) * cut
         mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n, down_at=down_at)
+        # our own tyre squeal on top of the game's (its skid loops are mixed far under
+        # the engine and were inaudible on video): a wobbling ~1 kHz tone + its
+        # overtone + a hiss band, following the slip. LMU_SQUEAL_SYNTH scales it (0 = off)
+        sq_k = float(os.environ.get("LMU_SQUEAL_SYNTH", "1.0"))
+        if sq_k > 0 and (slip > 0.3).any():
+            amt = np.clip(slip / 6.0, 0, 1) ** 1.2
+            amt = np.convolve(amt, np.ones(480) / 480, mode="same")       # 10 ms attack / release
+            rng_s = np.random.default_rng(int(car.get("id", 0) or 0) + 77)
+            tt = np.arange(n) / SR
+            f0 = float(rng_s.uniform(900, 1400))
+            wob = np.interp(tt, np.arange(0, tt[-1] + 0.05, 0.05), rng_s.normal(0, 1, int(tt[-1] / 0.05) + 2))
+            wob = np.convolve(wob, np.ones(2400) / 2400, mode="same") * 0.06
+            ph = 2 * np.pi * np.cumsum(f0 * (1 + wob + 0.05 * np.clip(slip / 20, 0, 1))) / SR
+            tone = np.sin(ph) + 0.45 * np.sin(2.07 * ph + 1.3) + 0.2 * np.sin(3.1 * ph)
+            from scipy.signal import butter as _b2, sosfilt as _s2
+            hiss = _s2(_b2(2, [1500, 4500], "band", fs=SR, output="sos"), rng_s.normal(0, 1, n))
+            am = 0.75 + 0.25 * np.sin(2 * np.pi * np.cumsum(rng_s.uniform(9, 16) + wob * 40) / SR)
+            sq = (tone * am * 0.6 + hiss * 0.5) * amt
+            lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9)
+            mono = mono + (sq * lvl * 1.4 * sq_k).astype(np.float32)
+            print(f"  car {car.get('id', '?')}: squeal {100 * (amt > 0.1).mean():.0f}% of the time", flush=True)
         # kerb rumble: banks without kerb samples get it all from here
         has_rmbl = any(any(isinstance(gg, dict) and gg.get("key") == "kerb" for gg in (lp[1] or [])) for lp in loops) \
             if isinstance(loops, list) else False

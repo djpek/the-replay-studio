@@ -31,6 +31,7 @@ mod path;
 mod track;
 mod trees;
 mod settings;
+mod sound;
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
@@ -224,6 +225,8 @@ fn main() {
         )
         .insert_resource(settings::AppSettings::load())
         .add_systems(EguiContextPass, settings::settings_ui.before(ui))
+        .insert_resource(sound::SoundSettings::load())
+        .add_systems(EguiContextPass, sound::sound_ui.after(settings::settings_ui))
         .add_systems(EguiContextPass, (ui, browser::browser_ui, liveries::liveries_ui, onboard_tuner_ui, shake_ui))
         .insert_resource(CamTweaks { t: cams::load_tweaks(), saved: true })
         .init_resource::<liveries::Liveries>()

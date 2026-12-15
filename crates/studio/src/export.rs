@@ -1072,7 +1072,9 @@ fn launch_blender(
     };
     // ⚙ Settings: trees, backdrop, texture cap (an LMU_* already set in the
     // studio's own environment wins)
-    for (k, v) in crate::settings::AppSettings::load().render_env() {
+    let mut envs = crate::settings::AppSettings::load().render_env();
+    envs.extend(crate::sound::SoundSettings::load().render_env());
+    for (k, v) in envs {
         if std::env::var(k).is_err() {
             cmd.env(k, v);
         }

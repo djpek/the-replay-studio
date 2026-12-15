@@ -1,0 +1,218 @@
+//! 🔊 Sound (top bar): how renders sound (tyre squeal, kerbs, gearbox whine,
+//! which car the trackside mic follows), and redoing the sound of a finished
+//! render without rendering its frames again (tools/remix_audio.py).
+//! Saved to ~/.config/lmu-replay-studio/sound.json; new renders get it as
+//! LMU_* environment variables (see `render_env`).
+
+use bevy::prelude::*;
+use bevy_egui::{egui, EguiContexts};
+use serde::{Deserialize, Serialize};
+
+#[derive(Resource, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct SoundSettings {
+    /// our own tyre squeal on top of the game's samples (0 = off)
+    pub squeal_volume: f32,
+    /// squeal also on the hardest cornering, from this lateral g (0 = slides only)
+    pub corner_squeal_g: f32,
+    /// sideways speed (m/s) where a slide starts to squeal
+    pub slide_start_ms: f32,
+    /// the game's own skid / scrub samples
+    pub game_skid_gain: f32,
+    pub kerb_gain: f32,
+    pub kerb_synth: f32,
+    pub gearbox_whine: f32,
+    /// "none" = every car by its real distance to the camera, "shot" = a
+    /// trackside mic that follows the shot's focus car, or a car id
+    pub focus_car: String,
+    pub focus_max_m: f32,
+    #[serde(skip)]
+    pub open: bool,
+    #[serde(skip)]
+    pub remix_dir: Option<String>,
+    #[serde(skip)]
+    pub renders: Vec<(String, String)>,
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self {
+            squeal_volume: 1.0,
+            corner_squeal_g: 1.8,
+            slide_start_ms: 2.0,
+            game_skid_gain: 6.0,
+            kerb_gain: 3.0,
+            kerb_synth: 1.8,
+            gearbox_whine: 1.0,
+            focus_car: "none".into(),
+            focus_max_m: 40.0,
+            open: false,
+            remix_dir: None,
+            renders: vec![],
+        }
+    }
+}
+
+fn path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::Path::new(&home).join(".config/lmu-replay-studio/sound.json")
+}
+
+fn repo() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+impl SoundSettings {
+    pub fn load() -> Self {
+        std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+    fn save(&self) {
+        let p = path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(p, s);
+        }
+    }
+    /// Environment for a render's sound (engine_audio.py, run by the render).
+    pub fn render_env(&self) -> Vec<(&'static str, String)> {
+        let mut v = vec![
+            ("LMU_SQUEAL_SYNTH", format!("{:.2}", self.squeal_volume)),
+            ("LMU_SLIP_START", format!("{:.2}", self.slide_start_ms)),
+            ("LMU_SKID_GAIN", format!("{:.2}", self.game_skid_gain)),
+            ("LMU_KERB_GAIN", format!("{:.2}", self.kerb_gain)),
+            ("LMU_KERB_SYNTH", format!("{:.2}", self.kerb_synth)),
+            ("LMU_WHINE", format!("{:.2}", self.gearbox_whine)),
+            ("LMU_AUDIO_FOCUS_M", format!("{:.0}", self.focus_max_m)),
+        ];
+        if self.corner_squeal_g > 0.0 {
+            v.push(("LMU_SQUEAL_G", format!("{:.2}", self.corner_squeal_g)));
+        }
+        let f = self.focus_car.trim().to_lowercase();
+        if !f.is_empty() && f != "none" {
+            v.push(("LMU_AUDIO_FOCUS", f));
+        }
+        v
+    }
+    /// Finished renders (folders with a video.mp4), newest first: (dir, label).
+    fn scan_renders(&mut self) {
+        let mut out = vec![];
+        if let Ok(rd) = std::fs::read_dir(repo().join("renders")) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let v = p.join("video.mp4");
+                if p.is_dir() && v.exists() && p.join("shot.json").exists() {
+                    let t = v.metadata().and_then(|m| m.modified()).ok();
+                    out.push((t, p.to_string_lossy().to_string(), e.file_name().to_string_lossy().to_string()));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        self.renders = out.into_iter().map(|(_, d, n)| (d, n)).collect();
+    }
+}
+
+fn remix_status(dir: &str) -> Option<String> {
+    let s = std::fs::read_to_string(std::path::Path::new(dir).join("remix.log")).ok()?;
+    s.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with(' ')).map(|l| l.to_string())
+}
+
+fn start_remix(dir: &str) {
+    let script = repo().join("tools/remix_audio.py");
+    let _ = std::fs::write(std::path::Path::new(dir).join("remix.log"), "starting...\n");
+    let _ = std::process::Command::new("nice")
+        .args(["-n", "10", "python3"])
+        .arg(script)
+        .arg(dir)
+        .arg(path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// The 🔊 Sound button (in the top bar, see settings.rs) opens this window.
+pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, capture: Res<crate::Capture>) {
+    if capture.clean || !s.open {
+        return;
+    }
+    let ctx = contexts.ctx_mut();
+    let before = s.clone();
+    let mut open = s.open;
+    egui::Window::new("🔊 Sound").open(&mut open).resizable(false).default_width(420.0).show(ctx, |ui| {
+        ui.heading("Tyres");
+        ui.add(egui::Slider::new(&mut s.squeal_volume, 0.0..=4.0).text("tyre squeal volume"))
+            .on_hover_text("Squeal mixed on top of the game's own tyre sounds (which sit far under the engine). 0 = off.");
+        ui.add(egui::Slider::new(&mut s.corner_squeal_g, 0.0..=3.5).suffix(" g").text("squeal on hard corners from"))
+            .on_hover_text("Cars also squeal when cornering harder than this (Eau Rouge ~2.5 g). 0 = only on real slides.");
+        ui.add(egui::Slider::new(&mut s.slide_start_ms, 0.5..=6.0).suffix(" m/s").text("slide squeal starts at"))
+            .on_hover_text("How fast the car has to move sideways before a slide squeals. Lower = more squeal.");
+        ui.add(egui::Slider::new(&mut s.game_skid_gain, 0.0..=12.0).text("game skid samples"));
+        ui.separator();
+        ui.heading("Kerbs and car");
+        ui.add(egui::Slider::new(&mut s.kerb_gain, 0.0..=8.0).text("kerb rumble (game samples)"));
+        ui.add(egui::Slider::new(&mut s.kerb_synth, 0.0..=5.0).text("kerb buzz (added)"));
+        ui.add(egui::Slider::new(&mut s.gearbox_whine, 0.0..=3.0).text("gearbox whine"));
+        ui.separator();
+        ui.heading("Microphone");
+        let label = match s.focus_car.as_str() {
+            "none" => "Camera only (real distances)".to_string(),
+            "shot" => "Trackside mic on the focus car".to_string(),
+            id => format!("Trackside mic on car {id}"),
+        };
+        egui::ComboBox::from_label("what you hear")
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.focus_car, "none".to_string(), "Camera only (real distances)");
+                ui.selectable_value(&mut s.focus_car, "shot".to_string(), "Trackside mic on the focus car");
+            })
+            .response
+            .on_hover_text("Camera only: every car as loud as it really is from the camera. Trackside mic: the focus car stays close and loud wherever it is (TV style).");
+        ui.add_enabled_ui(s.focus_car != "none", |ui| {
+            ui.add(egui::Slider::new(&mut s.focus_max_m, 5.0..=200.0).suffix(" m").text("focus car never further than"));
+        });
+        ui.separator();
+        ui.heading("Redo the sound of a finished render");
+        ui.label("Rebuilds just the sound with the settings above and swaps it into the video (and Jellyfin). The picture isn't rendered again: about a minute.");
+        if s.renders.is_empty() || ui.small_button("↻ refresh list").clicked() {
+            s.scan_renders();
+        }
+        let sel = s.remix_dir.clone();
+        egui::ComboBox::from_label("render")
+            .width(300.0)
+            .selected_text(sel.as_ref().and_then(|d| s.renders.iter().find(|r| &r.0 == d)).map(|r| r.1.clone()).unwrap_or_else(|| "pick a render".into()))
+            .show_ui(ui, |ui| {
+                let list = s.renders.clone();
+                for (d, n) in list {
+                    ui.selectable_value(&mut s.remix_dir, Some(d.clone()), n);
+                }
+            });
+        if let Some(d) = s.remix_dir.clone() {
+            let status = remix_status(&d);
+            let busy = status.as_deref().is_some_and(|l| !l.starts_with("DONE") && !l.starts_with("FAILED"));
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!busy, egui::Button::new("🔊 Redo sound")).clicked() {
+                    start_remix(&d);
+                }
+                if let Some(st) = status {
+                    ui.label(st);
+                }
+            });
+            if busy {
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+        ui.separator();
+        if ui.button("Reset to defaults").clicked() {
+            *s = SoundSettings { open: true, ..Default::default() };
+        }
+    });
+    s.open = open;
+    let mut cmp = before.clone();
+    cmp.open = s.open;
+    cmp.remix_dir = s.remix_dir.clone();
+    cmp.renders = s.renders.clone();
+    if cmp != *s {
+        s.save();
+    }
+}

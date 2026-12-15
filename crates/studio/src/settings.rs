@@ -89,7 +89,12 @@ fn total_ram_gb() -> f32 {
 }
 
 /// The top bar with the ⚙ Settings button, and the settings window.
-pub fn settings_ui(mut contexts: EguiContexts, mut s: ResMut<AppSettings>, capture: Res<crate::Capture>) {
+pub fn settings_ui(
+    mut contexts: EguiContexts,
+    mut s: ResMut<AppSettings>,
+    mut snd: ResMut<crate::sound::SoundSettings>,
+    capture: Res<crate::Capture>,
+) {
     if capture.clean {
         return;
     }
@@ -100,6 +105,9 @@ pub fn settings_ui(mut contexts: EguiContexts, mut s: ResMut<AppSettings>, captu
             ui.separator();
             if ui.selectable_label(s.open, "⚙ Settings").on_hover_text("Memory caps, trees and terrain").clicked() {
                 s.open = !s.open;
+            }
+            if ui.selectable_label(snd.open, "🔊 Sound").on_hover_text("Tyre squeal, kerbs, mic; redo a render's sound").clicked() {
+                snd.open = !snd.open;
             }
         });
     });
