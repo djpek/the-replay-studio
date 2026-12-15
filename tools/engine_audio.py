@@ -1118,25 +1118,35 @@ def main():
             mono = synth_car(loops, car_dir, env, n) * cut
         mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n, down_at=down_at)
         # our own tyre squeal on top of the game's (its skid loops are mixed far under
-        # the engine and were inaudible on video): a wobbling ~1 kHz tone + its
-        # overtone + a hiss band, following the slip. LMU_SQUEAL_SYNTH scales it (0 = off)
+        # the engine and were inaudible on video). Matched to real GT3 squeal
+        # (trackside clips, Dec 15): a narrow band at ~1-1.25 kHz with bands at
+        # 2x and 3x, each ~100 Hz wide (a scratchy tone, not a pure whistle), the
+        # pitch drifting slowly and rising a little with the slide; no broad hiss.
+        # LMU_SQUEAL_SYNTH scales it (0 = off).
         sq_k = float(os.environ.get("LMU_SQUEAL_SYNTH", "1.0"))
         if sq_k > 0 and (slip > 0.3).any():
-            amt = np.clip(slip / 6.0, 0, 1) ** 1.2
-            amt = np.convolve(amt, np.ones(480) / 480, mode="same")       # 10 ms attack / release
+            from scipy.signal import butter as _b2, sosfilt as _s2
+            amt = np.clip(slip / 3.0, 0, 1)
+            amt = np.convolve(amt, np.ones(2400) / 2400, mode="same")      # ~50 ms swell / fade
             rng_s = np.random.default_rng(int(car.get("id", 0) or 0) + 77)
             tt = np.arange(n) / SR
-            f0 = float(rng_s.uniform(900, 1400))
-            wob = np.interp(tt, np.arange(0, tt[-1] + 0.05, 0.05), rng_s.normal(0, 1, int(tt[-1] / 0.05) + 2))
-            wob = np.convolve(wob, np.ones(2400) / 2400, mode="same") * 0.06
-            ph = 2 * np.pi * np.cumsum(f0 * (1 + wob + 0.05 * np.clip(slip / 20, 0, 1))) / SR
-            tone = np.sin(ph) + 0.45 * np.sin(2.07 * ph + 1.3) + 0.2 * np.sin(3.1 * ph)
-            from scipy.signal import butter as _b2, sosfilt as _s2
-            hiss = _s2(_b2(2, [1500, 4500], "band", fs=SR, output="sos"), rng_s.normal(0, 1, n))
-            am = 0.75 + 0.25 * np.sin(2 * np.pi * np.cumsum(rng_s.uniform(9, 16) + wob * 40) / SR)
-            sq = (tone * am * 0.6 + hiss * 0.5) * amt
+            f0 = float(rng_s.uniform(950, 1250))
+            knots = np.arange(0, tt[-1] + 0.4, 0.4)
+            drift = np.interp(tt, knots, rng_s.normal(0, 1, len(knots)))
+            drift = np.convolve(drift, np.ones(9600) / 9600, mode="same") * 0.05
+            fr = f0 * (1 + drift + 0.08 * np.clip(slip / 15, 0, 1))
+            ph = 2 * np.pi * np.cumsum(fr) / SR
+            lp = _b2(2, 45, "low", fs=SR, output="sos")
+            sq = np.zeros(n)
+            for k, g in ((1, 1.0), (2, 0.5), (3, 0.22)):
+                a_ = _s2(lp, rng_s.normal(0, 1, n))
+                b_ = _s2(lp, rng_s.normal(0, 1, n))
+                nrm = float(np.sqrt(np.mean(a_ ** 2 + b_ ** 2)) + 1e-9)
+                # narrow noise band round the partial + a little of the pure tone
+                sq += g * ((a_ * np.cos(k * ph) + b_ * np.sin(k * ph)) / nrm + 0.35 * np.sin(k * ph))
+            sq /= float(np.sqrt(np.mean(sq ** 2)) + 1e-9)
             lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9)
-            mono = mono + (sq * lvl * 1.4 * sq_k).astype(np.float32)
+            mono = mono + (sq * amt * lvl * 0.9 * sq_k).astype(np.float32)
             print(f"  car {car.get('id', '?')}: squeal {100 * (amt > 0.1).mean():.0f}% of the time", flush=True)
         # kerb rumble: banks without kerb samples get it all from here
         has_rmbl = any(any(isinstance(gg, dict) and gg.get("key") == "kerb" for gg in (lp[1] or [])) for lp in loops) \
