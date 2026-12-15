@@ -461,6 +461,46 @@ def reverb(stereo, wet=0.18, length=0.9):
     return (stereo * (1 - wet) + out * wet).astype(np.float32)
 
 
+def agc(stereo, amount=0.6, thr_db=-24.0, att=0.01, rel=0.3):
+    """A camera's automatic gain: loud passages pulled down, quiet ones up a
+    little, with the slow release that makes it 'pump' (GoPro)."""
+    from scipy.signal import lfilter
+    m = np.sqrt(np.mean(stereo ** 2, axis=1) + 1e-12)
+    a_a, a_r = math.exp(-1 / (SR * att)), math.exp(-1 / (SR * rel))
+    env = lfilter([1 - a_r], [1, -a_r], m)          # slow follower (release)
+    env = np.maximum(env, lfilter([1 - a_a], [1, -a_a], m))
+    ref = 10 ** (thr_db / 20) * float(np.percentile(m, 99) + 1e-9)
+    g = np.where(env > ref, (env / ref) ** (-amount), 1.0)
+    return (stereo * g[:, None]).astype(np.float32)
+
+
+def mic_profile(mix, prof):
+    """Colouring of the recording device: 'phone' (the iPhone look, as is),
+    'tv' (broadcast shotgun mics: full range, wide), 'gopro' (small action-cam
+    mic: no bass, bright, narrow, pumping auto-gain)."""
+    from scipy.signal import butter, sosfilt
+    if prof == "tv":
+        mid, side = (mix[:, 0] + mix[:, 1]) / 2, (mix[:, 0] - mix[:, 1]) / 2
+        mix = np.stack([mid + 1.25 * side, mid - 1.25 * side], axis=1)
+        mix = agc(mix, amount=0.25, thr_db=-18.0, att=0.02, rel=0.5)
+    elif prof == "gopro":
+        for ch in range(2):
+            x = sosfilt(butter(2, 110, "high", fs=SR, output="sos"), mix[:, ch])
+            pres = sosfilt(butter(2, [2300, 4800], "band", fs=SR, output="sos"), x)
+            x = x + 0.6 * pres                             # ~+4 dB presence bump
+            x = sosfilt(butter(2, 13000, "low", fs=SR, output="sos"), x)
+            mix[:, ch] = x
+        mid, side = (mix[:, 0] + mix[:, 1]) / 2, (mix[:, 0] - mix[:, 1]) / 2
+        mix = np.stack([mid + 0.4 * side, mid - 0.4 * side], axis=1)
+        mix = agc(mix, amount=0.6, thr_db=-26.0, att=0.008, rel=0.35)
+    return mix.astype(np.float32)
+
+
+PROFILE = os.environ.get("LMU_MIC_PROFILE", "phone").lower()
+PROFILE_WIND = {"phone": 1.0, "tv": 0.3, "gopro": 1.8}
+PROFILE_REVERB = {"phone": 1.0, "tv": 0.6, "gopro": 0.8}
+
+
 def estimate_rpm(speed, redline=7500.0):
     """No rpm in the replay: fake a 6-speed gearbox from speed."""
     gears = [32.0, 46.0, 58.0, 70.0, 82.0, 95.0]  # top speed (m/s) per gear at redline
@@ -900,6 +940,16 @@ def main():
         else:
             os.environ.pop("LMU_AUDIO_FOCUS")
     kerbs = kerb_points(shot)
+    # onboard audio: synced (cockpit sound when the camera rides in a car), off
+    # (always the trackside sound), on (the focus car's cockpit sound throughout)
+    onb = os.environ.get("LMU_ONBOARD", "synced").lower()
+    if onb == "off":
+        os.environ["LMU_MIC"] = "off"
+    _oc = os.environ.get("LMU_ONBOARD_CAR") or (str(shot["focus_car"]) if shot.get("focus_car") is not None else None) \
+        or os.environ.get("LMU_FOCUS_CAR")
+    onb_car = _oc if onb == "on" and _oc else None
+    if onb == "on" and not onb_car:
+        print("  onboard sound 'on' but the shot has no focus car: trackside sound")
     # traced sound paths (tools/acoustic_paths.py): occlusion, echoes, reverb
     acou = None
     _ap = os.environ.get("LMU_ACOUSTICS") or os.path.join(os.path.dirname(os.path.abspath(shot_path)), "acoustics.npz")
@@ -974,6 +1024,9 @@ def main():
         _pres = [f is not None for f in frames]
         _pos = np.array([f[0:3] if f is not None else [1e6, 1e6, 1e6] for f in frames], dtype=np.float64)
         _rides = np.array(_pres).any() and (np.linalg.norm(_pos - cam, axis=1)[np.array(_pres)] < 3.0).mean() > 0.5
+        _forced = onb_car is not None and str(car.get("id")) == onb_car
+        if _forced:
+            _rides = True
         if _rides and inside_bank and os.environ.get("LMU_MIC") != "off":
             loops, shifts = inside_bank
             cockpit_bank = True
@@ -986,8 +1039,10 @@ def main():
             continue
         pos = np.array([f[0:3] if f is not None else [1e6, 1e6, 1e6] for f in frames], dtype=np.float64)
         dist = np.linalg.norm(pos - cam, axis=1)
-        if dist[present].min() > 400:
+        if dist[present].min() > 400 and not _forced:
             continue
+        if _forced:
+            dist = np.full_like(dist, 1.0)       # heard from inside it, wherever the camera is
         rpm_f = np.array([e[0] for e in eng], dtype=np.float64)
         thr_f = np.array([e[1] for e in eng], dtype=np.float64)
         spd_f = np.array([e[2] for e in eng], dtype=np.float64)
@@ -1259,6 +1314,8 @@ def main():
         gain = np.interp(ts, tf, np.where(present, 1.0 / np.maximum(_dist, 4.0) * 4.0, 0.0)).astype(np.float32)
         side = np.einsum("ij,ij->i", (pos - cam) / np.maximum(dist, 1e-3)[:, None], right)
         pan = np.interp(ts, tf, np.clip(side, -1, 1))
+        if _forced:
+            pan[:] = 0.0
         if side_l is not None:
             # riding in the car: a stereo cabin instead of a panned point source
             cl, cr = stereo_cabin(mono)
@@ -1307,7 +1364,7 @@ def main():
     if acou is not None and not onboard:
         enc = float(acou["enclosure"])
         rv_k = float(os.environ.get("LMU_REVERB", "1.0"))
-        rv_wet = min(0.6, (0.10 + 0.35 * enc) * rv_k)
+        rv_wet = min(0.6, (0.10 + 0.35 * enc) * rv_k * PROFILE_REVERB.get(PROFILE, 1.0))
         rv_len = float(np.clip(0.6 + float(acou["mean_range"]) / 150.0, 0.7, 2.2))
         print(f"  reverb from the surroundings: wet {rv_wet:.2f}, tail {rv_len:.1f} s")
         mix = reverb(np.stack([L, R], axis=1), wet=rv_wet, length=rv_len)
@@ -1326,6 +1383,7 @@ def main():
     level = float(shot.get("wind_noise", 0.0) or 0.0)
     if os.environ.get("LMU_WIND_LEVEL"):           # Sound tab: scales the shot's wind
         level *= float(os.environ["LMU_WIND_LEVEL"])
+    level *= PROFILE_WIND.get(PROFILE, 1.0)
     if level > 0:
         ref = float(np.sqrt(np.mean(mix ** 2))) or 0.05
         if os.environ.get("LMU_WIND", "gopro") == "old":
@@ -1335,6 +1393,9 @@ def main():
             # the camera's automatic gain pulls everything down on big gusts
             mix = mix * (1.0 / (1.0 + 0.6 * level * duck))[:, None] + wind
         print(f"  wind noise x{level:.2f}")
+    if PROFILE != "phone" and not onboard:
+        mix = mic_profile(mix, PROFILE)
+        print(f"  {PROFILE} microphone")
     # loudness: scale by a near-peak level (not the single loudest sample: one
     # kerb hit or crash used to pull the whole video ~8 dB down) and round off
     # the few peaks above it with a soft limiter

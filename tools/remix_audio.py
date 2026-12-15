@@ -36,6 +36,8 @@ ENV = {
     "wind_level": "LMU_WIND_LEVEL",
     "aero_whistle": "LMU_AERO_WHISTLE",
     "occlusion": "LMU_OCCLUSION",
+    "mic_profile": "LMU_MIC_PROFILE",
+    "onboard": "LMU_ONBOARD",
     "echo": "LMU_ECHO",
     "reverb": "LMU_REVERB",
 }

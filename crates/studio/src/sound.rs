@@ -36,6 +36,10 @@ pub struct SoundSettings {
     /// trackside mic that follows the shot's focus car, or a car id
     pub focus_car: String,
     pub focus_max_m: f32,
+    /// recording device: "phone", "tv", "gopro"
+    pub mic_profile: String,
+    /// onboard (cockpit) sound: "synced" with the camera, "off", "on" (focus car throughout)
+    pub onboard: String,
     #[serde(skip)]
     pub open: bool,
     #[serde(skip)]
@@ -62,6 +66,8 @@ impl Default for SoundSettings {
             reverb: 1.0,
             focus_car: "none".into(),
             focus_max_m: 40.0,
+            mic_profile: "phone".into(),
+            onboard: "synced".into(),
             open: false,
             remix_dir: None,
             renders: vec![],
@@ -108,6 +114,8 @@ impl SoundSettings {
             ("LMU_REVERB", format!("{:.2}", self.reverb)),
             ("LMU_AUDIO_FOCUS_M", format!("{:.0}", self.focus_max_m)),
         ];
+        v.push(("LMU_MIC_PROFILE", self.mic_profile.clone()));
+        v.push(("LMU_ONBOARD", self.onboard.clone()));
         if self.corner_squeal_g > 0.0 {
             v.push(("LMU_SQUEAL_G", format!("{:.2}", self.corner_squeal_g)));
         }
@@ -191,6 +199,24 @@ pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, captur
             .on_hover_text("The echo tail, sized from how enclosed the camera's spot is.");
         ui.separator();
         ui.heading("Microphone");
+        egui::ComboBox::from_label("sounds like")
+            .selected_text(match s.mic_profile.as_str() { "tv" => "TV broadcast", "gopro" => "GoPro", _ => "Phone" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.mic_profile, "phone".to_string(), "Phone");
+                ui.selectable_value(&mut s.mic_profile, "tv".to_string(), "TV broadcast");
+                ui.selectable_value(&mut s.mic_profile, "gopro".to_string(), "GoPro");
+            })
+            .response
+            .on_hover_text("Phone: as recorded on a phone (the iPhone look). TV broadcast: full range, wide, less wind, gentle levelling. GoPro: no bass, bright, narrow stereo, lots of wind, pumping auto-gain.");
+        egui::ComboBox::from_label("onboard sound")
+            .selected_text(match s.onboard.as_str() { "off" => "Off", "on" => "On (focus car)", _ => "Synced with camera" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.onboard, "synced".to_string(), "Synced with camera");
+                ui.selectable_value(&mut s.onboard, "off".to_string(), "Off");
+                ui.selectable_value(&mut s.onboard, "on".to_string(), "On (focus car)");
+            })
+            .response
+            .on_hover_text("Synced: the cockpit sound when the camera rides in a car, trackside otherwise. Off: always trackside. On: the focus car's cockpit sound the whole video, like a TV onboard feed.");
         let label = match s.focus_car.as_str() {
             "none" => "Camera only (real distances)".to_string(),
             "shot" => "Trackside mic on the focus car".to_string(),
