@@ -99,18 +99,20 @@ pub fn settings_ui(
         return;
     }
     let ctx = contexts.ctx_mut();
-    egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("LMU Replay Studio").strong());
-            ui.separator();
-            if ui.selectable_label(s.open, "⚙ Settings").on_hover_text("Memory caps, trees and terrain").clicked() {
-                s.open = !s.open;
-            }
-            if ui.selectable_label(snd.open, "🔊 Sound").on_hover_text("Tyre squeal, kerbs, mic; redo a render's sound").clicked() {
-                snd.open = !snd.open;
-            }
+    // in the same row as the Replays / Liveries / weather / Lights buttons (a
+    // separate top panel ran into them)
+    egui::Area::new(egui::Id::new("settings_sound_btns"))
+        .anchor(egui::Align2::LEFT_TOP, [545.0, 8.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(s.open, "⚙ Settings").on_hover_text("Memory caps, trees and terrain").clicked() {
+                    s.open = !s.open;
+                }
+                if ui.selectable_label(snd.open, "🔊 Sound").on_hover_text("Tyre squeal, kerbs, mic; redo a render's sound").clicked() {
+                    snd.open = !snd.open;
+                }
+            });
         });
-    });
     if !s.open {
         return;
     }
