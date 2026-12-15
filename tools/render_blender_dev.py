@@ -818,6 +818,55 @@ def relayer_ground(objs):
     print(f"ground layers rebuilt: {n_road} road/run-off, {n_grass} grass, {n_grvl} gravel materials", flush=True)
 
 
+AD_RE = re.compile(r"^advertisement(s)?[a-z0-9_]*_alb", re.I)
+AD_DETAIL_RE = re.compile(r"(details_dca|groundads_albr)", re.I)
+
+
+def fix_ad_layers(objs):
+    """Ad boards (foam ground boards, wall and fence banners): LMU layers the
+    ad sheet with a mostly transparent wear/dirt overlay on top. The export
+    often wires only the overlay (blank or see-through boards: the foam
+    boards use the overlay as colour AND transparency). Rebuild: ads as the
+    base, overlay mixed in by its own alpha, board opaque."""
+    seen, n = set(), 0
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or m.name in seen or not m.use_nodes:
+                continue
+            seen.add(m.name)
+            nt = m.node_tree
+            bs = next((x for x in nt.nodes if x.type == "BSDF_PRINCIPLED"), None)
+            if bs is None:
+                continue
+            imgs = [x for x in nt.nodes if x.type == "TEX_IMAGE" and x.image]
+            ad = next((x for x in imgs if AD_RE.match(x.image.name) and "detail" not in x.image.name.lower()), None)
+            det = next((x for x in imgs if AD_DETAIL_RE.search(x.image.name)), None)
+            if ad is None:
+                continue
+            bc = bs.inputs["Base Color"]
+            cur = bc.links[0].from_node if bc.is_linked else None
+            if cur is ad and det is None:
+                continue
+            col = ad.outputs["Color"]
+            if det is not None:
+                mx = nt.nodes.new("ShaderNodeMix")
+                mx.data_type = "RGBA"
+                nt.links.new(det.outputs["Alpha"], mx.inputs["Factor"])
+                nt.links.new(col, mx.inputs[6])
+                nt.links.new(det.outputs["Color"], mx.inputs[7])
+                col = mx.outputs[2]
+            nt.links.new(col, bc)
+            # the overlay's alpha is not the board's transparency
+            a = bs.inputs["Alpha"]
+            if a.is_linked:
+                nt.links.remove(a.links[0])
+            a.default_value = 1.0
+            n += 1
+    if n:
+        print(f"ad boards: {n} materials rebuilt (ad sheet + wear overlay)", flush=True)
+
+
 def fill_untextured_props(objs):
     """Shared trackside props (parked cars, trucks, trailers, motorhomes, tents,
     the TV cameraman, gantries...) live in LMU's common packs, so a track build
@@ -6583,6 +6632,10 @@ def build(shot):
             fill_untextured_props(objs)
         except Exception as e:  # noqa: BLE001
             print(f"prop textures failed: {e}", flush=True)
+        try:
+            fix_ad_layers(objs)
+        except Exception as e:  # noqa: BLE001
+            print(f"ad boards failed: {e}", flush=True)
         try:
             upgrade_track_textures(objs)
         except Exception as e:  # noqa: BLE001
