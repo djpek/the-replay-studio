@@ -1656,7 +1656,7 @@ def replace_trees(shot, track_objs):
         cam = cam[:: max(1, len(cam) // 400)]
     # only near the camera: further out the game's own dense forest cards read
     # as solid woodland (as the real hills do); scanned pines there look thin
-    rep_m = float(os.environ.get("LMU_TREE_REPLACE_M", "400"))
+    rep_m = float(os.environ.get("LMU_TREE_REPLACE_M", "0"))   # 0 = every card, at any distance
 
     def cam_dist(xy):
         if not len(cam):
@@ -1725,7 +1725,7 @@ def replace_trees(shot, track_objs):
             cards += 1
             # past ~80 m the game's card stays behind the scanned trees: it
             # fills the gaps between them, so the forest reads dense
-            if cam_dist(Q[:, :2].mean(0)) < float(os.environ.get("LMU_TREE_CARD_KEEP_M", "80")):
+            if cam_dist(Q[:, :2].mean(0)) < float(os.environ.get("LMU_TREE_CARD_KEEP_M", "1e9")):
                 collapse[grp] = True
             n = int(np.clip(round(w / (0.55 * h)), 1, 4))
             ctr = Q[:, :2].mean(0)
@@ -1776,13 +1776,23 @@ def replace_trees(shot, track_objs):
         import traceback
         traceback.print_exc()
         print(f"forest fill failed: {e}", flush=True)
+    # each tree twice: a twin in the same spot, turned at random and a little
+    # smaller, so crowns overlap and every tree looks fuller and different
+    if P_all and os.environ.get("LMU_TREE_DOUBLE", "1") != "0":
+        rng2 = np.random.default_rng(23)
+        n0 = len(P_all)
+        P_all = list(P_all) + list(P_all)
+        V_all = list(V_all) + list(V_all)
+        S_all = list(S_all) + [float(x) * rng2.uniform(0.82, 0.97) for x in S_all[:n0]]
+        R_all = list(R_all) + [float(r) + rng2.uniform(0.6, 2 * math.pi - 0.6) for r in R_all[:n0]]
     if not P_all:
         bpy.data.collections.remove(col)
         return None
     P = np.array(P_all, dtype=np.float64)
     # level of detail by how big the tree looks through the lens (zoom-aware)
     d = _lens_distance(shot, P)
-    lod = np.where(d < near_m * 0.25, 0, np.where(d < near_m * 0.6, 1, 2))
+    # 3D (light version) out to LMU_TREE_3D_M as the lens sees it; flat cards only past that
+    lod = np.where(d < near_m * 0.25, 0, np.where(d < float(os.environ.get("LMU_TREE_3D_M", "450")), 1, 2))
     idx = np.array([slot.get((v, int(l)), slot.get((v, 1), slot.get((v, 0)))) for v, l in zip(V_all, lod)], dtype=np.int32)
     me = bpy.data.meshes.new("lmu_trees")
     me.vertices.add(len(P))
