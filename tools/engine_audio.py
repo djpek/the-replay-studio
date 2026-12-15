@@ -921,6 +921,8 @@ def main():
     onboard_speed = None
     cockpit_bank = False
     for car in shot["cars"]:
+        if os.environ.get("LMU_SOLO_CAR") and str(car.get("id")) != os.environ["LMU_SOLO_CAR"]:
+            continue                                   # debugging: one car only
         car_dir = find_car_dir(car)
         if not car_dir:
             continue
@@ -940,6 +942,12 @@ def main():
         # the game mixes tyre skid well under the engine; on TV the squeal of a
         # slide carries (LMU_SKID_GAIN, default 3x)
         _sg = float(os.environ.get("LMU_SKID_GAIN", "3.0"))
+        # the "aeroflute" (aero whistle) loops are a near-pure 3-4 kHz tone: at the
+        # game's level, Doppler-swept past a trackside camera, they chirped like
+        # birdsong (Huracan +30 dB). LMU_AERO_WHISTLE scales them (default 0.15)
+        _aw = float(os.environ.get("LMU_AERO_WHISTLE", "0.15"))
+        loops = [(sm, list(v) + [{"key": "velocity", "value": [[0, _aw, 0], [1e9, _aw, 0]]}], p_, ls)
+                 if "flute" in sm.lower() else (sm, v, p_, ls) for sm, v, p_, ls in loops]
         loops = [(sm, list(v) + [{"key": "slipSpeedAvg", "value": [[0, _sg, 0], [1e9, _sg, 0]]}], p_, ls)
                  if ("skid" in sm.lower() or "scrub" in sm.lower()) else (sm, v, p_, ls)
                  for sm, v, p_, ls in loops]
@@ -1169,6 +1177,24 @@ def main():
         i0 = np.clip(src.astype(np.int64), 0, n - 2)
         fr = (src - i0).astype(np.float32)
         mono = mono[i0] * (1 - fr) + mono[i0 + 1] * fr
+        # air and ground soak up the highs with distance: a car 100+ m away is a
+        # dull roar, not its engine's 3-5 kHz overtones (which, swept by the
+        # Doppler shift as each car went by, chirped like birdsong).
+        # LMU_AIR_DAMP scales it (0 = off).
+        _ad = float(os.environ.get("LMU_AIR_DAMP", "1.0"))
+        if _ad > 0:
+            from scipy.signal import lfilter as _lf
+            d_s = np.interp(ts, tf, np.where(present, dist, 1e4))
+            fc = np.clip(16000.0 * (10.0 / np.maximum(d_s, 10.0)) ** (0.75 * _ad), 1800.0, 16000.0)
+            B = 1024
+            y = np.empty_like(mono)
+            z1 = z2 = np.zeros(1)
+            for b0 in range(0, n, B):
+                a1 = float(np.exp(-2 * np.pi * fc[min(n - 1, b0 + B // 2)] / SR))
+                seg, z1 = _lf([1 - a1], [1, -a1], mono[b0:b0 + B], zi=z1)
+                seg, z2 = _lf([1 - a1], [1, -a1], seg, zi=z2)
+                y[b0:b0 + B] = seg
+            mono = y.astype(np.float32)
         # distance falloff + stereo pan
         # LMU_AUDIO_FOCUS=<car id>: a trackside effects mic near that car (TV
         # style) -- it's never heard from further than LMU_AUDIO_FOCUS_M (40 m)

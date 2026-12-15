@@ -26,6 +26,8 @@ pub struct SoundSettings {
     pub gearbox_whine: f32,
     /// camera wind noise (x the shot's own wind setting)
     pub wind_level: f32,
+    /// the game's "aeroflute" aero-whistle loops (Huracan, LMP3s, Valkyrie...)
+    pub aero_whistle: f32,
     /// "none" = every car by its real distance to the camera, "shot" = a
     /// trackside mic that follows the shot's focus car, or a car id
     pub focus_car: String,
@@ -50,6 +52,7 @@ impl Default for SoundSettings {
             kerb_synth: 0.8,
             gearbox_whine: 1.0,
             wind_level: 0.5,
+            aero_whistle: 0.15,
             focus_car: "none".into(),
             focus_max_m: 40.0,
             open: false,
@@ -92,6 +95,7 @@ impl SoundSettings {
             ("LMU_KERB_SYNTH", format!("{:.2}", self.kerb_synth)),
             ("LMU_WHINE", format!("{:.2}", self.gearbox_whine)),
             ("LMU_WIND_LEVEL", format!("{:.2}", self.wind_level)),
+            ("LMU_AERO_WHISTLE", format!("{:.2}", self.aero_whistle)),
             ("LMU_AUDIO_FOCUS_M", format!("{:.0}", self.focus_max_m)),
         ];
         if self.corner_squeal_g > 0.0 {
@@ -163,6 +167,8 @@ pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, captur
         ui.add(egui::Slider::new(&mut s.kerb_gain, 0.0..=8.0).text("kerb rumble (game samples)"));
         ui.add(egui::Slider::new(&mut s.kerb_synth, 0.0..=5.0).text("kerb buzz (added)"));
         ui.add(egui::Slider::new(&mut s.gearbox_whine, 0.0..=3.0).text("gearbox whine"));
+        ui.add(egui::Slider::new(&mut s.aero_whistle, 0.0..=1.0).text("aero whistle"))
+            .on_hover_text("The game's high whistle on some cars (Huracan, LMP3s, Valkyrie). At full level it chirps like birds as each car goes past.");
         ui.add(egui::Slider::new(&mut s.wind_level, 0.0..=2.0).text("camera wind noise"))
             .on_hover_text("The wind rumble on the camera's mic (loudest when no cars are near). 0 = off.");
         ui.separator();

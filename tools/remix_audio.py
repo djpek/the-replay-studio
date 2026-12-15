@@ -34,6 +34,7 @@ ENV = {
     "mic": "LMU_MIC",
     "wind": "LMU_WIND",
     "wind_level": "LMU_WIND_LEVEL",
+    "aero_whistle": "LMU_AERO_WHISTLE",
 }
 
 
