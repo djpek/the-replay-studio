@@ -29,7 +29,7 @@ def walk(i, T):
     if "mesh" in nd:
         for pr in g["meshes"][nd["mesh"]]["primitives"]:
             mn = mats[pr.get("material", 0)].upper()
-            if mn.startswith(("ROAD", "RD", "PIT", "CONCIL", "RMBL", "CRETECURB", "DRAIN_CURB")) and "indices" in pr:
+            if mn.startswith(("ROAD", "RD", "PIT", "CONCIL", "RMBL", "CRETECURB", "DRAIN_CURB", "TRACK", "CONCPITROAD", "CONCRETEROAD", "CMWL_PITROAD", "RUMBLE", "KERB", "CURB")) and not mn.startswith("TRACKSIDE") and "indices" in pr:
                 V = accessor(g, b, bin0, pr["attributes"]["POSITION"]).astype(np.float64) @ T[:3, :3].T + T[:3, 3]
                 I = accessor(g, b, bin0, pr["indices"]).ravel().astype(np.int64).reshape(-1, 3)
                 XY = np.c_[V[:, 0], -V[:, 2]]

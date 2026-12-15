@@ -22,20 +22,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(HERE, "..", "models")
 
 
-def load_dem(lat_lo, lat_hi, lon_lo, lon_hi):
-    """Mosaic of the 1-degree Copernicus tiles covering the box: (array, lat_top, lon_left, dlat, dlon)."""
-    rows = []
-    for lat in range(int(math.floor(lat_hi)), int(math.floor(lat_lo)) - 1, -1):
-        row = []
-        for lon in range(int(math.floor(lon_lo)), int(math.floor(lon_hi)) + 1):
-            f = os.path.join(MODELS, "terrain", "dem",
-                             f"Copernicus_DSM_COG_10_N{lat:02d}_00_E{lon:03d}_00_DEM.tif")
-            row.append(tifffile.imread(f).astype(np.float32))
-        rows.append(np.hstack(row))
-    A = np.vstack(rows)
-    lat_top = int(math.floor(lat_hi)) + 1
-    lon_left = int(math.floor(lon_lo))
-    return A, lat_top, lon_left, 1 / 3600.0, (int(math.floor(lon_hi)) + 1 - lon_left) / A.shape[1]
+sys.path.insert(0, HERE)
+from dem import load_dem  # noqa: E402  (downloads missing tiles; any hemisphere)
 
 
 def inner_box(glb):

@@ -777,6 +777,20 @@ def relayer_ground(objs):
                 col = mult(cur, comb.outputs["Color"])
                 col = _mow_stripes(nt, col)
                 n_grass += 1
+            elif "grass" in bname and _is_real_grass(base_name(m.name)) and "grass" in base_name(m.name).lower():
+                noise = N("ShaderNodeTexNoise")
+                noise.inputs["Scale"].default_value = 1.0
+                noise.inputs["Detail"].default_value = 3.0
+                L(world_uv(40.0), noise.inputs["Vector"])
+                bright = N("ShaderNodeMapRange")
+                L(noise.outputs["Fac"], bright.inputs["Value"])
+                bright.inputs["To Min"].default_value = 0.8
+                bright.inputs["To Max"].default_value = 1.15
+                comb = N("ShaderNodeCombineColor")
+                for k in ("Red", "Green", "Blue"):
+                    L(bright.outputs["Result"], comb.inputs[k])
+                col = _mow_stripes(nt, mult(col, comb.outputs["Color"]))
+                n_grass += 1
             elif "rock" in bname:
                 col = apply_pbr_detail(nt, bs, col, "marble_rock_01", 4.0, 0.9, 1.0)
                 n_grvl += 1
@@ -1444,6 +1458,16 @@ def light_foliage(ob, keep_glossy=True):
             setattr(ob, attr, val)
 
 
+_FAKE_GRASS = re.compile(r"ASTRO|SYN|GRVL|GRAVEL|BLD_|DIRT|DECAL|SAND|GSTAND|STAND", re.I)
+
+
+def _is_real_grass(name):
+    """Natural grass surfaces on any track (GRASSA, GRASS_MAIN, TERRAIN_GRASS, GRASSTRACKSIDE...),
+    not astroturf, synthetic pitch, gravel mixes or building trims."""
+    u = name.upper()
+    return "GRASS" in u and not _FAKE_GRASS.search(u)
+
+
 def add_grass_clumps(shot, track_objs):
     """Real 3D grass (Poly Haven grass_medium_01 clumps) over the track's grass
     near the camera's path: densest close to the camera, thinning out to
@@ -1530,7 +1554,7 @@ def add_grass_clumps(shot, track_objs):
     for o in track_objs:
         if o.type != "MESH" or not o.data.polygons:
             continue
-        mi = [i for i, m in enumerate(o.data.materials) if m and "GRASS" in base_name(m.name).upper()]
+        mi = [i for i, m in enumerate(o.data.materials) if m and _is_real_grass(base_name(m.name))]
         if not mi:
             continue
         me = o.data
@@ -2259,6 +2283,162 @@ def add_backdrop(shot, track_objs):
     print(f"terrain backdrop: {len(V)} verts, {len(T)} tris past the game's terrain "
           f"({cut} cut where the track model is); game terrain shape untouched, {painted} far-terrain pieces recoloured", flush=True)
     return ob
+
+def _building_materials():
+    """Walls (plaster / brick / concrete / cladding by a per-building random,
+    storey window bands on non-industrial buildings) and roofs (tile, slate,
+    grey flat)."""
+    def ramp(nt, src, stops):
+        cr = nt.nodes.new("ShaderNodeValToRGB")
+        cr.color_ramp.interpolation = "CONSTANT"
+        els = cr.color_ramp.elements
+        for i, (pos, col) in enumerate(stops):
+            e = els[i] if i < len(els) else els.new(pos)
+            e.position = pos
+            e.color = col + (1.0,)
+        nt.links.new(src, cr.inputs["Fac"])
+        return cr.outputs["Color"]
+
+    mats = []
+    for kind in ("wall", "roof"):
+        m = bpy.data.materials.new(f"lmu_osm_{kind}")
+        m.use_nodes = True
+        nt = m.node_tree
+        bs = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        L = nt.links.new
+        at = nt.nodes.new("ShaderNodeAttribute")
+        at.attribute_name = "bcol"
+        if kind == "wall":
+            col = ramp(nt, at.outputs["Fac"], [
+                (0.0, (0.72, 0.68, 0.60)), (0.18, (0.80, 0.78, 0.74)), (0.34, (0.48, 0.30, 0.22)),
+                (0.48, (0.62, 0.58, 0.52)), (0.62, (0.55, 0.55, 0.56)), (0.74, (0.82, 0.80, 0.76)),
+                (0.86, (0.42, 0.38, 0.33)), (0.94, (0.66, 0.60, 0.48))])
+            # storey window bands: local height (hz) and position along the wall
+            hz = nt.nodes.new("ShaderNodeAttribute")
+            hz.attribute_name = "hz"
+            win = nt.nodes.new("ShaderNodeAttribute")
+            win.attribute_name = "win"
+            geo = nt.nodes.new("ShaderNodeNewGeometry")
+            sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+            L(geo.outputs["Position"], sep.inputs[0])
+            along = nt.nodes.new("ShaderNodeMath")
+            along.operation = "ADD"
+            L(sep.outputs["X"], along.inputs[0])
+            L(sep.outputs["Y"], along.inputs[1])
+
+            def band(sock, period, lo, hi):
+                d = nt.nodes.new("ShaderNodeMath")
+                d.operation = "DIVIDE"
+                L(sock, d.inputs[0])
+                d.inputs[1].default_value = period
+                fr = nt.nodes.new("ShaderNodeMath")
+                fr.operation = "FRACT"
+                L(d.outputs[0], fr.inputs[0])
+                a = nt.nodes.new("ShaderNodeMath")
+                a.operation = "GREATER_THAN"
+                L(fr.outputs[0], a.inputs[0])
+                a.inputs[1].default_value = lo
+                b = nt.nodes.new("ShaderNodeMath")
+                b.operation = "LESS_THAN"
+                L(fr.outputs[0], b.inputs[0])
+                b.inputs[1].default_value = hi
+                m_ = nt.nodes.new("ShaderNodeMath")
+                m_.operation = "MULTIPLY"
+                L(a.outputs[0], m_.inputs[0])
+                L(b.outputs[0], m_.inputs[1])
+                return m_.outputs[0]
+            w1 = band(hz.outputs["Fac"], 3.0, 0.32, 0.78)
+            w2 = band(along.outputs[0], 2.9, 0.22, 0.72)
+            w = nt.nodes.new("ShaderNodeMath")
+            w.operation = "MULTIPLY"
+            L(w1, w.inputs[0])
+            L(w2, w.inputs[1])
+            w3 = nt.nodes.new("ShaderNodeMath")
+            w3.operation = "MULTIPLY"
+            L(w.outputs[0], w3.inputs[0])
+            L(win.outputs["Fac"], w3.inputs[1])
+            mx = nt.nodes.new("ShaderNodeMix")
+            mx.data_type = "RGBA"
+            L(w3.outputs[0], mx.inputs["Factor"])
+            L(col, mx.inputs[6])
+            mx.inputs[7].default_value = (0.05, 0.06, 0.07, 1.0)
+            L(mx.outputs[2], bs.inputs["Base Color"])
+            rr = nt.nodes.new("ShaderNodeMapRange")
+            L(w3.outputs[0], rr.inputs["Value"])
+            rr.inputs["To Min"].default_value = 0.85
+            rr.inputs["To Max"].default_value = 0.15
+            L(rr.outputs["Result"], bs.inputs["Roughness"])
+        else:
+            col = ramp(nt, at.outputs["Fac"], [
+                (0.0, (0.36, 0.14, 0.09)), (0.3, (0.17, 0.17, 0.19)), (0.55, (0.45, 0.45, 0.44)),
+                (0.75, (0.30, 0.12, 0.08)), (0.9, (0.24, 0.24, 0.25))])
+            L(col, bs.inputs["Base Color"])
+            bs.inputs["Roughness"].default_value = 0.8
+        mats.append(m)
+    return mats
+
+
+def add_osm_buildings(shot, track_objs):
+    """Buildings beyond the track model, from OpenStreetMap footprints and
+    heights (models/terrain/<track>_buildings.npz, tools/osm_buildings.py),
+    each set on the ground under it (the game's terrain or the backdrop).
+    LMU_OSM_BUILDINGS=0 turns them off; LMU_OSM_BUILDINGS_M (6000) is the range."""
+    if os.environ.get("LMU_OSM_BUILDINGS") == "0":
+        return None
+    name = shot.get("track_name") or ""
+    f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "terrain", f"{name}_buildings.npz")
+    if not name or not os.path.exists(f):
+        return None
+    d = np.load(f)
+    V, T, bid, part = d["verts"].copy(), d["tris"], d["bid"], d["part"]
+    C, kind, lev = d["centre"], d["kind"], d["levels"]
+    rng_m = float(os.environ.get("LMU_OSM_BUILDINGS_M", "6000"))
+    cam = _shot_views(shot)[0]
+    cams = cam[:, :2] if len(cam) else np.zeros((1, 2))
+    dmin = np.min(np.hypot(C[:, 0][:, None] - cams[:, 0][None], C[:, 1][:, None] - cams[:, 1][None]), axis=1)
+    keepb = dmin < rng_m
+    if not keepb.any():
+        return None
+    bvhs = _terrain_bvhs(track_objs)
+    gz = C[:, 2].astype(np.float64).copy()
+    idx = np.nonzero(keepb)[0]
+    hit = _ground_z(bvhs, C[idx, :2].astype(np.float64))
+    ok = ~np.isnan(hit)
+    gz[idx[ok]] = hit[ok]
+    vkeep = keepb[bid]
+    remap = np.full(len(V), -1, np.int64)
+    remap[np.nonzero(vkeep)[0]] = np.arange(int(vkeep.sum()))
+    tkeep = vkeep[T].all(1)
+    T2 = remap[T[tkeep]].astype(np.int32)
+    P2 = part[tkeep]
+    hz = V[vkeep, 2].copy()
+    V2 = V[vkeep]
+    b2 = bid[vkeep]
+    V2[:, 2] += gz[b2]
+    rnd = np.random.default_rng(11).random(len(C)).astype(np.float32)
+    me = bpy.data.meshes.new("lmu_osm_buildings")
+    me.vertices.add(len(V2))
+    me.vertices.foreach_set("co", V2.ravel())
+    me.loops.add(T2.size)
+    me.loops.foreach_set("vertex_index", T2.ravel())
+    me.polygons.add(len(T2))
+    me.polygons.foreach_set("loop_start", np.arange(0, T2.size, 3, dtype=np.int32))
+    me.polygons.foreach_set("loop_total", np.full(len(T2), 3, dtype=np.int32))
+    me.update(calc_edges=True)
+    me.validate(verbose=False)
+    for an, vals in (("bcol", rnd[b2]), ("hz", hz.astype(np.float32)),
+                     ("win", (kind[b2] != 2).astype(np.float32))):
+        a = me.attributes.new(an, "FLOAT", "POINT")
+        a.data.foreach_set("value", vals)
+    for m in _building_materials():
+        me.materials.append(m)
+    me.polygons.foreach_set("material_index", P2.astype(np.int32))
+    ob = bpy.data.objects.new("lmu_osm_buildings", me)
+    bpy.context.scene.collection.objects.link(ob)
+    print(f"OSM buildings: {int(keepb.sum())} within {rng_m:.0f} m ({len(T2)} tris), "
+          f"{int(ok.sum())} set on the game/backdrop terrain", flush=True)
+    return ob
+
 
 def fix_track_materials(objs):
     seen = set()
@@ -6806,6 +6986,12 @@ def build(shot):
         import traceback
         traceback.print_exc()
         print(f"terrain backdrop failed: {e}", flush=True)
+    try:
+        add_osm_buildings(shot, track_objs)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print(f"OSM buildings failed: {e}", flush=True)
     try:
         tr_obj = replace_trees(shot, track_objs)
         if tr_obj is not None:
