@@ -1224,6 +1224,7 @@ def _forest_fill_points(shot, track_objs, vinfo, con, leafy):
     rng = np.random.default_rng(11)
     # trees per cell; far away fewer but the canopy still closes (bigger crowns)
     lam = per_ha * (cell * cell / 1e4) * np.clip(1.6 - deff / 600.0, 0.35, 1.0)
+    lam = np.where(kind == 4, 1.0, lam)          # mapped single trees / tree rows: one each
     n = rng.poisson(lam)
     ti = np.repeat(np.arange(len(X)), n)
     if len(ti) > cap:
@@ -1238,7 +1239,7 @@ def _forest_fill_points(shot, track_objs, vinfo, con, leafy):
     for x, y, zz, kk, dd in zip(px, py, z, k, de):
         if kk == 1:
             pool = con
-        elif kk == 2:
+        elif kk in (2, 4):
             pool = leafy
         else:
             pool = con if rng.random() < 0.55 else leafy

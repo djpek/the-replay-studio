@@ -65,6 +65,20 @@ for e in osm["elements"]:
         pts = [px(p["lat"], p["lon"]) for p in ring if p]
         if len(pts) >= 3:
             dr.polygon(pts, fill=0)
+# hedgerow / avenue trees and single mapped trees: value 4 = one tree per cell (the render)
+singles = 0
+for e in osm["elements"]:
+    t = e.get("tags", {})
+    if t.get("natural") == "tree_row" and "geometry" in e:
+        pts = [px(p["lat"], p["lon"]) for p in e["geometry"] if p]
+        if len(pts) >= 2:
+            dr.line(pts, fill=4, width=1)
+            singles += len(pts)
+    elif t.get("natural") == "tree" and "lat" in e:
+        x, y = px(e["lat"], e["lon"])
+        if 0 <= x < n and 0 <= y < n and img.getpixel((int(x), int(y))) == 0:
+            img.putpixel((int(x), int(y)), 4)
+            singles += 1
 mask = np.asarray(img).copy()
 # row 0 of the image is y0 (we drew with y increasing downward = +Y)
 
@@ -97,13 +111,14 @@ clear = ndi.binary_dilation(road, iterations=3)       # 30 m from any road / pit
 mask[clear] = 0
 out = os.path.join(M, "terrain", f"{track}_forest.npz")
 np.savez_compressed(out, mask=mask, origin=np.array([x0, y0, CELL]))
-cnt = np.bincount(mask.ravel(), minlength=4)
-print(f"{track}: {forests} forest outlines -> forest {cnt[1:].sum() * CELL * CELL / 1e4:.0f} ha "
+cnt = np.bincount(mask.ravel(), minlength=5)
+print(f"{track}: {forests} forest outlines -> forest {cnt[1:4].sum() * CELL * CELL / 1e4:.0f} ha "
       f"(needle {cnt[1] * 1e-2:.0f}, broad {cnt[2] * 1e-2:.0f}, mixed/unknown {cnt[3] * 1e-2:.0f} ha); "
-      f"{road.sum() * 1e-2:.0f} ha of road cells kept clear -> {os.path.normpath(out)}")
+      f"{cnt[4]} single/row tree cells; {road.sum() * 1e-2:.0f} ha of road cells kept clear -> {os.path.normpath(out)}")
 im = np.zeros((n, n, 3), np.uint8)
 im[mask == 1] = (20, 80, 40)
 im[mask == 2] = (90, 160, 60)
 im[mask == 3] = (60, 120, 50)
+im[mask == 4] = (200, 220, 80)
 im[road] = (255, 255, 255)
 Image.fromarray(im[::-1]).resize((n // 2, n // 2)).save(os.path.join(HERE, "..", "docs", "tmp_preview", "terrain", f"{track}_forest.png"))
