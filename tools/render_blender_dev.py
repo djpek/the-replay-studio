@@ -1003,7 +1003,9 @@ def fill_untextured_props(objs):
             bs = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
             if bs is None or bs.inputs["Base Color"].is_linked:
                 continue
-            if any(n.type == "TEX_IMAGE" and n.image for n in nt.nodes):
+            # an image node that feeds nothing (a palette map the export left
+            # unconnected, as on the paddock trucks) doesn't count as textured
+            if any(n.type == "TEX_IMAGE" and n.image and any(o.links for o in n.outputs) for n in nt.nodes):
                 continue
             fam = _prop_family(m.name, idx)
             if not fam:
