@@ -5,7 +5,8 @@ contributors, ODbL).
 
 python3 tools/osm_fetch.py Spa_2023 [radius_m]
 """
-import json, math, os, sys, urllib.parse, urllib.request
+import json
+import time, math, os, sys, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(HERE, "..", "models")
@@ -29,10 +30,21 @@ q = f"""[out:json][timeout:180];
   node["natural"="tree"]({bb});
 );
 out geom tags;"""
-req = urllib.request.Request("https://overpass-api.de/api/interpreter",
-                             data=urllib.parse.urlencode({"data": q}).encode(),
-                             headers={"User-Agent": "lmu-replay-studio (personal replay renderer)"})
-d = json.load(urllib.request.urlopen(req, timeout=300))
+ENDPOINTS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
+             "https://overpass.private.coffee/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
+d = None
+for attempt in range(8):
+    url = ENDPOINTS[attempt % len(ENDPOINTS)]
+    try:
+        req = urllib.request.Request(url, data=urllib.parse.urlencode({"data": q}).encode(),
+                                     headers={"User-Agent": "lmu-replay-studio (personal replay renderer)"})
+        d = json.load(urllib.request.urlopen(req, timeout=300))
+        break
+    except Exception as ex:  # noqa: BLE001  (busy servers answer 429 / 502 / 504)
+        print(f"  overpass {url}: {ex}", flush=True)
+        time.sleep(20 + 20 * attempt)
+if d is None:
+    raise SystemExit("overpass: no server answered")
 os.makedirs(os.path.join(MODELS, "terrain", "osm"), exist_ok=True)
 out = os.path.join(MODELS, "terrain", "osm", f"{track}.json")
 json.dump(d, open(out, "w"))

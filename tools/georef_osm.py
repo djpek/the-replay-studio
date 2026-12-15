@@ -45,7 +45,8 @@ CENTRES = {
 }
 ROAD_RE = re.compile(r"^(RD|ROAD|TRACK|CONCPITROAD|CONCRETEROAD|CMWL_PITROAD|PIT_?ROAD|ASPHALT|TARMAC)", re.I)
 ROAD_SKIP = re.compile(r"LINE|PAINT|DECAL|DETAIL|SIGN|MARK|LOGO|STRIPE|GRASS|ADS?$|BLD|STREET", re.I)
-OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]
+OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
+            "https://overpass.private.coffee/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
 
 
 def road_points(track, n=6000):
@@ -96,7 +97,7 @@ def raceways(lat, lon, R, cache):
             return d
         except Exception as e:  # noqa: BLE001
             print(f"  overpass {url}: {e}", flush=True)
-            time.sleep(10)
+            time.sleep(20)
     raise SystemExit("no OSM raceways")
 
 
