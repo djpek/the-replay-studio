@@ -1617,6 +1617,17 @@ def _tree_library():
             o.matrix_world = Matrix.Identity(4)
             o.name = f"tree_{var}_lod{lod}"
             col.objects.link(o)
+            if lod >= 1:
+                # thin dead branches fall apart when decimated: floating
+                # specks above the canopy. Drop them from the light versions.
+                dead = [k for k, m in enumerate(o.data.materials) if m and "dead" in m.name.lower()]
+                if dead:
+                    import bmesh
+                    bm = bmesh.new()
+                    bm.from_mesh(o.data)
+                    bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.material_index in dead], context="FACES")
+                    bm.to_mesh(o.data)
+                    bm.free()
             for m in o.data.materials:
                 if m and m.use_nodes:
                     try:
