@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub struct SoundSettings {
     /// our own tyre squeal on top of the game's samples (0 = off)
     pub squeal_volume: f32,
+    /// middle pitch of the squeal, Hz
+    pub squeal_pitch_hz: f32,
     /// squeal also on the hardest cornering, from this lateral g (0 = slides only)
     pub corner_squeal_g: f32,
     /// sideways speed (m/s) where a slide starts to squeal
@@ -38,6 +40,7 @@ impl Default for SoundSettings {
     fn default() -> Self {
         Self {
             squeal_volume: 1.0,
+            squeal_pitch_hz: 650.0,
             corner_squeal_g: 1.8,
             slide_start_ms: 2.0,
             game_skid_gain: 6.0,
@@ -79,6 +82,7 @@ impl SoundSettings {
     pub fn render_env(&self) -> Vec<(&'static str, String)> {
         let mut v = vec![
             ("LMU_SQUEAL_SYNTH", format!("{:.2}", self.squeal_volume)),
+            ("LMU_SQUEAL_HZ", format!("{:.0}", self.squeal_pitch_hz)),
             ("LMU_SLIP_START", format!("{:.2}", self.slide_start_ms)),
             ("LMU_SKID_GAIN", format!("{:.2}", self.game_skid_gain)),
             ("LMU_KERB_GAIN", format!("{:.2}", self.kerb_gain)),
@@ -143,6 +147,8 @@ pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, captur
         ui.heading("Tyres");
         ui.add(egui::Slider::new(&mut s.squeal_volume, 0.0..=4.0).text("tyre squeal volume"))
             .on_hover_text("Squeal mixed on top of the game's own tyre sounds (which sit far under the engine). 0 = off.");
+        ui.add(egui::Slider::new(&mut s.squeal_pitch_hz, 300.0..=1500.0).suffix(" Hz").text("squeal pitch"))
+            .on_hover_text("Middle pitch of the squeal (each car varies ±15%). Much above 1 kHz it starts to sound like brake squeal.");
         ui.add(egui::Slider::new(&mut s.corner_squeal_g, 0.0..=3.5).suffix(" g").text("squeal on hard corners from"))
             .on_hover_text("Cars also squeal when cornering harder than this (Eau Rouge ~2.5 g). 0 = only on real slides.");
         ui.add(egui::Slider::new(&mut s.slide_start_ms, 0.5..=6.0).suffix(" m/s").text("slide squeal starts at"))

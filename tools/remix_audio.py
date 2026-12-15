@@ -22,6 +22,7 @@ CONF = os.path.expanduser("~/.config/lmu-replay-studio/sound.json")
 # Sound tab field -> engine_audio.py environment variable
 ENV = {
     "squeal_volume": "LMU_SQUEAL_SYNTH",
+    "squeal_pitch_hz": "LMU_SQUEAL_HZ",
     "slide_start_ms": "LMU_SLIP_START",
     "corner_squeal_g": "LMU_SQUEAL_G",
     "game_skid_gain": "LMU_SKID_GAIN",

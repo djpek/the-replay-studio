@@ -1130,20 +1130,22 @@ def main():
             amt = np.convolve(amt, np.ones(2400) / 2400, mode="same")      # ~50 ms swell / fade
             rng_s = np.random.default_rng(int(car.get("id", 0) or 0) + 77)
             tt = np.arange(n) / SR
-            f0 = float(rng_s.uniform(950, 1250))
+            # LMU_SQUEAL_HZ: middle pitch (650; ~1 kHz+ starts to sound like brake squeal)
+            hz = float(os.environ.get("LMU_SQUEAL_HZ", "650"))
+            f0 = float(rng_s.uniform(hz * 0.85, hz * 1.15))
             knots = np.arange(0, tt[-1] + 0.4, 0.4)
             drift = np.interp(tt, knots, rng_s.normal(0, 1, len(knots)))
             drift = np.convolve(drift, np.ones(9600) / 9600, mode="same") * 0.05
             fr = f0 * (1 + drift + 0.08 * np.clip(slip / 15, 0, 1))
             ph = 2 * np.pi * np.cumsum(fr) / SR
-            lp = _b2(2, 45, "low", fs=SR, output="sos")
+            lp = _b2(2, 90, "low", fs=SR, output="sos")      # ~180 Hz wide: scrubby, not a whistle
             sq = np.zeros(n)
-            for k, g in ((1, 1.0), (2, 0.5), (3, 0.22)):
+            for k, g in ((1, 1.0), (2, 0.35), (3, 0.12)):
                 a_ = _s2(lp, rng_s.normal(0, 1, n))
                 b_ = _s2(lp, rng_s.normal(0, 1, n))
                 nrm = float(np.sqrt(np.mean(a_ ** 2 + b_ ** 2)) + 1e-9)
                 # narrow noise band round the partial + a little of the pure tone
-                sq += g * ((a_ * np.cos(k * ph) + b_ * np.sin(k * ph)) / nrm + 0.35 * np.sin(k * ph))
+                sq += g * ((a_ * np.cos(k * ph) + b_ * np.sin(k * ph)) / nrm + 0.15 * np.sin(k * ph))
             sq /= float(np.sqrt(np.mean(sq ** 2)) + 1e-9)
             lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9)
             mono = mono + (sq * amt * lvl * 0.9 * sq_k).astype(np.float32)
