@@ -867,6 +867,81 @@ def fix_ad_layers(objs):
         print(f"ad boards: {n} materials rebuilt (ad sheet + wear overlay)", flush=True)
 
 
+def fix_collapsed_ad_uvs(objs):
+    """Ad panels whose UVs all collapse to one point (the game picks their ad
+    in the shader, the export lost it) show one flat colour of the ad sheet.
+    Lay new UVs flat across each such panel and give it one band of the LED
+    ad sheet (8 clean bands), repeated along its length so logos keep their
+    shape; the band is picked from the object's name so it stays put."""
+    idx = _texture_index()
+    path = (idx.get("advertisementsled") or {}).get("alb") or (idx.get("advertisements_led") or {}).get("alb")
+    if not path or not os.path.exists(path):
+        return
+    img = bpy.data.images.load(path, check_existing=True)
+    mat = bpy.data.materials.get("lmu_ad_panel")
+    if mat is None:
+        mat = bpy.data.materials.new("lmu_ad_panel")
+        mat.use_nodes = True
+        bs = mat.node_tree.nodes["Principled BSDF"]
+        tx = mat.node_tree.nodes.new("ShaderNodeTexImage")
+        tx.image = img
+        mat.node_tree.links.new(tx.outputs["Color"], bs.inputs["Base Color"])
+        bs.inputs["Roughness"].default_value = 0.45
+    n_obj = 0
+    for o in objs:
+        if o.type != "MESH" or not o.data.uv_layers or not o.data.polygons:
+            continue
+        slots = [k for k, sl in enumerate(o.material_slots) if sl.material and "ADVERT" in base_name(sl.material.name).upper()]
+        if not slots:
+            continue
+        me = o.data
+        uvl = me.uv_layers[0].data
+        bad = []
+        for p in me.polygons:
+            if p.material_index not in slots:
+                continue
+            us = [uvl[li].uv for li in p.loop_indices]
+            du = max(u.x for u in us) - min(u.x for u in us)
+            dv = max(u.y for u in us) - min(u.y for u in us)
+            if du < 0.02 and dv < 0.02:
+                bad.append(p)
+        if not bad:
+            continue
+        mw = o.matrix_world
+        P = np.array([tuple(mw @ me.vertices[v].co) for p in bad for v in p.vertices])
+        c = P.mean(0)
+        hz = P[:, :2] - c[:2]
+        ev, evec = np.linalg.eigh(hz.T @ hz)
+        ax = np.array([evec[0, -1], evec[1, -1], 0.0])
+        proj = (P - c) @ ax
+        length = max(0.1, float(proj.max() - proj.min()))
+        zlo, zhi = float(P[:, 2].min()), float(P[:, 2].max())
+        height = max(0.05, zhi - zlo)
+        lo = float(proj.min())
+        reps = max(1, round(length / height / 4.0))        # one logo band is 4:1
+        band = (sum(map(ord, base_name(o.name))) % 8)
+        if mat.name not in [sl.material.name for sl in o.material_slots if sl.material]:
+            o.data.materials.append(mat)
+        mi = [k for k, sl in enumerate(o.material_slots) if sl.material is mat][0]
+        for p in bad:
+            p.material_index = mi
+            # read left to right from the side this face shows: the viewer's
+            # right is up x normal
+            nw = (mw.to_3x3() @ p.normal)
+            right = np.cross([0.0, 0.0, 1.0], [nw.x, nw.y, nw.z])
+            flip = float(np.dot(right, ax)) < 0
+            for li, v in zip(p.loop_indices, p.vertices):
+                w = mw @ me.vertices[v].co
+                u = (float((np.array(w) - c) @ ax) - lo) / length * reps
+                if flip:
+                    u = reps - u
+                vv = (w.z - zlo) / height
+                uvl[li].uv = (u, (band + vv) / 8.0)
+        n_obj += 1
+    if n_obj:
+        print(f"ad panels with collapsed UVs: {n_obj} given an ad band", flush=True)
+
+
 def fill_untextured_props(objs):
     """Shared trackside props (parked cars, trucks, trailers, motorhomes, tents,
     the TV cameraman, gantries...) live in LMU's common packs, so a track build
@@ -926,10 +1001,21 @@ def fill_untextured_props(objs):
                 except Exception:  # noqa: BLE001
                     pass
             if base_name(m.name).lower() in LED_MATERIALS:
-                # LED screen: it lights itself
+                # LED screen: a gentle glow (bright saturated emission turns
+                # white through AgX in daylight)
                 if bs.inputs.get("Emission Color") is not None:
                     nt.links.new(tex.outputs["Color"], bs.inputs["Emission Color"])
-                    bs.inputs["Emission Strength"].default_value = float(os.environ.get("LMU_LED_STRENGTH", "1.2"))
+                    bs.inputs["Emission Strength"].default_value = float(os.environ.get("LMU_LED_STRENGTH", "0.2"))
+                # in the game the board scrolls through the sheet; its UVs
+                # cover half a logo band, so zoom out to show one whole logo
+                uv = nt.nodes.new("ShaderNodeUVMap")
+                mp = nt.nodes.new("ShaderNodeMapping")
+                band = 1.0 / 8.0
+                v0 = math.floor(0.78 / band) * band
+                mp.inputs["Scale"].default_value = (2.0, 2.0, 1.0)
+                mp.inputs["Location"].default_value = (0.0, v0 - 0.752 * 2.0 + 0.0, 0.0)
+                nt.links.new(uv.outputs["UV"], mp.inputs["Vector"])
+                nt.links.new(mp.outputs["Vector"], tex.inputs["Vector"])
             done.append(f"{base_name(m.name)}<-{os.path.basename(alb)}")
     if done:
         print(f"prop textures from other LMU builds: {len(done)} ({', '.join(done[:12])}{' ...' if len(done) > 12 else ''})", flush=True)
@@ -6632,6 +6718,12 @@ def build(shot):
             fill_untextured_props(objs)
         except Exception as e:  # noqa: BLE001
             print(f"prop textures failed: {e}", flush=True)
+        try:
+            fix_collapsed_ad_uvs(objs)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            print(f"ad panel UVs failed: {e}", flush=True)
         try:
             fix_ad_layers(objs)
         except Exception as e:  # noqa: BLE001
