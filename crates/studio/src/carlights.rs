@@ -75,7 +75,7 @@ fn light_editor(ui: &mut egui::Ui, set: &mut LightSet, salt: &str) {
         ] {
             ui.label(label);
             ui.add(egui::Slider::new(v, 0.0..=4.0).step_by(0.05).suffix("×")).on_hover_text(tip);
-            if ui.small_button("↺").clicked() {
+            if ui.small_button("↺").on_hover_text("Reset to the default").clicked() {
                 *v = 1.0;
             }
             ui.end_row();
@@ -87,7 +87,7 @@ fn light_editor(ui: &mut egui::Ui, set: &mut LightSet, salt: &str) {
                 for (i, m) in RAIN_LIGHT_MODES.iter().enumerate() {
                     ui.selectable_value(&mut set.rain, i as u8, *m);
                 }
-            });
+            }).response.on_hover_text("Rear rain light: on automatically when the track is wet, always on, or off");
         ui.label("");
         ui.end_row();
         ui.label("Headlight flashing");
@@ -172,7 +172,7 @@ pub fn car_lights_ui(
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        if ui.selectable_label(ui_state.selected.is_none(), "🚗 All cars (default)").clicked() {
+                        if ui.selectable_label(ui_state.selected.is_none(), "🚗 All cars (default)").on_hover_text("Edit the light settings every car uses unless it has its own").clicked() {
                             ui_state.selected = None;
                         }
                         for (id, name) in &cars {
@@ -201,7 +201,7 @@ pub fn car_lights_ui(
                             let name = cars.iter().find(|c| c.0 == id).map(|c| c.1.clone()).unwrap_or_default();
                             ui.strong(name);
                             let mut own = settings.car_lights.contains_key(&id);
-                            if ui.checkbox(&mut own, "Own settings for this car").changed() {
+                            if ui.checkbox(&mut own, "Own settings for this car").on_hover_text("Give this car its own light settings instead of the all-cars defaults").changed() {
                                 if own {
                                     let d = settings.default_lights();
                                     settings.car_lights.insert(id, d);

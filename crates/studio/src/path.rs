@@ -83,6 +83,12 @@ pub struct Key {
     pub cam: KeyCam,
     #[serde(default)]
     pub ease: Ease,
+    /// this key's lens f-stop (None: the render panel's aperture)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aperture: Option<f32>,
+    /// this key's iPhone-look hand-held sway (None: the panel's "Phone shake")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shake: Option<f32>,
 }
 
 impl Key {
@@ -94,6 +100,8 @@ impl Key {
             fov: fov_deg,
             cam: KeyCam::Free,
             ease: Ease::Smooth,
+            aperture: None,
+            shake: None,
         }
     }
     pub fn pos(&self) -> Vec3 {
@@ -147,6 +155,33 @@ impl CamPath {
 
     pub fn span(&self) -> Option<(f32, f32)> {
         Some((self.keys.first()?.t, self.keys.last()?.t))
+    }
+
+    /// A per-key value (aperture, shake) at time `t`: eased between the keys
+    /// around `t`; a key without its own value counts as `default`.
+    pub fn param_at(&self, t: f32, get: impl Fn(&Key) -> Option<f32>, default: f32) -> f32 {
+        let k = &self.keys;
+        let (Some(first), Some(last)) = (k.first(), k.last()) else { return default };
+        let v = |x: &Key| get(x).unwrap_or(default);
+        if t <= first.t {
+            return v(first);
+        }
+        if t >= last.t {
+            return v(last);
+        }
+        let i = self.segment(t).unwrap_or(0).min(k.len() - 2);
+        let (a, b) = (&k[i], &k[i + 1]);
+        if a.ease == Ease::Hold {
+            return v(a);
+        }
+        let u = ((t - a.t) / (b.t - a.t).max(1e-4)).clamp(0.0, 1.0);
+        let u = u * u * (3.0 - 2.0 * u);
+        v(a) + (v(b) - v(a)) * u
+    }
+
+    /// Whether any key has its own value for this parameter.
+    pub fn has_param(&self, get: impl Fn(&Key) -> Option<f32>) -> bool {
+        self.keys.iter().any(|k| get(k).is_some())
     }
 
     /// Index of the key whose segment contains `t` (the last key at or before it).
@@ -296,6 +331,8 @@ mod tests {
             fov: 50.0,
             cam: KeyCam::Free,
             ease: Ease::Smooth,
+            aperture: None,
+            shake: None,
         }
     }
 

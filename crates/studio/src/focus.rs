@@ -158,7 +158,7 @@ pub fn focus_overlay(
         .show(ctx, |ui| {
             ui.visuals_mut().override_text_color = Some(egui::Color32::from_rgb(255, 210, 26));
             ui.label(egui::RichText::new(format!("☀ {:+.1} EV", settings.exposure)).strong());
-            ui.add(egui::Slider::new(&mut settings.exposure, -4.0..=4.0).vertical().show_value(false).step_by(0.1));
+            ui.add(egui::Slider::new(&mut settings.exposure, -4.0..=4.0).vertical().show_value(false).step_by(0.1)).on_hover_text("Render exposure: drag up to brighten, down to darken (stops)");
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(label).small());
                 if ui.small_button("✕").on_hover_text("back to autofocus (Esc)").clicked() {

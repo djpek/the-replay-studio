@@ -37,6 +37,9 @@ pub struct ExportSettings {
     /// Cycles: OpenImageDenoise on the GPU
     pub denoise: bool,
     pub motion_blur: bool,
+    /// video motion blur: how long the shutter is open, as a share of a frame
+    /// (0.5 = the film-standard 180° shutter, 1 = 360°, 0 = off)
+    pub motion_blur_amount: f32,
     /// Photo shutter speed in seconds (0 = off, no motion blur).
     pub shutter: f32,
     /// Camera depth of field controls. Focus distance is in metres.
@@ -76,8 +79,11 @@ pub struct ExportSettings {
     pub preview_frames: bool,
     /// Burn a telemetry HUD into the exported video frames.
     pub telemetry_overlay: bool,
-    /// camera look for renders: 0 clean, 1 GoPro (driver's eye), 2 TV onboard, 3 custom
+    /// camera look for renders: 0 clean, 1 GoPro (driver's eye), 2 TV onboard, 3 custom, 4 iPhone
     pub look: u8,
+    /// iPhone look: how much hand-held sway (1 = as measured from a real
+    /// phone, 0 = tripod-steady). Viewport preview and render alike.
+    pub phone_shake: f32,
     /// the knobs of the custom look (saved in models/lmu/custom_look.json)
     pub custom_look: CustomLook,
     /// Photos keep their own settings, separate from videos.
@@ -159,9 +165,17 @@ impl CustomLook {
                 vignette_deg: 42.9, crf: 21, ..base
             },
             2 => Self {
-                exposure_night: 4.4, exposure_day: 0.7, distortion: 0.07, dispersion: 0.006, saturation: 0.85,
+                exposure_night: 4.4, exposure_day: 0.2, distortion: 0.0, dispersion: 0.0, saturation: 0.85,
                 contrast: 4.0, black: 0.003, night_tint: 1.0, tonemap: "Standard".into(), grain: 4,
                 vignette_deg: 36.0, crf: 27, ..base
+            },
+            // a phone held up at the track, graded against a real iPhone 17 Pro
+            // clip: bright and airy, lifted shadows, highlights kept, moderate
+            // colour, crisp over-sharpened detail, distortion corrected in the phone
+            4 => Self {
+                exposure_night: 2.0, exposure_day: 0.6, distortion: 0.0, dispersion: 0.002, saturation: 0.92,
+                contrast: 1.0, black: 0.0, night_tint: 0.3, tonemap: "AgX".into(), grain: 3,
+                vignette_deg: 0.0, sharpen: 0.45, crf: 23, ..base
             },
             _ => base,
         }
@@ -339,6 +353,7 @@ impl Default for ExportSettings {
             cycles_samples: env_num("LMU_CYCLES_SAMPLES").unwrap_or(50),
             denoise: std::env::var("LMU_DENOISE").is_ok_and(|v| v == "1"),
             motion_blur: std::env::var("LMU_MOTION_BLUR").map_or(true, |v| v != "0"),
+            motion_blur_amount: std::env::var("LMU_MOTION_BLUR_AMOUNT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5),
             shutter: 0.0,
             headlights: std::env::var("LMU_HEADLIGHTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
             tail_lights: 1.0,
@@ -356,17 +371,18 @@ impl Default for ExportSettings {
             aperture_fstop: std::env::var("LMU_APERTURE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(4.0),
             autofocus: true,
             focus_distance: 30.0,
-            exposure: 0.0,
+            exposure: std::env::var("LMU_EXPOSURE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0),
             sun_exposure: 9.5,
-            car_radius: 250.0,
+            car_radius: std::env::var("LMU_CAR_RADIUS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(400.0),
             // scripted renders: LMU_WIND=1.2 turns wind noise on at 120%
             wind_noise: std::env::var("LMU_WIND").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|w| w > 0.0),
+            phone_shake: std::env::var("LMU_PHONE_SHAKE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5),
             wind_level: std::env::var("LMU_WIND").ok().and_then(|v| v.parse::<f32>().ok()).filter(|w| *w > 0.0).unwrap_or(1.0),
             preview_frames: false,
             telemetry_overlay: false,
             look: std::env::var("LMU_CAMLOOK")
                 .ok()
-                .map(|v| match v.as_str() { "gopro" => 1, "tv" => 2, "custom" => 3, _ => 0 })
+                .map(|v| match v.as_str() { "gopro" => 1, "tv" => 2, "custom" => 3, "iphone" => 4, _ => 0 })
                 .unwrap_or(0),
             custom_look: CustomLook::load(),
             photo: PhotoSettings::default(),
@@ -457,6 +473,11 @@ struct ShotCar {
     /// Per frame: null when the car isn't on track, else
     /// [px,py,pz, qx,qy,qz,qw, fast, then per node: tx,ty,tz, qx,qy,qz,qw, sx,sy,sz].
     frames: Vec<Option<Vec<f32>>>,
+    /// Photo mode only: the car's last HISTORY_S seconds at 30 fps up to the
+    /// photo's moment ([px,py,pz, qx,qy,qz,qw] or null), so tyre smoke and
+    /// skid marks that built up before the shot can be simulated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    history: Vec<Option<[f32; 7]>>,
     /// Per frame: hide the driver's helmet (camera is in this car's cockpit).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hide_helmet: Vec<bool>,
@@ -510,6 +531,9 @@ struct Shot<'a> {
     samples: u32,
     denoise: bool,
     motion_blur: bool,
+    /// video shutter as a share of a frame (motion blur amount)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shutter_frac: Option<f32>,
     /// Photo shutter speed in seconds (motion blur spans it, centred on the moment).
     #[serde(skip_serializing_if = "Option::is_none")]
     shutter_s: Option<f32>,
@@ -523,6 +547,16 @@ struct Shot<'a> {
     /// kerb rumble strength and speed curve exponent relative to the game's own (Shake window)
     kerb_sound: f32,
     kerb_speed_exp: f32,
+    /// "Cars within" (m): Blender draws cars out to this far from the camera
+    car_radius: f32,
+    /// iPhone look's hand-held sway strength
+    phone_shake: f32,
+    /// per frame, when keys set their own (blended key to key): lens f-stop
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    aperture_frames: Vec<f32>,
+    /// per frame, when keys set their own: iPhone-look sway strength
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    phone_shake_frames: Vec<f32>,
     preview: bool,
     out_dir: String,
     frame_count: usize,
@@ -601,6 +635,9 @@ pub struct ExportInput<'a> {
         &'a std::collections::HashMap<u8, Vec<String>>,
     )>,
 }
+
+/// Photo mode: seconds of each car's lead-up exported for tyre smoke / skid marks.
+const PHOTO_HISTORY_S: f32 = 6.0;
 
 pub fn export_and_render(
     input: ExportInput,
@@ -763,6 +800,19 @@ pub fn export_and_render(
             brake,
             engine,
             frames,
+            history: match input.still {
+                Some((ts, _, _)) => (0..=(PHOTO_HISTORY_S * 30.0) as i32)
+                    .map(|i| {
+                        let t = ts - PHOTO_HISTORY_S + i as f32 / 30.0;
+                        car.state_at(t).map(|st| {
+                            let p = to_bevy(st.pos);
+                            let q = rot_to_bevy(st.rot);
+                            [p.x, p.y, p.z, q.x, q.y, q.z, q.w]
+                        })
+                    })
+                    .collect(),
+                None => Vec::new(),
+            },
             hide_helmet: {
                 let h: Vec<bool> = times
                     .iter()
@@ -862,7 +912,8 @@ pub fn export_and_render(
             Engine::Cycles => settings.cycles_samples,
         },
         denoise: settings.denoise,
-        motion_blur: settings.motion_blur,
+        motion_blur: settings.motion_blur && (photo || settings.motion_blur_amount > 0.005),
+        shutter_frac: (!photo).then_some(settings.motion_blur_amount),
         shutter_s: shutter,
         aperture_fstop: settings.aperture_fstop,
         exposure: settings.exposure,
@@ -871,6 +922,18 @@ pub fn export_and_render(
         kerb_sound: crate::cams::shake().kerb_sound,
         // the game's kerb sound already grows with speed: 1 = as the game
         kerb_speed_exp: crate::cams::shake().kerb_speed - 1.0,
+        car_radius: settings.car_radius,
+        phone_shake: settings.phone_shake,
+        aperture_frames: if !photo && input.path.has_param(|k| k.aperture) {
+            times.iter().map(|&t| input.path.param_at(t, |k| k.aperture, settings.aperture_fstop)).collect()
+        } else {
+            Vec::new()
+        },
+        phone_shake_frames: if !photo && input.path.has_param(|k| k.shake) {
+            times.iter().map(|&t| input.path.param_at(t, |k| k.shake, settings.phone_shake)).collect()
+        } else {
+            Vec::new()
+        },
         autofocus: settings.autofocus,
         focus_distance: settings.focus_distance,
         preview: settings.preview_frames,
@@ -888,7 +951,7 @@ pub fn export_and_render(
         camera,
         cars: &cars,
         still_frame: photo.then_some(still_k + 1),
-        look: match settings.look { 1 => "gopro", 2 => "tv", 3 => "custom", _ => "clean" },
+        look: match settings.look { 1 => "gopro", 2 => "tv", 3 => "custom", 4 => "iphone", _ => "clean" },
         look_params: (settings.look == 3).then(|| settings.custom_look.clone()),
         trackmap: {
             let p = input.repo.join("models/lmu/trackmaps").join(format!("{stem}.png"));

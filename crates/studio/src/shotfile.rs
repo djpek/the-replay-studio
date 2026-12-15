@@ -167,6 +167,7 @@ pub fn apply_shot(
         Some("gopro") => 1,
         Some("tv") => 2,
         Some("custom") => 3,
+        Some("iphone") => 4,
         _ => 0,
     };
     if let Some(m) = j["mirrors"].as_str().and_then(|m| MIRROR_KEYS.iter().position(|k| *k == m)) {

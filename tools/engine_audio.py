@@ -119,6 +119,16 @@ def engine_loops(node, out, gate=None):
         return
     if not isinstance(node, dict):
         return
+    if "template" in node and isinstance(node["template"], dict):
+        # per-wheel templates (tyre skid / scrub / road): "XX" -> FL FR RL RR.
+        # We only have whole-car values, so play it once keyed on the averages
+        # (slipSpeedAvg, availForceAvg ...). Skipped before: no tyre sounds at all.
+        tp = node["template"]
+        ev = tp.get("event")
+        if ev is not None:
+            ev = json.loads(json.dumps(ev).replace(tp.get("find", "XX"), "Avg"))
+            engine_loops(ev, out, gate)
+        return
     for kind in ("multi", "crossfade", "bank"):
         if kind in node:
             n = node[kind]
@@ -919,6 +929,12 @@ def main():
             snd_cache[car_dir] = (loops, inside)
         loops, inside_bank = snd_cache[car_dir]
         loops, shifts = loops if loops else ([], {})
+        # the game mixes tyre skid well under the engine; on TV the squeal of a
+        # slide carries (LMU_SKID_GAIN, default 3x)
+        _sg = float(os.environ.get("LMU_SKID_GAIN", "3.0"))
+        loops = [(sm, list(v) + [{"key": "slipSpeedAvg", "value": [[0, _sg, 0], [1e9, _sg, 0]]}], p_, ls)
+                 if ("skid" in sm.lower() or "scrub" in sm.lower()) else (sm, v, p_, ls)
+                 for sm, v, p_, ls in loops]
         # the camera rides in this car: the cockpit recording, not the outside one
         frames = car["frames"]
         _pres = [f is not None for f in frames]
@@ -1023,7 +1039,27 @@ def main():
                 down_at.append(int(hit[0]))
         if ups or downs:
             print(f"  car {car.get('id', '?')}: {len(ups)} upshifts, {len(downs)} downshifts sharpened")
-        slip = np.clip((np.abs(lat) - 9.0) * 2.0, 0, 40) + np.clip(brk * spd * 0.25, 0, 20)
+        # sideways speed of the car body (nose from its rotation; Bevy nose = q * +Z):
+        # a spin rotates the car while its path stays fairly straight, so the
+        # path-curvature estimate below misses it
+        rot = np.array([f[3:7] if f is not None else [0, 0, 0, 1] for f in frames], dtype=np.float64)
+        x, y, z, w = rot[:, 0], rot[:, 1], rot[:, 2], rot[:, 3]
+        nose = np.stack([2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)], axis=1)
+        nose[:, 1] = 0
+        nose /= np.maximum(np.linalg.norm(nose, axis=1), 1e-6)[:, None]
+        vh = np.nan_to_num(vel.copy())
+        vh[:, 1] = 0
+        side_f = np.linalg.norm(vh - (vh * nose).sum(1)[:, None] * nose, axis=1)
+        side_f = np.convolve(np.where(present, side_f, 0), np.ones(3) / 3, mode="same")
+        side = np.interp(t_emit, tf, side_f)
+        # tyre squeal only when the car really slides sideways. The old cornering
+        # (lateral g) and braking guesses made every car squeal in every corner
+        # and braking zone once the tyre sounds actually played (Dec 14)
+        slip = np.clip((side - 2.5) * 1.3, 0, 40)
+        if os.environ.get("LMU_SLIP_DEBUG"):
+            print(f"  slipdbg car {car.get('id')}: slip>2 {100*(slip>2).mean():.0f}% of time, side>4 {100*(side>4).mean():.0f}%")
+        if (side_f > 4).any():
+            print(f"  car {car.get('id', '?')}: sliding (sideways > 4 m/s) {(side_f > 4).sum()} frames, max {side_f.max():.0f} m/s")
         env = {
             "engineRPM": rpm, "filteredThrottle": thr, "throttle": thr,
             "velocity": spd, "brake": brk,
@@ -1070,7 +1106,12 @@ def main():
         fr = (src - i0).astype(np.float32)
         mono = mono[i0] * (1 - fr) + mono[i0 + 1] * fr
         # distance falloff + stereo pan
-        gain = np.interp(ts, tf, np.where(present, 1.0 / np.maximum(dist, 4.0) * 4.0, 0.0)).astype(np.float32)
+        # LMU_AUDIO_FOCUS=<car id>: a trackside effects mic near that car (TV
+        # style) -- it's never heard from further than LMU_AUDIO_FOCUS_M (40 m)
+        _dist = dist
+        if os.environ.get("LMU_AUDIO_FOCUS") == str(car.get("id")):
+            _dist = np.minimum(dist, float(os.environ.get("LMU_AUDIO_FOCUS_M", "40")))
+        gain = np.interp(ts, tf, np.where(present, 1.0 / np.maximum(_dist, 4.0) * 4.0, 0.0)).astype(np.float32)
         side = np.einsum("ij,ij->i", (pos - cam) / np.maximum(dist, 1e-3)[:, None], right)
         pan = np.interp(ts, tf, np.clip(side, -1, 1))
         if side_l is not None:

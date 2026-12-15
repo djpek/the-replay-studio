@@ -793,10 +793,29 @@ pub fn fan(replay: &vcr::Replay, odo: &anim::Odometers, spots: &[Vec3], id: u8, 
 /// frame's height, with a slight hand-held drift on the long lens.
 pub fn tv_custom(replay: &vcr::Replay, odo: &anim::Odometers, car: u8, pos: Vec3, frame: f32, t: f32) -> Option<(Vec3, Quat, f32)> {
     let (p, _) = car_pose(replay, odo, car, t)?;
-    let lag = car_pose(replay, odo, car, t - 0.12).map(|(q, _)| q).unwrap_or(p);
-    let aim = lag.lerp(p, 0.6) + Vec3::Y * 0.6;
+    // the operator's pan lags the car by ~0.2 s, but they frame with lead
+    // room: the aim runs ahead along the car's travel, so it sits a little
+    // behind centre with space in front (and drifts when the car changes pace)
+    let (q, _) = car_pose(replay, odo, car, t - 0.2).unwrap_or((p, Quat::IDENTITY));
+    let (q2, _) = car_pose(replay, odo, car, t - 0.3).unwrap_or((q, Quat::IDENTITY));
+    let vel = (q - q2) / 0.1;
+    // lead room is a share of the framing, not a fixed time, so a long lens keeps the car in shot
+    let dir = Vec3::new(vel.x, 0.0, vel.z).normalize_or_zero();
+    let lead = (vel.length() * 0.05).min(1.0) * frame * 0.12;
+    let aim = q.lerp(p, 0.5) + dir * lead + Vec3::Y * 0.6;
     let tf = Transform::from_translation(pos).looking_at(aim, Vec3::Y);
-    let dist = pos.distance(p).max(1.0);
+    // the zoom follows the distance slowly, the way a hand on the zoom rocker does
+    let mut dsum = 0.0;
+    let mut wsum = 0.0;
+    for i in 0..10 {
+        let ti = t - i as f32 * 0.12;
+        if let Some((pi, _)) = car_pose(replay, odo, car, ti) {
+            let w = 1.0 - i as f32 / 10.0;
+            dsum += pos.distance(pi) * w;
+            wsum += w;
+        }
+    }
+    let dist = if wsum > 0.0 { dsum / wsum } else { pos.distance(p) }.max(1.0);
     let fov = (2.0 * (0.5 * frame.max(0.5) / dist).atan()).clamp(1.5f32.to_radians(), 70f32.to_radians());
     // drift grows with the zoom (a long lens shows every wobble)
     let k = (8f32.to_radians() / fov).clamp(0.3, 3.0);
@@ -855,4 +874,34 @@ pub fn path_pose(
         }
     }
     path.sample(t)
+}
+
+/// The iPhone look's hand-held sway at replay time t (same make-up as the
+/// render's phone_camera: slow body / arm sway and roll, the stabiliser's
+/// float, a trace of hand tremor, ~1 cm drift). Camera-local offset.
+pub fn phone_shake(t: f32, k: f32) -> (Vec3, Quat) {
+    if k <= 0.0 {
+        return (Vec3::ZERO, Quat::IDENTITY);
+    }
+    // four sines per band, fixed frequencies / phases, unit rms
+    let band = |f: [f32; 4], ph: [f32; 4]| -> f32 {
+        f.iter().zip(ph).map(|(f, p)| (std::f32::consts::TAU * f * t + p).sin()).sum::<f32>() / 2f32.sqrt()
+    };
+    let d = |x: f32| x.to_radians();
+    let slow = |s: f32| [0.13 + s, 0.21 + s, 0.34 + s, 0.47 - s];
+    // measured from a real iPhone 17 Pro clip (see render_blender.phone_camera)
+    let yaw = k * (d(0.9) * band(slow(0.0), [0.3, 2.1, 4.0, 5.2])
+        + d(0.3) * band([0.62, 0.97, 1.41, 1.83], [1.0, 3.3, 0.2, 4.4])
+        + d(0.025) * band([2.3, 3.4, 4.6, 5.7], [2.2, 0.7, 5.1, 3.6]));
+    let pitch = k * (d(0.9) * band(slow(0.02), [1.7, 0.4, 3.9, 2.8])
+        + d(0.3) * band([0.58, 1.04, 1.33, 1.91], [4.1, 0.9, 2.6, 5.9])
+        + d(0.02) * band([2.6, 3.7, 4.9, 5.8], [0.4, 3.0, 1.8, 4.9]));
+    let roll = k * (d(0.1) * band([0.11, 0.19, 0.31, 0.46], [2.5, 5.0, 0.8, 3.7])
+        + d(0.08) * band([0.66, 0.97, 1.43, 1.88], [3.4, 1.2, 4.6, 0.1]));
+    let p = Vec3::new(
+        band(slow(0.04), [0.9, 2.9, 4.8, 1.3]),
+        band(slow(0.06), [3.1, 0.6, 2.2, 5.5]),
+        band(slow(0.03), [1.9, 4.2, 0.3, 2.7]),
+    ) * (0.012 * k);
+    (p, Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll))
 }

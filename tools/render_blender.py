@@ -507,6 +507,13 @@ def fix_albr_alpha(objs):
                 if plain:
                     nt.links.new(plain[0].outputs["Color"], bs.inputs["Base Color"])
                     swapped += 1
+            # an _Albr colour with nothing on roughness (Spa's rock wall: a flat
+            # 0.5 that glinted in the sun as the camera panned): its alpha is the roughness
+            if bc is not None and ALBR.search(bc.image.name) and not bs.inputs["Roughness"].links \
+                    and not bs.inputs["Alpha"].links:
+                nt.links.new(bc.outputs["Alpha"], bs.inputs["Roughness"])
+                rough_linked = globals().setdefault("_ALBR_ROUGH", [0])
+                rough_linked[0] += 1
             al = img_of(bs.inputs["Alpha"])
             if al is not None and ALBR.search(al.image.name):
                 nt.links.remove(bs.inputs["Alpha"].links[0])
@@ -518,7 +525,223 @@ def fix_albr_alpha(objs):
                 except Exception:  # noqa: BLE001
                     pass
                 fixed += 1
-    print(f"_Albr alpha: {fixed} materials made opaque (alpha -> roughness), {swapped} given their plain albedo", flush=True)
+    print(f"_Albr alpha: {fixed} materials made opaque (alpha -> roughness), {swapped} given their plain albedo, "
+          f"{globals().get('_ALBR_ROUGH', [0])[0]} given their roughness", flush=True)
+
+
+_TEX_INDEX = [None]
+
+
+def _texture_index():
+    """models/lmu/texture_index.json (tools/texture_index.py): every LMU
+    texture extracted on this PC by family name -> {kind: path}."""
+    if _TEX_INDEX[0] is None:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "texture_index.json")
+        try:
+            _TEX_INDEX[0] = json.load(open(p))
+        except Exception:  # noqa: BLE001
+            _TEX_INDEX[0] = {}
+    return _TEX_INDEX[0]
+
+
+def _prop_family(name, idx):
+    """The texture family for a material name: exact, or a close variant
+    (TSO_OVERHEADS -> tso_overheads_spa, JUMBOSCREENS -> jumboscreen), and
+    only one that has a colour map."""
+    m = base_name(name).lower()
+    has_alb = lambda f: any(k in idx[f] for k in ("alb", "alba", "albr"))
+    if m in idx and has_alb(m):
+        return m
+    c = [f for f in idx if (f.startswith(m + "_") or f == m.rstrip("s") or f + "s" == m
+                            or (m.startswith(f) and len(f) >= 6 and len(m) - len(f) <= 6)) and has_alb(f)]
+    return min(c, key=len) if c else None
+
+
+def fill_untextured_props(objs):
+    """Shared trackside props (parked cars, trucks, trailers, motorhomes, tents,
+    the TV cameraman, gantries...) live in LMU's common packs, so a track build
+    can bring their meshes with a plain white material. Give each one its
+    texture from any LMU texture extracted on this PC (texture_index.json):
+    the colour map (alpha left alone: on these it's a mask, not
+    transparency) and, from converted builds, the normal map."""
+    idx = _texture_index()
+    if not idx:
+        return
+    seen, done = set(), []
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or m.name in seen or not m.use_nodes:
+                continue
+            seen.add(m.name)
+            nt = m.node_tree
+            bs = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bs is None or bs.inputs["Base Color"].is_linked:
+                continue
+            if any(n.type == "TEX_IMAGE" and n.image for n in nt.nodes):
+                continue
+            fam = _prop_family(m.name, idx)
+            if not fam:
+                continue
+            maps = idx[fam]
+            alb = maps.get("alb") or maps.get("alba") or maps.get("albr")
+            try:
+                img = bpy.data.images.load(alb, check_existing=True)
+            except Exception:  # noqa: BLE001
+                continue
+            if not img.size[0]:
+                continue
+            tex = nt.nodes.new("ShaderNodeTexImage")
+            tex.image = img
+            tex.location = (bs.location.x - 400, bs.location.y)
+            nt.links.new(tex.outputs["Color"], bs.inputs["Base Color"])
+            nm = maps.get("nm")
+            if nm and nm.lower().endswith("_nmgl.png"):
+                try:
+                    ni = bpy.data.images.load(nm, check_existing=True)
+                    ni.colorspace_settings.name = "Non-Color"
+                    nn = nt.nodes.new("ShaderNodeTexImage")
+                    nn.image = ni
+                    nmap = nt.nodes.new("ShaderNodeNormalMap")
+                    nt.links.new(nn.outputs["Color"], nmap.inputs["Color"])
+                    nt.links.new(nmap.outputs["Normal"], bs.inputs["Normal"])
+                except Exception:  # noqa: BLE001
+                    pass
+            done.append(f"{base_name(m.name)}<-{os.path.basename(alb)}")
+    if done:
+        print(f"prop textures from other LMU builds: {len(done)} ({', '.join(done[:12])}{' ...' if len(done) > 12 else ''})", flush=True)
+
+
+def _backdrop_material():
+    """Distant real terrain: forest (dark, clumpy canopy) or fields (lighter,
+    patchy) by the mesh's 'forest' attribute, broken up with noise; a canopy
+    bump; and aerial perspective - camera rays see through it toward the sky
+    behind more the further away it is (so the haze always matches the sky),
+    shadows don't."""
+    m = bpy.data.materials.get("lmu_backdrop")
+    if m:
+        return m
+    m = bpy.data.materials.new("lmu_backdrop")
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes.new, nt.links.new
+    out = N("ShaderNodeOutputMaterial")
+    bs = N("ShaderNodeBsdfPrincipled")
+    bs.inputs["Roughness"].default_value = 0.92
+    if bs.inputs.get("Specular IOR Level") is not None:
+        bs.inputs["Specular IOR Level"].default_value = 0.15
+    at = N("ShaderNodeAttribute")
+    at.attribute_type = "GEOMETRY"
+    at.attribute_name = "forest"
+    pos = N("ShaderNodeNewGeometry")
+    # big clumps and fine crowns
+    n1 = N("ShaderNodeTexNoise")
+    n1.inputs["Scale"].default_value = 0.004
+    n1.inputs["Detail"].default_value = 6.0
+    n2 = N("ShaderNodeTexNoise")
+    n2.inputs["Scale"].default_value = 0.08
+    n2.inputs["Detail"].default_value = 3.0
+    L(pos.outputs["Position"], n1.inputs["Vector"])
+    L(pos.outputs["Position"], n2.inputs["Vector"])
+    # forest amount, edges broken by the big noise
+    fa = N("ShaderNodeMath")
+    fa.operation = "ADD"
+    L(at.outputs["Fac"], fa.inputs[0])
+    nb = N("ShaderNodeMath")
+    nb.operation = "MULTIPLY_ADD"
+    L(n1.outputs["Fac"], nb.inputs[0])
+    nb.inputs[1].default_value = 0.6
+    nb.inputs[2].default_value = -0.3
+    L(nb.outputs[0], fa.inputs[1])
+    fm = N("ShaderNodeMapRange")
+    fm.interpolation_type = "SMOOTHSTEP"
+    fm.inputs["From Min"].default_value = 0.35
+    fm.inputs["From Max"].default_value = 0.6
+    L(fa.outputs[0], fm.inputs["Value"])
+    forest_c = N("ShaderNodeValToRGB")
+    forest_c.color_ramp.elements[0].color = (0.018, 0.032, 0.016, 1)
+    forest_c.color_ramp.elements[1].color = (0.045, 0.070, 0.030, 1)
+    L(n2.outputs["Fac"], forest_c.inputs["Fac"])
+    field_c = N("ShaderNodeValToRGB")
+    field_c.color_ramp.elements[0].color = (0.075, 0.110, 0.035, 1)
+    field_c.color_ramp.elements[1].color = (0.150, 0.150, 0.070, 1)
+    L(n1.outputs["Fac"], field_c.inputs["Fac"])
+    mix = N("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    L(fm.outputs["Result"], mix.inputs["Factor"])
+    L(field_c.outputs["Color"], mix.inputs[6])
+    L(forest_c.outputs["Color"], mix.inputs[7])
+    L(mix.outputs[2], bs.inputs["Base Color"])
+    bump = N("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = 0.35
+    L(n2.outputs["Fac"], bump.inputs["Height"])
+    L(bump.outputs["Normal"], bs.inputs["Normal"])
+    # aerial perspective (camera rays only)
+    cam = N("ShaderNodeCameraData")
+    hz = N("ShaderNodeMath")
+    hz.operation = "MULTIPLY"
+    L(cam.outputs["View Distance"], hz.inputs[0])
+    hz.inputs[1].default_value = -1.0 / float(os.environ.get("LMU_BACKDROP_HAZE_M", "22000"))
+    ex = N("ShaderNodeMath")
+    ex.operation = "EXPONENT"
+    L(hz.outputs[0], ex.inputs[0])
+    inv = N("ShaderNodeMath")
+    inv.operation = "SUBTRACT"
+    inv.inputs[0].default_value = 0.9            # never fully gone
+    L(ex.outputs[0], inv.inputs[1])
+    clampf = N("ShaderNodeClamp")
+    L(inv.outputs[0], clampf.inputs["Value"])
+    lp = N("ShaderNodeLightPath")
+    camf = N("ShaderNodeMath")
+    camf.operation = "MULTIPLY"
+    L(clampf.outputs[0], camf.inputs[0])
+    L(lp.outputs["Is Camera Ray"], camf.inputs[1])
+    tr = N("ShaderNodeBsdfTransparent")
+    ms = N("ShaderNodeMixShader")
+    L(camf.outputs[0], ms.inputs["Fac"])
+    L(bs.outputs[0], ms.inputs[1])
+    L(tr.outputs[0], ms.inputs[2])
+    L(ms.outputs[0], out.inputs["Surface"])
+    return m
+
+
+def add_backdrop(shot, track_objs):
+    """Real-terrain hills and forest beyond the track model, out to ~24 km
+    (models/terrain/<track>_backdrop.npz, tools/build_backdrop.py). Replaces
+    the track's own flat far terrain. LMU_BACKDROP=0 turns it off."""
+    if os.environ.get("LMU_BACKDROP") == "0":
+        return None
+    name = shot.get("track_name") or ""
+    f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "terrain", f"{name}_backdrop.npz")
+    if not name or not os.path.exists(f):
+        return None
+    d = np.load(f)
+    V, T, F = d["verts"], d["tris"], d["forest"].astype(np.float32)
+    me = bpy.data.meshes.new("lmu_backdrop")
+    me.vertices.add(len(V))
+    me.vertices.foreach_set("co", V.ravel())
+    me.loops.add(T.size)
+    me.loops.foreach_set("vertex_index", T.ravel())
+    me.polygons.add(len(T))
+    me.polygons.foreach_set("loop_start", np.arange(0, T.size, 3, dtype=np.int32))
+    me.polygons.foreach_set("loop_total", np.full(len(T), 3, dtype=np.int32))
+    me.update(calc_edges=True)
+    me.validate(verbose=False)
+    at = me.attributes.new("forest", "FLOAT", "POINT")
+    at.data.foreach_set("value", F)
+    me.polygons.foreach_set("use_smooth", np.ones(len(T), dtype=bool))
+    me.materials.append(_backdrop_material())
+    ob = bpy.data.objects.new("lmu_backdrop", me)
+    bpy.context.scene.collection.objects.link(ob)
+    hidden = 0
+    for o in track_objs:
+        if o.type == "MESH" and base_name(o.name).lower().startswith("terrainfar"):
+            o.hide_render = True
+            o.hide_viewport = True
+            hidden += 1
+    print(f"terrain backdrop: {len(V)} verts, {len(T)} tris from real elevation; track's far terrain hidden ({hidden})", flush=True)
+    return ob
 
 
 def fix_track_materials(objs):
@@ -1142,8 +1365,15 @@ LOOKS = {
     # exposure: real onboard cameras meter for the cockpit and let outside blow out
     "gopro": {"exposure": 3.6, "distortion": 0.16, "dispersion": 0.012, "saturation": 0.9, "contrast": 5.0,
               "day_exposure": 0.5, "black": 0.004, "noise": 7, "vignette": "PI/4.2", "crf": 21},
-    "tv": {"exposure": 4.4, "distortion": 0.07, "dispersion": 0.006, "saturation": 0.85, "contrast": 4.0,
-           "day_exposure": 0.7, "black": 0.003, "noise": 4, "vignette": "PI/5", "crf": 27},
+    # iPhone held at the track: Smart HDR (AgX keeps highlights, shadows lifted), vivid,
+    # over-sharpened, distortion corrected in the phone, light noise reduction grain
+    # graded against a real iPhone 17 Pro clip (Dec 14): bright and airy (mean
+    # luma ~160/255), shadows lifted, highlights kept, moderate saturation
+    "iphone": {"exposure": 2.0, "distortion": 0.0, "dispersion": 0.002, "saturation": 0.92, "contrast": 1.0,
+               "day_exposure": 0.6, "black": 0.0, "noise": 3, "vignette": None, "crf": 23,
+               "tonemap": "AgX", "sharpen": 0.45, "night_tint": 0.3},
+    "tv": {"exposure": 4.4, "distortion": 0.0, "dispersion": 0.0, "saturation": 0.85, "contrast": 4.0,
+           "day_exposure": 0.2, "black": 0.003, "noise": 4, "vignette": "PI/5", "crf": 27},
 }
 
 def _set_in(node, name, value):
@@ -1411,7 +1641,8 @@ def cull_cars(shot):
     samples, step = view_samples(shot)
     n = len(shot["camera"])
     near = float(os.environ.get("LMU_CAR_NEAR", "40"))
-    far = float(os.environ.get("LMU_CAR_FAR", "350"))
+    # the studio's "Cars within" distance (LMU_CAR_FAR overrides); 350 m for old exports
+    far = float(os.environ.get("LMU_CAR_FAR") or shot.get("car_radius") or 350.0)
     total, keyed = 0, 0
     for car in shot["cars"]:
         root = bpy.data.objects.get(f"car_{car['id']}_{car['number']}")
@@ -1421,7 +1652,11 @@ def cull_cars(shot):
         seen = []
         for (i, *_rest) in samples:
             f = fr[i] if i < len(fr) else None
-            seen.append(f is not None and sphere_seen(samples[len(seen)], cv(f[0:3]), 3.0, near, far))
+            # a long lens sees cars much further away: the cut-off grows as the
+            # lens zooms in (a 2 deg TV lens kept a car 430 m out hidden, Dec 14)
+            tv = samples[len(seen)][3]
+            far_s = min(5000.0, far * max(1.0, 0.5 / max(tv, 1e-4)))
+            seen.append(f is not None and sphere_seen(samples[len(seen)], cv(f[0:3]), 3.0, near, far_s))
         vis = None
         for o in descendants(root):
             if o.hide_render:
@@ -3190,6 +3425,10 @@ DECAL_LAYERS = ("advert", "banner", "marker", "decal", "logo", "spons", "sticker
                 "sign", "_tag", "billboard", "graffiti")
 
 
+# "<thing>AD<n>": advert layers named like Spa's TYRECANVASAD1 (tyre-wall covers)
+DECAL_AD = re.compile(r"(canvas|wall|barrier|fence|tyre|tire|board|banner|bridge)_?ads?\d*(\.\d+)?$")
+
+
 def lift_decals(objs):
     """Track decal layers (adverts, banners, distance markers on barriers and
     walls) lie exactly on the surface under them; the game draws them with a
@@ -3200,7 +3439,8 @@ def lift_decals(objs):
         if o.type != "MESH" or o.data.name in done:
             continue
         slots = [sl.material.name.lower() if sl.material else "" for sl in o.material_slots]
-        dec = [any(k in nm for k in DECAL_LAYERS) and "puddle" not in nm for nm in slots]
+        dec = [(any(k in nm for k in DECAL_LAYERS) or DECAL_AD.search(nm) is not None) and "puddle" not in nm
+               for nm in slots]
         if not any(dec):
             continue
         me = o.data
@@ -3856,14 +4096,17 @@ def _tyre_smoke_material():
     m.name = "lmu_fx_tyresmoke"
     for nd in m.node_tree.nodes:
         if nd.type == "PRINCIPLED_VOLUME":
-            nd.inputs["Color"].default_value = (0.86, 0.87, 0.9, 1.0)
-            nd.inputs["Anisotropy"].default_value = 0.35
+            # greyer than dust: at 0.86 it lit up like fog in the sun (Dec 14)
+            # cool blue-grey like real tyre smoke on video
+            nd.inputs["Color"].default_value = (0.50, 0.53, 0.58, 1.0)
+            # little forward scatter: backlit by the low sun it glowed like a lamp
+            nd.inputs["Anisotropy"].default_value = 0.1
         if nd.type == "MATH" and nd.operation == "MULTIPLY" and not nd.inputs[1].links:
-            nd.inputs[1].default_value *= 0.7
+            nd.inputs[1].default_value *= 0.7 * 0.55 * float(os.environ.get("LMU_TYRE_SMOKE", "3.0"))
     return m
 
 
-def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None):
+def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6):
     """Dust as one smoke volume instead of separate puffs: every puff track
     is split into a handful of small particles that drift apart, and each
     frame they're splatted as soft gaussians into a density grid (mass kept,
@@ -3889,7 +4132,7 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None):
         R = np.array([r for _, r in life], dtype=np.float32)
         t = np.arange(L, dtype=np.float32)
         fade = np.minimum(1.0, (t + 1) / 3.0) * (1.0 - t / L) ** 1.3
-        for _ in range(8):
+        for _ in range(subs):
             # each sub-particle wanders off the puff centre by up to ~0.7 r,
             # along a smooth random path (billows, not a sphere)
             ph = rng.uniform(0, 6.3, 3)
@@ -3898,7 +4141,7 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None):
             off[:, 2] = np.abs(off[:, 2]) * 0.8
             Ck = C + off * R[:, None]
             sig = R * float(rng.uniform(0.22, 0.45))
-            mass = fade * (R[0] / R) ** 1.6 / 8.0 * float(rng.uniform(0.5, 1.5))
+            mass = fade * (R[0] / R) ** dilute / float(subs) * float(rng.uniform(0.5, 1.5))
             parts.append((born, Ck, sig, mass))
     if not parts:
         return None
@@ -4074,6 +4317,76 @@ def dust_trail(rng, c0, v_car, side, fps, car=None):
     return tr
 
 
+_ROAD_Z = {}
+
+
+def road_z(p, car_z):
+    """Height of the road (or kerb / grass) under p. A car's replay position
+    is its origin, ~0.34 m above the tyres' contact patch: skid marks laid at
+    that height floated in the air (and showed through low smoke), and the
+    smoke's 'ground' was a third of a metre up. Cars and effects are skipped."""
+    key = (round(p.x * 4), round(p.y * 4))
+    z = _ROAD_Z.get(key)
+    if z is not None:
+        return z
+    sc = bpy.context.scene
+    dg = _ROAD_Z.get("_dg")
+    if dg is None:
+        dg = _ROAD_Z["_dg"] = bpy.context.evaluated_depsgraph_get()
+    o = Vector((p.x, p.y, car_z + 1.5))
+    z = car_z - 0.34
+    for _ in range(6):
+        ok, loc, nrm, idx, ob, mx = sc.ray_cast(dg, o, Vector((0, 0, -1)), distance=4.0)
+        if not ok:
+            break
+        r = ob
+        while r.parent is not None:
+            r = r.parent
+        nm = ob.name.lower()
+        if r.name.startswith("car_") or nm.startswith("fx_") or "skid" in nm or nrm.z < 0.5:
+            o = loc - Vector((0, 0, 0.002))
+            continue
+        z = loc.z
+        break
+    _ROAD_Z[key] = z
+    return z
+
+
+def tyre_smoke_trail(rng, c0, v_car, side, fps, car=None, drift=None):
+    """Path of one puff of tyre smoke (Dec 14, from real spin footage): it
+    leaves the tyre slowly (a small share of the car's speed) and stops
+    within a fraction of a second, so the smoke is laid along the track where
+    the car slid rather than chasing it; it rolls out low and flat, grows
+    for a few seconds, drifts on the breeze and lingers ~4-5 s. The car's
+    wake still tugs at it while the car is close."""
+    dt = 1.0 / fps
+    ground = c0.z - 0.12
+    v = v_car * float(rng.uniform(0.05, 0.15)) + side * float(rng.normal(0, 0.9)) \
+        + Vector((0, 0, float(rng.uniform(0.05, 0.3))))
+    life = int(fps * float(rng.uniform(3.5, 5.5)))
+    r0, r1 = float(rng.uniform(0.25, 0.4)), float(rng.uniform(2.0, 3.5))
+    drift = drift if drift is not None else Vector((0, 0, 0))
+    p = c0.copy()
+    tr = []
+    ph = rng.uniform(0, 6.283, 3)
+    for kf in range(life):
+        ta = kf * dt
+        air, gust = air_at(p, car, ta)
+        wob = Vector((math.sin(1.7 * ta + ph[0]), math.sin(1.3 * ta + ph[1]), 0.0)) * 0.25
+        tgt = drift + wob
+        if air is not None:
+            tgt = tgt + (air - tgt) * 0.5
+        v = tgt + (v - tgt) * math.exp(-dt / 0.25) + Vector((0, 0, 0.04)) * dt
+        p = p + v * dt
+        r_ = r0 + (r1 - r0) * (1 - math.exp(-kf / (1.2 * fps)))
+        # sits low: most of the puff is sunk into the road, so what shows is a
+        # flat rolling layer, rising only slowly as it spreads
+        p.z = max(p.z, ground + 0.22 * r_)
+        p.z = min(p.z, ground + 0.22 * r_ + 0.06 * kf * dt)
+        tr.append((p.copy(), r_))
+    return tr
+
+
 def wheel_locks(car, fps, n):
     """Front wheels that stop turning while the car still moves (a lockup),
     from the replay's own wheel rotations (the rim nodes, every frame).
@@ -4091,7 +4404,7 @@ def wheel_locks(car, fps, n):
     e = v / R / fps
     fold = np.abs(e - 2 * np.pi * np.round(e / (2 * np.pi)))
     usable = (v > 12.0) & ((e < 2.6) | (fold > 0.6))
-    w = max(2, int(0.1 * fps))
+    w = max(2, min(int(0.1 * fps), max(2, n)))
     for side, keys in ((1.0, ("lf", "fl")), (-1.0, ("rf", "fr"))):
         ri = next((i for i, nm in enumerate(nodes)
                    if "rim" in nm and "blur" not in nm and any("_" + k in nm or k + "_" in nm for k in keys)), None)
@@ -4273,7 +4586,9 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
         acc = np.zeros(len(P))
         acc[1:-1] = (P[2:, 2] - 2 * P[1:-1, 2] + P[:-2, 2]) / dt ** 2
         acc[np.abs(acc) > 400] = 0.0
-        w = max(3, int(0.3 * fps))
+        # (a photo is only a few sub-frames at ~16000 fps: keep the window
+        # within them, or numpy's "same" convolve returns the longer array)
+        w = max(3, min(int(0.3 * fps), len(P)))
         hp = acc - np.convolve(acc, np.ones(w) / w, mode="same")
         gv = telemetry_vert_g(shot, car, t0 + np.arange(len(P)) / fps)
         thr = 22.0                     # replay heights: only big, clear bottoming
@@ -4512,6 +4827,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     fwd = Vector((fx, fy, 0.0))
                     side = Vector((fy, -fx, 0.0))
                     wpt = Vector(tuple(P[k])) + fwd * 1.35 - side * (0.95 * inside)
+                    wpt.z = road_z(wpt, float(P[k, 2]))
                     pts.append((wpt, k))
                     for _ in range(int(1 + 2 * kl)):
                         c0 = wpt + Vector((0, 0, 0.15))
@@ -4530,17 +4846,21 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     # slides and spins: the car's nose points away from where it's going, so the
     # tyres scrub sideways: grey smoke from each sliding tyre (thicker the faster
     # it slides sideways) and black marks along each tyre's path
-    n_sl = 0
-    if kl > 0:
-        for c, (_root, car) in enumerate(CAR_ROOTS):
+    def _slide_fx(roots, n_, fps, cams_, shift=0):
+        """Slide / spin tyre smoke and skid marks for the cars in roots
+        (their "frames" at fps). shift: frames of lead-up before the shot
+        (photo history), so a cloud started k frames into it starts at
+        k - shift in the scene. Returns the number of smoke clouds."""
+        n_sl = 0
+        for c, (_root, car) in enumerate(roots):
             # position and heading both from this car's own replay frames (so they always match)
             fr = car.get("frames") or []
             P = np.array([tuple(cv(fr[k][0:3])) if k < len(fr) and fr[k] else (0.0, 0.0, -1e4)
-                          for k in range(n)], dtype=np.float64)
+                          for k in range(n_)], dtype=np.float64)
             if len(P) < 10:
                 continue
             present = P[:, 2] > -5000
-            C = np.array([tuple(v) for v in cam_locs[:len(P)]])
+            C = np.array([tuple(v) for v in cams_[:len(P)]])
             # a spin's smoke cloud is big: it shows from a trackside camera far down the track
             near = present & (np.linalg.norm(P - C, axis=1) < float(os.environ.get("LMU_SLIDE_RANGE", "600")))
             if not near.any():
@@ -4557,7 +4877,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
             lat = speed * np.sqrt(np.maximum(0.0, 1.0 - cosang ** 2))   # sideways sliding speed
             slide = near & (speed > 5.0) & (lat > 3.0)
             # a slide needs a few frames (one odd frame of replay noise isn't one)
-            w = max(2, int(0.1 * fps))
+            w = max(2, min(int(0.1 * fps), len(P)))
             slide &= np.convolve(slide.astype(float), np.ones(w), mode="same") >= w - 0.5
             if os.environ.get("LMU_SLIDE_DEBUG"):
                 print(f"slide debug car {car.get('id')} cam {tuple(round(x) for x in C[0])} car {tuple(round(x) for x in P[0])}: near {int(near.sum())} frames, max speed {speed[near].max():.1f}, "
@@ -4566,6 +4886,9 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                 continue
             wheels = ((0.95, 1.35), (-0.95, 1.35), (0.95, -1.3), (-0.95, -1.3))
             tracks = {wi: [] for wi in range(4)}
+            # one light breeze for all of this car's smoke (it drifts together)
+            _ba = float(rng.uniform(0, 6.283))
+            breeze = Vector((math.cos(_ba), math.sin(_ba), 0.0)) * float(os.environ.get("LMU_SMOKE_BREEZE", "0.6"))
             group, g_start = [], None
             for k in range(len(P)):
                 if slide[k]:
@@ -4584,18 +4907,19 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                                 tracks[wi].append([])
                             continue
                         wpt = Vector(tuple(P[k])) + nf * f + ns * r
-                        wpt.z = float(P[k, 2])
+                        wpt.z = road_z(wpt, float(P[k, 2]))
                         if not tracks[wi]:
                             tracks[wi].append([])
-                        tracks[wi][-1].append((wpt, k))
+                        tracks[wi][-1].append((wpt, k - shift))
                         if (k + wi) % 2 == 0:
                             amt = min(1.0, (lat[k] - 3.0) / 12.0)
                             for _ in range(1 + int(2 * amt * kl)):
                                 c0 = wpt + Vector((0, 0, 0.12))
-                                tr = dust_trail(rng, c0, v_k * 0.35, ns * (1 if r > 0 else -1), fps,
-                                                car=(Vector(tuple(P[k])), v_k, vf, vs, (P, vel, k, fps)))
-                                sc_ = 0.45 + 0.45 * amt
-                                group.append([None] * (k - g_start) + [(p_, r_ * sc_) for p_, r_ in tr[:int(fps * 2.2)]])
+                                tr = tyre_smoke_trail(rng, c0, v_k, ns * (1 if r > 0 else -1), fps,
+                                                      car=(Vector(tuple(P[k])), v_k, vf, vs, (P, vel, k, fps)),
+                                                      drift=breeze)
+                                sc_ = 0.6 + 0.4 * amt
+                                group.append([None] * (k - g_start) + [(p_, r_ * sc_) for p_, r_ in tr])
                 else:
                     for wi in range(4):
                         if tracks[wi] and tracks[wi][-1]:
@@ -4605,16 +4929,31 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     cbox = [(Vector(tuple(P[min(len(P) - 1, g_start + j)])),
                              Vector((nh[min(len(P) - 1, g_start + j), 0], nh[min(len(P) - 1, g_start + j), 1], 0.0)))
                             for j in range(int(fps * 4))]
-                    _smoke_cloud(g_start + 1, group, 700 + n_sl, cbox, _tyre_smoke_material())
-                    FX_EVENTS.append(("slide", g_start + 1, c))
+                    _smoke_cloud(g_start + 1 - shift, group, 700 + n_sl, cbox, _tyre_smoke_material(), subs=5, dilute=1.8)
+                    FX_EVENTS.append(("slide", g_start + 1 - shift, c))
                     n_sl += 1
                     group, g_start = [], None
                 elif not slide[k]:
                     g_start = None
             for wi in range(4):
-                marks += [t for t in tracks[wi] if len(t) > 2]
+                marks.extend([t for t in tracks[wi] if len(t) > 2])
             if n_sl > 40:
                 break
+        return n_sl
+
+    n_sl = 0
+    if kl > 0:
+        _hist = [(r_, c_) for r_, c_ in CAR_ROOTS if c_.get("history")]
+        if shot.get("still_frame") and _hist:
+            # a photo: the smoke and marks come from each car's lead-up, so
+            # the trail it laid before the moment is there in the picture
+            nh = max(len(c_["history"]) for _, c_ in _hist)
+            sh = nh - int(shot["still_frame"])
+            hroots = [(r_, {"id": c_.get("id"), "frames": c_["history"]}) for r_, c_ in _hist]
+            n_sl = _slide_fx(hroots, nh, 30, [cam_locs[0]] * nh, shift=sh)
+            print(f"photo: smoke from {nh / 30:.0f} s of lead-up", flush=True)
+        else:
+            n_sl = _slide_fx(CAR_ROOTS, n, fps, cam_locs)
     if marks:
         _skid_marks(marks, n)
     print(f"lockups: {n_lk}, slide smoke clouds: {n_sl} (x{kl:.2f})", flush=True)
@@ -4624,6 +4963,63 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
         pass
     print(f"car fx: {n_sp} spark bursts, {n_db} kerb debris flicks (x{ks:.2f} / x{kd:.2f}), "
           f"{sum(len(v) for v in grid.values())} kerb cells", flush=True)
+
+
+def phone_camera(shot, cl, cr):
+    """iPhone look: a phone held up by a person, with the phone's optical +
+    electronic stabilisation. What's left of the hand on video: a slow body /
+    arm sway and roll (0.1-0.5 Hz, ~half a degree), a gentle float of the
+    stabiliser's crop window (~1 Hz), almost none of the hand tremor (the
+    stabiliser removes it), a centimetre or so of drift in position, and pans
+    eased in with a slight lag (the stabiliser smooths the motion).
+    LMU_PHONE_SHAKE scales it (1 = default, 0 = off)."""
+    # the studio's "Phone shake" slider (LMU_PHONE_SHAKE overrides)
+    k = float(os.environ.get("LMU_PHONE_SHAKE") or shot.get("phone_shake", 1.0))
+    n = len(cl)
+    # keyframed sway (each key's shake, blended key to key) scales it per frame
+    pf = shot.get("phone_shake_frames")
+    if pf and not os.environ.get("LMU_PHONE_SHAKE"):
+        kf = np.array([float(x) for x in pf][:n] + [float(pf[-1])] * max(0, n - len(pf)))
+    else:
+        kf = np.full(n, k)
+    if kf.max() <= 0 or n < 2:
+        return cl, cr
+    fps = float(shot["fps"])
+    dt = 1.0 / fps
+    t = np.arange(n) * dt + float(shot.get("start_time", 0.0))   # photos: same sway as the video at that moment
+    rng = np.random.default_rng(int(os.environ.get("LMU_PHONE_SEED", "26")))
+
+    def band(f_lo, f_hi):
+        # a few sines with random frequencies / phases in the band, unit rms (works for 7 photo sub-frames too)
+        f = rng.uniform(f_lo, f_hi, 4)
+        ph = rng.uniform(0, 2 * math.pi, 4)
+        a = rng.uniform(0.6, 1.0, 4)
+        x = sum(a[j] * np.sin(2 * math.pi * f[j] * t + ph[j]) for j in range(4))
+        return x / math.sqrt(0.5 * float(np.sum(a ** 2)))
+
+    d = math.radians
+    # amplitudes measured from a real iPhone 17 Pro clip held at the track (Dec 14):
+    # ~0.9 deg slow sway, ~0.3 deg arm float, ~0.02 deg tremor, nothing above
+    # ~6 Hz (stabilised away), roll only ~0.1 deg
+    yaw = kf * (d(0.9) * band(0.1, 0.5) + d(0.3) * band(0.5, 2.0) + d(0.025) * band(2.0, 6.0))
+    pitch = kf * (d(0.9) * band(0.1, 0.5) + d(0.3) * band(0.5, 2.0) + d(0.02) * band(2.0, 6.0))
+    roll = kf * (d(0.1) * band(0.1, 0.5) + d(0.08) * band(0.5, 2.0))
+    tx, ty, tz = (kf * 0.012 * band(0.15, 0.6) for _ in range(3))
+    # stabiliser smoothing of pans: the view eases after the path (~0.12 s), snapping on cuts
+    a = 1.0 - math.exp(-dt / 0.12)
+    qf = cr[0].copy()
+    ocl, ocr = [], []
+    for i in range(n):
+        qt = cr[i]
+        if qf.rotation_difference(qt).angle > math.radians(25.0):
+            qf = qt.copy()
+        else:
+            qf = qf.slerp(qt, a)
+        q = qf @ mathutils.Euler((pitch[i], yaw[i], roll[i]), "XYZ").to_quaternion()
+        ocr.append(q)
+        ocl.append(cl[i] + qf.to_matrix() @ Vector((tx[i], ty[i], tz[i])))
+    print(f"phone camera: hand-held with stabilisation (x{kf.min():.2f}-{kf.max():.2f})", flush=True)
+    return ocl, ocr
 
 
 def handheld_camera(shot, cl, cr, car_paths):
@@ -4685,7 +5081,7 @@ def handheld_camera(shot, cl, cr, car_paths):
             m = max(8, int(t[-1] * f_hi * 4) + 8)
             g = rng.standard_normal(m)
             x = np.interp(t, np.linspace(0, t[-1] if n > 1 else 1, m), g)
-            wlo = max(1, int(fps / f_lo / 2))
+            wlo = max(1, min(int(fps / f_lo / 2), len(x)))
             x = x - np.convolve(x, np.ones(wlo) / wlo, mode="same")
             return x / (x.std() + 1e-9)
 
@@ -4695,7 +5091,8 @@ def handheld_camera(shot, cl, cr, car_paths):
         rate = np.zeros(n)
         for i in range(1, n):
             rate[i] = math.degrees(cr[i - 1].rotation_difference(cr[i]).angle) * fps
-        rate = np.convolve(rate, np.ones(9) / 9, mode="same")
+        _w9 = max(1, min(9, len(rate)))
+        rate = np.convolve(rate, np.ones(_w9) / _w9, mode="same")
         for i in range(n):
             if not standing[i]:
                 continue
@@ -4836,6 +5233,10 @@ def build(shot):
         if not is_game_asset(tr["model"]):
             fix_track_materials(objs)
         fix_albr_alpha(objs)
+        try:
+            fill_untextured_props(objs)
+        except Exception as e:  # noqa: BLE001
+            print(f"prop textures failed: {e}", flush=True)
         # Cycles on an 8 GB card: leave out track pieces that are both outside
         # the camera's view and far away (they can't show up in reflections).
         for o in objs:
@@ -4849,6 +5250,14 @@ def build(shot):
         generated_track_materials(objs)
     track_objs = list(objs)
     lift_decals(track_objs)
+    try:
+        bd = add_backdrop(shot, track_objs)
+        if bd is not None:
+            track_objs.append(bd)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print(f"terrain backdrop failed: {e}", flush=True)
     LIGHTS.clear()
     LIGHTS.update(shot.get("lights") or {})
     SHOT_CARS[:] = shot.get("cars") or []
@@ -4958,8 +5367,13 @@ def build(shot):
                 if not near and not any(base_name(o.name).upper() == "COCKPIT_OUT" for o in subtree):
                     lows = []  # no low-detail copy: keep the detailed one
                 n_low = 0
+                # exterior parts some models hang under the cockpit node (the BMW
+                # M4's rear wing is a child of COCKPIT) stay: they're not interior
+                ext = re.compile(r"wing|spoil|mirror|body|bumper|bonnet|hood|diffus|splitter|canard|fin", re.I)
                 for lo in lows:
                     for o in [lo] + descendants(lo):
+                        if o is not lo and ext.search(base_name(o.name)):
+                            continue
                         o.hide_render = True
                         n_low += 1
                 if n_low:
@@ -5134,7 +5548,10 @@ def build(shot):
     except Exception as e:  # noqa: BLE001
         print(f"car motion jolts failed: {e}", flush=True)
     try:
-        cr = handheld_camera(shot, cl, cr, car_paths)
+        if shot.get("look") == "iphone":
+            cl, cr = phone_camera(shot, cl, cr)
+        else:
+            cr = handheld_camera(shot, cl, cr, car_paths)
     except Exception as e:  # noqa: BLE001
         print(f"handheld camera failed: {e}", flush=True)
     animate(cam, "location", [[v[k] for v in cl] for k in range(3)], frames)
@@ -5157,6 +5574,12 @@ def build(shot):
             add_fan_fence(scene, shot)
         except Exception as e:  # noqa: BLE001
             print(f"catch fence failed: {e}", flush=True)
+    elif shot.get("aperture_frames"):
+        # keyframed aperture (each key's f-stop, blended key to key in the studio)
+        af = [max(0.1, float(x)) for x in shot["aperture_frames"]][:len(frames)]
+        af += [af[-1]] * (len(frames) - len(af))
+        animate(cam_data, "dof.aperture_fstop", [af], frames)
+        print(f"keyframed aperture: f/{min(af):.1f} - f/{max(af):.1f}", flush=True)
     # onboard: camera sits inside a car -> game-like deep focus (cockpit and road sharp)
     inside = 0
     for i in range(0, len(cl), max(1, len(cl) // 20)):
@@ -5200,7 +5623,22 @@ def build(shot):
     aspect = float(shot.get("width", 16)) / max(1.0, float(shot.get("height", 9)))
     ids = [c.get("id") for _, c in CAR_ROOTS]
     tap_car, tap_pt = shot.get("focus_car"), shot.get("focus_point")
-    if tap_car is not None and tap_car in ids and ids.index(tap_car) < len(car_paths):
+    if os.environ.get("LMU_FOCUS_CAR"):
+        tap_car = int(os.environ["LMU_FOCUS_CAR"])
+    _tap_car = next((c for _r, c in CAR_ROOTS if c.get("id") == tap_car), None) if tap_car is not None else None
+    if _tap_car is not None:
+        # keep that car sharp all shot, from its own frames (car_paths isn't
+        # always in CAR_ROOTS order, so the old lookup could pick another car)
+        fr = _tap_car["frames"]
+        last = None
+        focus = []
+        for i in range(len(cl)):
+            f = fr[i] if i < len(fr) else None
+            if f is not None:
+                last = cv(f[:3]) + Vector((0, 0, 0.6))
+            focus.append(max(0.3, (last - cl[i]).length) if last is not None else float(shot.get("focus_distance", 30.0)))
+        print(f"focus: car {tap_car} (from its frames)", flush=True)
+    elif tap_car is not None and tap_car in ids and ids.index(tap_car) < len(car_paths):
         # tapped a car in the studio: keep it sharp all shot
         pth = car_paths[ids.index(tap_car)]
         focus = [max(0.3, ((pth[min(i, len(pth) - 1)] + Vector((0, 0, 0.6))) - cl[i]).length) for i in range(len(cl))]
@@ -5247,8 +5685,8 @@ def build(shot):
             focus.append(cur)
     else:
         focus = [max(0.1, float(shot.get("focus_distance", 30.0)))] * len(cl)
-    if shot.get("look") == "gopro":
-        # action cameras: tiny sensor, wide lens - everything in focus
+    if shot.get("look") in ("gopro", "iphone"):
+        # action cameras / phones: tiny sensor, wide lens - everything in focus
         cam_data.dof.use_dof = False
     if onboard:
         # the dash is ~0.7 m away: no aperture keeps it and the road sharp, and
@@ -5410,6 +5848,9 @@ def build(shot):
         # (single scattering turns a dense cloud grey); only when there is some
         if any(o.type == "VOLUME" and o.name.startswith("fx_smoke") for o in bpy.data.objects):
             cyc.volume_bounces = int(os.environ.get("LMU_DUST_BOUNCES", "2"))
+        # LMU_VOLUME_STEP=k: coarser ray-marching through smoke volumes (k x faster-ish; soft smoke hides it)
+        if os.environ.get("LMU_VOLUME_STEP") and hasattr(cyc, "volume_step_rate"):
+            cyc.volume_step_rate = float(os.environ["LMU_VOLUME_STEP"])
         # the texture cap only applies with Simplify on. Full-size textures
         # by default (the user prefers them and most scenes fit); the cap is
         # used once a scene ran out of GPU memory (oom_restart) or when
@@ -5501,7 +5942,15 @@ def shutter_frames(shot):
     """Motion blur shutter in frames: half a frame for video, or the photo's
     shutter speed (the export picks the frame rate so it spans several frames)."""
     sh = shot.get("shutter_s")
-    return float(sh) * shot["fps"] if sh else 0.5
+    if sh:
+        return float(sh) * shot["fps"]
+    if shot.get("shutter_frac") is not None:
+        # the studio's motion blur slider (share of a frame the shutter is open)
+        return max(0.01, float(shot["shutter_frac"]))
+    if shot.get("look") == "iphone" and float(shot.get("sun_elevation", 30.0)) > 5.0:
+        # a phone in daylight picks a fast shutter: crisp frames, little blur
+        return float(os.environ.get("LMU_PHONE_SHUTTER", "0.12"))
+    return 0.5
 
 
 def photo_motion_steps(scene, shot):

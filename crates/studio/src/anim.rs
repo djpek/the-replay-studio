@@ -472,6 +472,52 @@ pub fn rig_models(
         let wheels = rig.nodes.iter().filter(|n| matches!(n.part, Part::Wheel { .. })).count();
         let fronts = rig.nodes.iter().filter(|n| matches!(n.part, Part::Wheel { front: true })).count();
         info!("rigged car entity {car:?}: {wheels} wheel parts ({fronts} front), {} other", rig.nodes.len() - wheels);
+        // Exterior parts some models hang under the detailed cockpit (the BMW
+        // M4's rear wing is a child of COCKPIT): that cockpit is hidden outside
+        // the onboard view, which hid the wing too. Move them up beside the
+        // cockpit (same place in the car), so they always show with the car.
+        if !rig.cockpit_out.is_empty() {
+            for &ck in &rig.cockpit_in {
+                let Some(up) = parents.get(ck).ok().map(|c| c.parent()) else { continue };
+                let ext: Vec<Entity> = children
+                    .iter_descendants(ck)
+                    .filter(|d| {
+                        names.get(*d).is_ok_and(|n| {
+                            let u = n.as_str().to_uppercase();
+                            ["WING", "SPOIL", "MIRROR", "SPLITTER", "DIFFUS", "CANARD"].iter().any(|k| u.contains(k))
+                        })
+                    })
+                    .collect();
+                for d in ext {
+                    // skip one whose ancestor is already being moved (it goes with it)
+                    let mut tf = transforms.get(d).copied().unwrap_or_default();
+                    let mut p = parents.get(d).ok().map(|c| c.parent());
+                    let mut nested = false;
+                    while let Some(pp) = p {
+                        if pp == ck {
+                            break;
+                        }
+                        if names.get(pp).is_ok_and(|n| {
+                            let u = n.as_str().to_uppercase();
+                            ["WING", "SPOIL", "MIRROR", "SPLITTER", "DIFFUS", "CANARD"].iter().any(|k| u.contains(k))
+                        }) {
+                            nested = true;
+                            break;
+                        }
+                        tf = transforms.get(pp).copied().unwrap_or_default().mul_transform(tf);
+                        p = parents.get(pp).ok().map(|c| c.parent());
+                    }
+                    if nested || p != Some(ck) {
+                        continue;
+                    }
+                    let tf = transforms.get(ck).copied().unwrap_or_default().mul_transform(tf);
+                    if let Ok(n) = names.get(d) {
+                        info!("car {car:?}: {} moved out of the cockpit node (exterior part)", n.as_str());
+                    }
+                    commands.entity(d).insert((ChildOf(up), tf));
+                }
+            }
+        }
         commands.entity(car).insert(rig);
     }
 }

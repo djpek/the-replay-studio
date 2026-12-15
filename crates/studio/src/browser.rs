@@ -179,7 +179,7 @@ pub fn browser_ui(
         egui::Area::new(egui::Id::new("replays_btn"))
             .anchor(egui::Align2::LEFT_TOP, [8.0, 8.0])
             .show(ctx, |ui| {
-                if ui.button("📂 Replays  [O]").clicked() {
+                if ui.button("📂 Replays  [O]").on_hover_text("Open the replay browser: pick an LMU replay to load (O)").clicked() {
                     b.open = !b.open;
                 }
             });
@@ -205,10 +205,10 @@ pub fn browser_ui(
         };
         ui.horizontal(|ui| {
             ui.label("🔍");
-            ui.add(egui::TextEdit::singleline(&mut b.filter).hint_text("track or name").desired_width(220.0));
+            ui.add(egui::TextEdit::singleline(&mut b.filter).hint_text("track or name").desired_width(220.0)).on_hover_text("Filter the replay list by track or driver name");
             for s in [None, Some("Practice"), Some("Qualifying"), Some("Race")] {
                 let label = s.unwrap_or("All");
-                if ui.selectable_label(b.session_filter == s, label).clicked() {
+                if ui.selectable_label(b.session_filter == s, label).on_hover_text("Show only replays from this kind of session").clicked() {
                     b.session_filter = s;
                 }
             }

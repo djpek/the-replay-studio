@@ -355,7 +355,7 @@ pub fn conditions_ui(
         .anchor(egui::Align2::LEFT_TOP, [270.0, 8.0])
         .show(ctx, |ui| {
             let label = format!("🌤 {:02}:{:02} {}", cond.hour as u32, ((cond.hour.fract()) * 60.0) as u32, SKIES[cond.sky]);
-            if ui.button(label).clicked() {
+            if ui.button(label).on_hover_text("Time of day and weather for the viewport and renders: click to open").clicked() {
                 cond.open = !cond.open;
             }
         });
@@ -384,11 +384,11 @@ pub fn conditions_ui(
                     egui::Slider::new(&mut mins, 0..=1439)
                         .custom_formatter(|v, _| format!("{:02}:{:02}", v as i32 / 60, v as i32 % 60))
                         .step_by(5.0),
-                );
+                ).on_hover_text("Time of day when the replay starts (the sun moves on from here)");
                 cond.hour = mins as f32 / 60.0;
                 ui.end_row();
                 ui.label("Time speed");
-                ui.add(egui::Slider::new(&mut cond.time_scale, 0.0..=60.0).step_by(1.0).suffix("×"));
+                ui.add(egui::Slider::new(&mut cond.time_scale, 0.0..=60.0).step_by(1.0).suffix("×")).on_hover_text("How fast the clock runs: 1× = real time, 60× = a minute every second, 0 = frozen");
                 ui.end_row();
                 ui.label("Weather");
                 let mut sky = cond.sky;
@@ -396,7 +396,7 @@ pub fn conditions_ui(
                     for (i, s) in SKIES.iter().enumerate() {
                         ui.selectable_value(&mut sky, i, *s);
                     }
-                });
+                }).response.on_hover_text("Sky and weather preset (clear, cloudy, overcast, rain …)");
                 cond.sky = sky;
                 ui.end_row();
                 ui.label("Sun direction");
@@ -406,7 +406,7 @@ pub fn conditions_ui(
             });
             let t = playback.t - l.replay.start_time;
             ui.label(egui::RichText::new(format!("sun {:.0}° above the horizon now", cond.elevation_deg(t))).small());
-            if ui.button("↺ From the replay / LMU").clicked() {
+            if ui.button("↺ From the replay / LMU").on_hover_text("Reset the time and weather to what the replay's LMU session had").clicked() {
                 let mut c = from_lmu(&l.replay.track, l.replay.start_time);
                 c.open = true;
                 *cond = c;

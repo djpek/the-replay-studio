@@ -390,7 +390,7 @@ pub fn liveries_ui(
                                     for k in team {
                                         ui.selectable_value(&mut pick, k.clone(), k.as_str());
                                     }
-                                });
+                                }).response.on_hover_text("Which livery this driver's car wears in the viewport and renders (Automatic = the one from the replay)");
                             if pick != cur {
                                 if pick.is_empty() {
                                     liv.assign.remove(&d.name);
@@ -419,7 +419,7 @@ pub fn liveries_ui(
                         .show_ui(ui, |ui| {
                             for f in &files {
                                 let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                                if ui.selectable_label(liv.import_path == f.to_string_lossy(), &stem).clicked() {
+                                if ui.selectable_label(liv.import_path == f.to_string_lossy(), &stem).on_hover_text("Use this file for the import").clicked() {
                                     liv.import_path = f.to_string_lossy().to_string();
                                     liv.import_name = stem.trim_start_matches("Template_").replace('_', " ");
                                     if let Some(c) = guess_car(&stem, &all_cars) {
@@ -434,8 +434,8 @@ pub fn liveries_ui(
             }
             ui.horizontal(|ui| {
                 ui.label("File");
-                ui.add(egui::TextEdit::singleline(&mut liv.import_path).desired_width(360.0));
-                if ui.button("Browse…").clicked() {
+                ui.add(egui::TextEdit::singleline(&mut liv.import_path).desired_width(360.0)).on_hover_text("Path of the livery file to import");
+                if ui.button("Browse…").on_hover_text("Choose a livery file").clicked() {
                     if let Ok(o) = std::process::Command::new("zenity")
                         .args(["--file-selection", "--title=Livery file", "--file-filter=Liveries | *.xcf *.XCF *.mas *.MAS *.dds *.DDS *.png *.jpg *.jpeg"])
                         .output()
@@ -477,10 +477,10 @@ pub fn liveries_ui(
                         for c in &cars {
                             ui.selectable_value(&mut car, c.clone(), c);
                         }
-                    });
+                    }).response.on_hover_text("Which car model the imported livery is painted for");
                 liv.import_car = car;
                 ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut liv.import_name).desired_width(140.0));
+                ui.add(egui::TextEdit::singleline(&mut liv.import_name).desired_width(140.0)).on_hover_text("Name for the imported livery (shown in the livery list)");
             });
             let veh = {
                 // the car's player-livery veh (397_..) if it has one, else any
@@ -496,7 +496,7 @@ pub fn liveries_ui(
             let ok = liv.job.is_none()
                 && veh.is_some()
                 && std::path::Path::new(&liv.import_path).is_file();
-            if ui.add_enabled(ok, egui::Button::new("⬇ Import")).clicked() {
+            if ui.add_enabled(ok, egui::Button::new("⬇ Import")).on_hover_text("Import the livery for the chosen car (needs a file and a car)").on_disabled_hover_text("Import the livery for the chosen car (needs a file and a car)").clicked() {
                 let name = if liv.import_name.trim().is_empty() {
                     "custom".to_string()
                 } else {
@@ -531,7 +531,7 @@ pub fn liveries_ui(
                                             for mat in MATERIALS {
                                                 ui.selectable_value(&mut pick, mat.to_string(), mat);
                                             }
-                                        });
+                                        }).response.on_hover_text("Finish for this layer of the livery: gloss paint, matte, metallic, chrome, carbon …");
                                     if pick != cur {
                                         m.materials.insert(r.to_string(), pick);
                                         changed = true;
