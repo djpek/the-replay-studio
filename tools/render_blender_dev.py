@@ -764,6 +764,7 @@ def relayer_ground(objs):
                 for k in ("Red", "Green", "Blue"):
                     L(bright.outputs["Result"], comb.inputs[k])
                 col = mult(cur, comb.outputs["Color"])
+                col = _mow_stripes(nt, col)
                 n_grass += 1
             elif "rock" in bname:
                 col = apply_pbr_detail(nt, bs, col, "marble_rock_01", 4.0, 0.9, 1.0)
@@ -871,6 +872,341 @@ def fill_untextured_props(objs):
         print(f"prop textures that wouldn't load (python3 tools/dds_cache.py): {', '.join(skipped[:12])}", flush=True)
 
 
+def _shot_views(shot, n=80):
+    """Sampled camera frames: positions, forward vectors, horizontal half
+    angle and zoom (vs a 50 deg lens)."""
+    frames = shot.get("camera") or []
+    fr = frames[:: max(1, len(frames) // n)] if frames else []
+    cam = np.array([cv(c[0:3]) for c in fr], dtype=np.float64).reshape(-1, 3)
+    fwd = np.array([tuple(cam_q(c[3:7]) @ Vector((0, 0, -1))) for c in fr], dtype=np.float64).reshape(-1, 3)
+    vfov = np.radians(np.array([c[7] for c in fr], dtype=np.float64))
+    aspect = (shot.get("width") or 16) / max(1, shot.get("height") or 9)
+    half_h = np.arctan(np.tan(vfov / 2) * aspect)
+    zoom = np.tan(np.radians(25.0)) / np.tan(vfov / 2)
+    return cam, fwd, half_h, zoom
+
+
+def _lens_distance(shot, P, margin=1.25):
+    """For each point: its distance as the lens sees it (distance / zoom) in
+    the frame where it looks biggest; points never in view get their plain
+    distance (they still show in reflections and shadows)."""
+    cam, fwd, half_h, zoom = _shot_views(shot)
+    P = np.asarray(P, dtype=np.float64).reshape(-1, 3)
+    if not len(cam):
+        return np.zeros(len(P))
+    d = np.full(len(P), 1e12)
+    plain = np.full(len(P), 1e12)
+    for i in range(len(cam)):
+        v = P - cam[i]
+        dist = np.linalg.norm(v, axis=1)
+        plain = np.minimum(plain, dist)
+        inview = (v @ fwd[i]) / np.maximum(dist, 1e-6) > np.cos(half_h[i] * margin)
+        d = np.minimum(d, np.where(inview, dist / zoom[i], 1e12))
+    return np.where(d < 1e11, d, plain)
+
+
+def _terrain_bvhs(track_objs):
+    """BVH trees of the ground the forest stands on: the game's terrain
+    meshes and the real-terrain backdrop."""
+    from mathutils.bvhtree import BVHTree
+    dg = bpy.context.evaluated_depsgraph_get()
+    out = []
+    for o in list(track_objs) + [bpy.data.objects.get("lmu_backdrop")]:
+        if o is None or o.type != "MESH" or not o.data.polygons:
+            continue
+        names = " ".join(base_name(m.name).upper() for m in o.data.materials if m)
+        if not ("TERRAIN" in names or "GRASS" in names or o.name == "lmu_backdrop" or "lmu_backdrop" in names.lower()):
+            continue
+        try:
+            out.append((o, BVHTree.FromObject(o, dg), o.matrix_world.copy(), o.matrix_world.inverted()))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def _ground_z(bvhs, xy, top=3000.0):
+    """Highest terrain surface under each XY (NaN where none)."""
+    z = np.full(len(xy), np.nan)
+    down = Vector((0, 0, -1))
+    for o, bvh, mw, mi in bvhs:
+        dl = (mi.to_3x3() @ down).normalized()
+        for k, (x, y) in enumerate(xy):
+            org = mi @ Vector((x, y, top))
+            hit = bvh.ray_cast(org, dl, 1e5)
+            if hit[0] is not None:
+                wz = (mw @ hit[0]).z
+                if np.isnan(z[k]) or wz > z[k]:
+                    z[k] = wz
+    return z
+
+
+def _road_distance_sampler():
+    """Function (x, y) -> metres to the nearest road for the current track
+    (tools/road_distance.py), or None."""
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "terrain", CUR_TRACK[0] + "_roaddist")
+    if not CUR_TRACK[0] or not os.path.exists(base + ".png"):
+        return None
+    info = json.load(open(base + ".json"))
+    im = bpy.data.images.load(base + ".png", check_existing=True)
+    im.colorspace_settings.name = "Non-Color"
+    w, h = im.size
+    px = np.empty(w * h * im.channels, dtype=np.float32)
+    im.pixels.foreach_get(px)
+    R = px.reshape(h, w, im.channels)[:, :, 0] * (65535.0 / info["scale"])   # row 0 = image bottom
+
+    def f(x, y):
+        c = ((np.asarray(x) - info["x0"]) / info["cell"]).astype(int)
+        r = (h - 1 - (np.asarray(y) - info["y0"]) / info["cell"]).astype(int)
+        ok = (c >= 0) & (r >= 0) & (c < w) & (r < h)
+        out = np.full(len(c), 1e4, dtype=np.float32)
+        out[ok] = R[r[ok], c[ok]]
+        return out
+    return f
+
+
+def _forest_mask(shot):
+    f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "terrain",
+                     f"{shot.get('track_name') or ''}_forest.npz")
+    if not os.path.exists(f):
+        return None
+    d = np.load(f)
+    return d["mask"], d["origin"]
+
+
+def _forest_fill_points(shot, track_objs, vinfo, con, leafy):
+    """Trees through the mapped woods the camera can see, past the track
+    model's own tree line out to LMU_FOREST_FAR_M (4 km)."""
+    if os.environ.get("LMU_FOREST_FILL") == "0":
+        return [], [], [], []
+    fm = _forest_mask(shot)
+    if fm is None:
+        return [], [], [], []
+    mask, (x0, y0, cell) = fm
+    far = float(os.environ.get("LMU_FOREST_FAR_M", "4000"))
+    per_ha = float(os.environ.get("LMU_FOREST_TREES_HA", "380"))
+    cap = int(float(os.environ.get("LMU_FOREST_MAX", "250000")))
+    iy, ix = np.nonzero(mask)
+    X = x0 + (ix + 0.5) * cell
+    Y = y0 + (iy + 0.5) * cell
+    kind = mask[iy, ix]
+    cam, fwd, half_h, zoom = _shot_views(shot)
+    if not len(cam):
+        return [], [], [], []
+    # cells some frame looks at, within range (and not right on top of the camera)
+    vis = np.zeros(len(X), dtype=bool)
+    deff = np.full(len(X), 1e12)
+    C = np.c_[X, Y, np.zeros(len(X))]
+    for i in range(len(cam)):
+        v = C - cam[i]
+        v[:, 2] = 0
+        dist = np.linalg.norm(v, axis=1)
+        f2 = fwd[i].copy()
+        f2[2] = 0
+        f2 /= max(1e-6, np.linalg.norm(f2))
+        inview = ((v @ f2) / np.maximum(dist, 1e-6) > np.cos(half_h[i] * 1.4)) & (dist > 60) & (dist < far)
+        vis |= inview
+        deff = np.minimum(deff, np.where(inview, dist / zoom[i], 1e12))
+    X, Y, kind, deff = X[vis], Y[vis], kind[vis], deff[vis]
+    if not len(X):
+        return [], [], [], []
+    rng = np.random.default_rng(11)
+    # trees per cell; far away fewer but the canopy still closes (bigger crowns)
+    lam = per_ha * (cell * cell / 1e4) * np.clip(1.6 - deff / 600.0, 0.35, 1.0)
+    n = rng.poisson(lam)
+    ti = np.repeat(np.arange(len(X)), n)
+    if len(ti) > cap:
+        ti = rng.choice(ti, cap, replace=False)
+    px = X[ti] + rng.uniform(-cell / 2, cell / 2, len(ti))
+    py = Y[ti] + rng.uniform(-cell / 2, cell / 2, len(ti))
+    k = kind[ti]
+    z = _ground_z(_terrain_bvhs(track_objs), np.c_[px, py])
+    ok = ~np.isnan(z)
+    px, py, z, k, de = px[ok], py[ok], z[ok], k[ok], deff[ti][ok]
+    pts, vs, ss, rs = [], [], [], []
+    for x, y, zz, kk, dd in zip(px, py, z, k, de):
+        if kk == 1:
+            pool = con
+        elif kk == 2:
+            pool = leafy
+        else:
+            pool = con if rng.random() < 0.55 else leafy
+        v = pool[rng.integers(len(pool))]
+        hgt = rng.uniform(18, 30) if v in con else rng.uniform(15, 24)
+        # past ~600 m (as the lens sees it) crowns a bit bigger, so the canopy closes
+        hgt *= 1.0 + min(0.35, dd / 2000.0)
+        pts.append((x, y, zz - 0.3))
+        vs.append(v)
+        ss.append(hgt / vinfo[v][2])
+        rs.append(float(rng.uniform(0, 2 * math.pi)))
+    return np.array(pts), vs, ss, rs
+
+
+def add_ferns(shot, track_objs):
+    """Ferns (Poly Haven fern_02) on the forest floor only, never on the
+    trackside grass: inside the mapped woods (which keep 30 m clear of every
+    road), where the lens is close enough to show them. LMU_FERNS=0 off."""
+    if os.environ.get("LMU_FERNS") == "0":
+        return None
+    blend = os.path.join(USER_PBR, "fern_02", "fern_02_4k.blend")
+    fm = _forest_mask(shot)
+    if fm is None or not os.path.exists(blend):
+        return None
+    mask, (x0, y0, cell) = fm
+    reach_eff = float(os.environ.get("LMU_FERN_RADIUS", "40"))
+    cam, fwd, half_h, zoom = _shot_views(shot)
+    if not len(cam):
+        return None
+    iy, ix = np.nonzero(mask)
+    X = x0 + (ix + 0.5) * cell
+    Y = y0 + (iy + 0.5) * cell
+    deff = _lens_distance(shot, np.c_[X, Y, np.full(len(X), cam[:, 2].mean() - 30)], margin=1.4)
+    sel = deff < reach_eff
+    X, Y, deff = X[sel], Y[sel], deff[sel]
+    if not len(X):
+        return None
+    rng = np.random.default_rng(5)
+    lam = float(os.environ.get("LMU_FERN_DENSITY", "0.5")) * cell * cell * np.clip(1.2 - deff / reach_eff, 0.2, 1.0)
+    n = rng.poisson(lam)
+    ti = np.repeat(np.arange(len(X)), n)[:400000]
+    px = X[ti] + rng.uniform(-cell / 2, cell / 2, len(ti))
+    py = Y[ti] + rng.uniform(-cell / 2, cell / 2, len(ti))
+    z = _ground_z(_terrain_bvhs(track_objs), np.c_[px, py])
+    ok = ~np.isnan(z)
+    if not ok.any():
+        return None
+    P = np.c_[px[ok], py[ok], z[ok]]
+    with bpy.data.libraries.load(blend) as (src, dst):
+        dst.objects = [nm for nm in src.objects if nm.startswith("fern_02_")]
+    lib = [o for o in dst.objects if o is not None and o.type == "MESH"]
+    sb = os.path.join(USER_PBR, "searsia_lucida", "searsia_lucida_4k.blend")
+    if os.path.exists(sb):
+        with bpy.data.libraries.load(sb) as (src, dst3):
+            dst3.objects = [nm for nm in src.objects if nm.startswith("searsia_lucida_") and nm.endswith("_LOD1")]
+        lib += [o for o in dst3.objects if o is not None and o.type == "MESH"]
+    lib = sorted(lib, key=lambda o: o.name)
+    col = bpy.data.collections.new("lmu_fern_lib")
+    bpy.context.scene.collection.children.link(col)
+    for o in lib:
+        o.location = (0, 0, 0)
+        col.objects.link(o)
+    col.hide_render = True
+    col.hide_viewport = True
+    cnt = len(P)
+    me = bpy.data.meshes.new("lmu_ferns")
+    me.vertices.add(cnt)
+    me.vertices.foreach_set("co", P.astype(np.float32).ravel())
+    ferns_i = [k for k, o in enumerate(lib) if o.name.startswith("fern")]
+    shrub_i = [k for k, o in enumerate(lib) if o.name.startswith("searsia")] or ferns_i
+    pick = np.where(rng.random(cnt) < 0.18, rng.choice(shrub_i, cnt), rng.choice(ferns_i, cnt)).astype(np.int32)
+    for nm, vals, typ in (("f_idx", pick, "INT"),
+                          ("f_scale", rng.uniform(0.9, 1.8, cnt).astype(np.float32), "FLOAT"),
+                          ("f_yaw", rng.uniform(0, 2 * math.pi, cnt).astype(np.float32), "FLOAT")):
+        at = me.attributes.new(nm, typ, "POINT")
+        at.data.foreach_set("value", vals)
+    ob = bpy.data.objects.new("lmu_ferns", me)
+    bpy.context.scene.collection.objects.link(ob)
+    ng = bpy.data.node_groups.new("lmu_fern_scatter", "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    N, L = ng.nodes.new, ng.links.new
+    gi, go = N("NodeGroupInput"), N("NodeGroupOutput")
+    m2p = N("GeometryNodeMeshToPoints")
+    L(gi.outputs["Geometry"], m2p.inputs["Mesh"])
+    ci = N("GeometryNodeCollectionInfo")
+    ci.inputs["Collection"].default_value = col
+    ci.inputs["Separate Children"].default_value = True
+    ci.inputs["Reset Children"].default_value = True
+    iop = N("GeometryNodeInstanceOnPoints")
+    L(m2p.outputs["Points"], iop.inputs["Points"])
+    L(ci.outputs[0], iop.inputs["Instance"])
+    iop.inputs["Pick Instance"].default_value = True
+
+    def attr(name, typ):
+        a_ = N("GeometryNodeInputNamedAttribute")
+        a_.data_type = typ
+        a_.inputs["Name"].default_value = name
+        return [x for x in a_.outputs if x.enabled and x.name == "Attribute"][0]
+    L(attr("f_idx", "INT"), iop.inputs["Instance Index"])
+    L(attr("f_scale", "FLOAT"), iop.inputs["Scale"])
+    cmb = N("ShaderNodeCombineXYZ")
+    L(attr("f_yaw", "FLOAT"), cmb.inputs["Z"])
+    L(cmb.outputs[0], iop.inputs["Rotation"])
+    L(iop.outputs["Instances"], go.inputs["Geometry"])
+    ob.modifiers.new("ferns", "NODES").node_group = ng
+    print(f"ferns: {cnt} on the forest floor (none on trackside grass)", flush=True)
+    return ob
+
+
+CUR_TRACK = [""]
+
+
+def _mow_stripes(nt, col):
+    """Mowing stripes on trackside grass: bands parallel to the track (from
+    the distance-to-road map, tools/road_distance.py), slightly darker every
+    other pass, fading out ~40 m from the track. Returns the colour socket."""
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "terrain", CUR_TRACK[0] + "_roaddist")
+    if not CUR_TRACK[0] or not os.path.exists(base + ".png") or os.environ.get("LMU_MOW_STRIPES") == "0":
+        return col
+    info = json.load(open(base + ".json"))
+    W, H = info["nx"] * info["cell"], info["ny"] * info["cell"]
+    N, L = nt.nodes.new, nt.links.new
+    g = N("ShaderNodeNewGeometry")
+    sub = N("ShaderNodeVectorMath")
+    sub.operation = "SUBTRACT"
+    L(g.outputs["Position"], sub.inputs[0])
+    sub.inputs[1].default_value = (info["x0"], info["y0"] + H, 0.0)
+    mul = N("ShaderNodeVectorMath")
+    mul.operation = "MULTIPLY"
+    L(sub.outputs[0], mul.inputs[0])
+    mul.inputs[1].default_value = (1.0 / W, -1.0 / H, 0.0)
+    t = N("ShaderNodeTexImage")
+    t.image = bpy.data.images.load(base + ".png", check_existing=True)
+    t.image.colorspace_settings.name = "Non-Color"
+    t.interpolation = "Linear"
+    t.extension = "EXTEND"
+    L(mul.outputs[0], t.inputs["Vector"])
+    dm = N("ShaderNodeMath")
+    dm.operation = "MULTIPLY"
+    L(t.outputs["Color"], dm.inputs[0])
+    dm.inputs[1].default_value = 65535.0 / info["scale"]          # metres from the road
+    width = float(os.environ.get("LMU_MOW_WIDTH_M", "4.5"))
+    sn = N("ShaderNodeMath")
+    sn.operation = "SINE"
+    sc = N("ShaderNodeMath")
+    sc.operation = "MULTIPLY"
+    L(dm.outputs[0], sc.inputs[0])
+    sc.inputs[1].default_value = math.pi / width
+    L(sc.outputs[0], sn.inputs[0])
+    band = N("ShaderNodeMapRange")
+    L(sn.outputs[0], band.inputs["Value"])
+    band.inputs["From Min"].default_value = -0.25
+    band.inputs["From Max"].default_value = 0.25
+    fade = N("ShaderNodeMapRange")
+    L(dm.outputs[0], fade.inputs["Value"])
+    fade.inputs["From Min"].default_value = 30.0
+    fade.inputs["From Max"].default_value = 45.0
+    fade.inputs["To Min"].default_value = 1.0
+    fade.inputs["To Max"].default_value = 0.0
+    m1 = N("ShaderNodeMath")
+    m1.operation = "MULTIPLY"
+    L(band.outputs["Result"], m1.inputs[0])
+    L(fade.outputs["Result"], m1.inputs[1])
+    dark = N("ShaderNodeMapRange")
+    L(m1.outputs[0], dark.inputs["Value"])
+    dark.inputs["To Min"].default_value = 1.0
+    dark.inputs["To Max"].default_value = 1.0 - float(os.environ.get("LMU_MOW_DARK", "0.17"))
+    comb = N("ShaderNodeCombineColor")
+    for k in ("Red", "Green", "Blue"):
+        L(dark.outputs["Result"], comb.inputs[k])
+    mx = N("ShaderNodeMix")
+    mx.data_type = "RGBA"
+    mx.blend_type = "MULTIPLY"
+    mx.inputs["Factor"].default_value = 1.0
+    L(col, mx.inputs[6])
+    L(comb.outputs["Color"], mx.inputs[7])
+    return mx.outputs[2]
+
+
 USER_PBR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "pbr", "user")
 
 
@@ -930,10 +1266,27 @@ def add_grass_clumps(shot, track_objs):
             c.name = "zdry_" + o.name
             col.objects.link(c)
         names = sorted(o.name for o in col.objects)
+    # wildflowers (Poly Haven flower_*): patches in the unmown rough grass
+    flower_names = []
+    for fl in ("flower_empodium", "flower_heliophila", "flower_stinkkruid"):
+        fb = os.path.join(USER_PBR, fl, f"{fl}_4k.blend")
+        if not os.path.exists(fb):
+            continue
+        with bpy.data.libraries.load(fb) as (src, dst2):
+            want = [n for n in src.objects if n.startswith(fl) and n.endswith(("_LOD1",))]
+            dst2.objects = want
+        for o in dst2.objects:
+            if o is not None and o.type == "MESH":
+                o.location = (0, 0, 0)
+                col.objects.link(o)
+                flower_names.append(o.name)
+    names = sorted(o.name for o in col.objects)
     col.hide_render = True
     col.hide_viewport = True
     idx = {n: k for k, n in enumerate(names)}
-    kinds = sorted({n.split("_LOD")[0].replace("zdry_", "") for n in names})
+    flower_idx = np.array([idx[n] for n in flower_names], dtype=np.int32)
+    rd = _road_distance_sampler()
+    kinds = sorted({n.split("_LOD")[0].replace("zdry_", "") for n in names if n.startswith(("grass_", "zdry_"))})
     weight = {k: (3.0 if "_large_" in k else 2.5 if "_mid_" in k else 1.5 if "_small_" in k else 1.0 if "_tall_" in k else 0.6) for k in kinds}
     wk = np.array([weight[k] for k in kinds])
     wk /= wk.sum()
@@ -1002,8 +1355,16 @@ def add_grass_clumps(shot, track_objs):
         lod = np.where(dist < 12, 0, np.where(dist < 28, 1, 2))
         kind = rng.choice(len(kinds), tot, p=wk)
         dryc = rng.random(tot) < (0.08 if dry is not None else 0.0)
-        I_all.append(np.array([idx.get(("zdry_" if dr else "") + f"{kinds[k]}_LOD{l}", idx.get(f"{kinds[k]}_LOD{l}", 0))
-                               for k, l, dr in zip(kind, lod, dryc)], dtype=np.int32))
+        ii = np.array([idx.get(("zdry_" if dr else "") + f"{kinds[k]}_LOD{l}", idx.get(f"{kinds[k]}_LOD{l}", 0))
+                       for k, l, dr in zip(kind, lod, dryc)], dtype=np.int32)
+        if len(flower_idx) and rd is not None:
+            # flowers only in the rough, away from the mown verges, in patches
+            far_road = rd(p[:, 0], p[:, 1]) > float(os.environ.get("LMU_FLOWER_ROAD_M", "25"))
+            patch = (np.sin(p[:, 0] * 0.13 + 1.7) * np.sin(p[:, 1] * 0.11 + 0.3)
+                     + np.sin(p[:, 0] * 0.051 - p[:, 1] * 0.067)) > 0.9
+            fl = far_road & patch & (rng.random(tot) < float(os.environ.get("LMU_FLOWER_SHARE", "0.18")))
+            ii[fl] = flower_idx[rng.integers(0, len(flower_idx), int(fl.sum()))]
+        I_all.append(ii)
         # further away: fewer but bigger clumps so the cover stays even
         S_all.append((rng.uniform(1.0, 1.6, tot) * (1.0 + dist / R * 0.8)).astype(np.float32))
         Y_all.append(rng.uniform(0, 2 * math.pi, tot).astype(np.float32))
@@ -1399,18 +1760,29 @@ def replace_trees(shot, track_objs):
         V_all = [vn[t[3]] for t in keep]
         S_all = [t[4] for t in keep]
         R_all = [t[5] for t in keep]
+    # forests on the hills: OpenStreetMap's woods (tools/forest_mask.py)
+    # filled with trees standing on the terrain, so the slopes read as wooded
+    # instead of a wall of tree cards with bare hills behind
+    n_fill = 0
+    try:
+        fp, fv, fs, fr = _forest_fill_points(shot, track_objs, vinfo, con, leafy)
+        if len(fp):
+            P_all = list(P_all) + [tuple(x) for x in fp]
+            V_all = list(V_all) + fv
+            S_all = list(S_all) + fs
+            R_all = list(R_all) + fr
+            n_fill = len(fp)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print(f"forest fill failed: {e}", flush=True)
     if not P_all:
         bpy.data.collections.remove(col)
         return None
-    P = np.array(P_all)
-    if len(cam):
-        d = np.full(len(P), 1e9)
-        for i in range(0, len(cam), 32):
-            dd = np.linalg.norm(P[:, None, :] - cam[None, i:i + 32, :], axis=2).min(1)
-            d = np.minimum(d, dd)
-    else:
-        d = np.zeros(len(P))
-    lod = np.where(d < near_m, 0, np.where(d < card_m, 1, 2))
+    P = np.array(P_all, dtype=np.float64)
+    # level of detail by how big the tree looks through the lens (zoom-aware)
+    d = _lens_distance(shot, P)
+    lod = np.where(d < near_m * 0.25, 0, np.where(d < near_m * 0.6, 1, 2))
     idx = np.array([slot.get((v, int(l)), slot.get((v, 1), slot.get((v, 0)))) for v, l in zip(V_all, lod)], dtype=np.int32)
     me = bpy.data.meshes.new("lmu_trees")
     me.vertices.add(len(P))
@@ -1455,7 +1827,8 @@ def replace_trees(shot, track_objs):
     if sorted(names) != names:
         print("tree library order differs from name order; instance picks may be off", flush=True)
     print(f"trees: {cards} billboard cards -> {len(P)} scanned trees "
-          f"(LOD0 {int((lod == 0).sum())}, LOD1 {int((lod == 1).sum())}, cards {int((lod == 2).sum())})", flush=True)
+          f"(LOD0 {int((lod == 0).sum())}, LOD1 {int((lod == 1).sum())}, cards {int((lod == 2).sum())}); "
+          f"{n_fill} of them filling the woods on the hills", flush=True)
     return ob
 
 
@@ -6104,6 +6477,7 @@ def build(shot):
 
     # Track.
     say("STAGE", "loading track")
+    CUR_TRACK[0] = shot.get("track_name") or ""
     tr = shot["track"]
     objs = []
     if tr.get("model"):
@@ -6168,6 +6542,9 @@ def build(shot):
         gr_obj = add_grass_clumps(shot, track_objs)
         if gr_obj is not None:
             track_objs.append(gr_obj)
+        fe_obj = add_ferns(shot, track_objs)
+        if fe_obj is not None:
+            track_objs.append(fe_obj)
     except Exception as e:  # noqa: BLE001
         import traceback
         traceback.print_exc()
