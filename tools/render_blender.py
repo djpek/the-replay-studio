@@ -1293,6 +1293,9 @@ def add_ferns(shot, track_objs):
         P = P[rd(P[:, 0], P[:, 1]) > float(os.environ.get("LMU_MOW_M", "35")) + 5.0]
         if not len(P):
             return None
+    P = P[~_covered_points(P, [o for o in track_objs if o.type == "MESH"])]
+    if not len(P):
+        return None
     with bpy.data.libraries.load(blend) as (src, dst):
         dst.objects = [nm for nm in src.objects if nm.startswith("fern_02_")]
     lib = [o for o in dst.objects if o is not None and o.type == "MESH"]
@@ -1472,6 +1475,47 @@ def _is_real_grass(name):
     not astroturf, synthetic pitch, gravel mixes or building trims."""
     u = name.upper()
     return "GRASS" in u and not _FAKE_GRASS.search(u)
+
+
+def _covered_points(P, track_objs, up=4.0):
+    """True where something solid of the track model (rocks, walls, kerbs, buildings)
+    is right above a point, i.e. the point sits under / inside it."""
+    from mathutils.bvhtree import BVHTree
+    P = np.asarray(P, dtype=np.float64)
+    out = np.zeros(len(P), dtype=bool)
+    if not len(P):
+        return out
+    lo, hi = P.min(0) - 1.0, P.max(0) + up + 1.0
+    dg = bpy.context.evaluated_depsgraph_get()
+    upv = Vector((0, 0, 1))
+    for o in track_objs:
+        if o.type != "MESH" or not o.data.polygons or o.name.startswith("lmu_"):
+            continue
+        names = " ".join(base_name(m.name).upper() for m in o.data.materials if m)
+        if re.search(r"FOLIAGE|TREE|BUSH|HEDGE|SKY|CLOUD|DECAL|SHADOW", names):
+            continue
+        bb = np.array([tuple(o.matrix_world @ Vector(c)) for c in o.bound_box])
+        blo, bhi = bb.min(0), bb.max(0)
+        if (bhi < lo).any() or (blo > hi).any() or (bhi - blo)[:2].max() > 3000:
+            continue
+        sel = np.nonzero(~out & (P[:, 0] >= blo[0]) & (P[:, 0] <= bhi[0]) & (P[:, 1] >= blo[1])
+                         & (P[:, 1] <= bhi[1]) & (P[:, 2] <= bhi[2]) & (P[:, 2] + up >= blo[2]))[0]
+        if not len(sel):
+            continue
+        try:
+            bvh = BVHTree.FromObject(o, dg)
+        except Exception:  # noqa: BLE001
+            continue
+        mi = o.matrix_world.inverted()
+        d_loc = (mi.to_3x3() @ upv)
+        scale = d_loc.length
+        d_loc.normalize()
+        for k in sel:
+            org = mi @ Vector((P[k, 0], P[k, 1], P[k, 2] + 0.03))
+            hit = bvh.ray_cast(org, d_loc, up * scale)
+            if hit[0] is not None:
+                out[k] = True
+    return out
 
 
 def add_grass_clumps(shot, track_objs):
@@ -1655,6 +1699,13 @@ def add_grass_clumps(shot, track_objs):
     S = np.concatenate(S_all)[:cap]
     Y = np.concatenate(Y_all)[:cap]
     H = np.concatenate(H_all)[:cap]
+    # no grass growing up through rocks, walls or kerbs that sit on the grass mesh
+    if os.environ.get("LMU_GRASS_CLIP_CHECK", "1") != "0":
+        cov = _covered_points(P, [o for o in track_objs if o.type == "MESH"])
+        if cov.any():
+            keep = ~cov
+            P, I, S, Y, H = P[keep], I[keep], S[keep], Y[keep], H[keep]
+        print(f"grass: {int(cov.sum())} clumps dropped under rocks / walls", flush=True)
     me = bpy.data.meshes.new("lmu_grass")
     me.vertices.add(len(P))
     me.vertices.foreach_set("co", P.astype(np.float32).ravel())
@@ -2101,7 +2152,7 @@ def replace_trees(shot, track_objs):
     # level of detail by how big the tree looks through the lens (zoom-aware)
     d = _lens_distance(shot, P)
     # 3D (light version) out to LMU_TREE_3D_M as the lens sees it; flat cards only past that
-    lod = np.where(d < near_m * 0.25, 0, np.where(d < float(os.environ.get("LMU_TREE_3D_M", "450")), 1, 2))
+    lod = np.where(d < near_m * 0.25, 0, np.where(d < float(os.environ.get("LMU_TREE_3D_M", "1200")), 1, 2))
     idx = np.array([slot.get((v, int(l)), slot.get((v, 1), slot.get((v, 0)))) for v, l in zip(V_all, lod)], dtype=np.int32)
     me = bpy.data.meshes.new("lmu_trees")
     me.vertices.add(len(P))
