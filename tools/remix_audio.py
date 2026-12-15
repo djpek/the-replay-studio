@@ -33,6 +33,7 @@ ENV = {
     "focus_max_m": "LMU_AUDIO_FOCUS_M",
     "mic": "LMU_MIC",
     "wind": "LMU_WIND",
+    "wind_level": "LMU_WIND_LEVEL",
 }
 
 

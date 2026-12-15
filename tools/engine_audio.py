@@ -150,7 +150,7 @@ def engine_loops(node, out, gate=None):
                     if nm(e).startswith("rumble"):
                         # the game mixes its rumble samples quietly (under the
                         # in-game engine); on video they were close to silent
-                        kg = float(os.environ.get("LMU_KERB_GAIN", "3.0"))
+                        kg = float(os.environ.get("LMU_KERB_GAIN", "2.0"))
                         engine_loops(e, out, g + [{"key": "kerb", "value": [[0, 0, 0], [1, kg, 0]]}])
                 return
             engine_loops(evs, out, g)
@@ -1131,29 +1131,32 @@ def main():
             rng_s = np.random.default_rng(int(car.get("id", 0) or 0) + 77)
             tt = np.arange(n) / SR
             # LMU_SQUEAL_HZ: middle pitch (650; ~1 kHz+ starts to sound like brake squeal)
-            hz = float(os.environ.get("LMU_SQUEAL_HZ", "650"))
+            hz = float(os.environ.get("LMU_SQUEAL_HZ", "900"))
             f0 = float(rng_s.uniform(hz * 0.85, hz * 1.15))
             knots = np.arange(0, tt[-1] + 0.4, 0.4)
             drift = np.interp(tt, knots, rng_s.normal(0, 1, len(knots)))
             drift = np.convolve(drift, np.ones(9600) / 9600, mode="same") * 0.05
-            fr = f0 * (1 + drift + 0.08 * np.clip(slip / 15, 0, 1))
+            # a spinning car's squeal climbs as it slows (the 650S spin clip: 1.0 -> 1.15 kHz)
+            slow = np.clip((45.0 - spd) / 35.0, 0, 1) * (slip > 0.3)
+            slow = np.convolve(slow, np.ones(9600) / 9600, mode="same")
+            fr = f0 * (1 + drift + 0.18 * slow)
             ph = 2 * np.pi * np.cumsum(fr) / SR
-            lp = _b2(2, 90, "low", fs=SR, output="sos")      # ~180 Hz wide: scrubby, not a whistle
+            lp = _b2(2, 110, "low", fs=SR, output="sos")     # ~200 Hz wide bands like the clips: scrubby, not a whistle
             sq = np.zeros(n)
-            for k, g in ((1, 1.0), (2, 0.35), (3, 0.12)):
+            for k, g in ((1, 1.0), (2, 0.65), (3, 0.3)):
                 a_ = _s2(lp, rng_s.normal(0, 1, n))
                 b_ = _s2(lp, rng_s.normal(0, 1, n))
                 nrm = float(np.sqrt(np.mean(a_ ** 2 + b_ ** 2)) + 1e-9)
                 # narrow noise band round the partial + a little of the pure tone
-                sq += g * ((a_ * np.cos(k * ph) + b_ * np.sin(k * ph)) / nrm + 0.15 * np.sin(k * ph))
+                sq += g * (a_ * np.cos(k * ph) + b_ * np.sin(k * ph)) / nrm
             sq /= float(np.sqrt(np.mean(sq ** 2)) + 1e-9)
             lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9)
-            mono = mono + (sq * amt * lvl * 0.9 * sq_k).astype(np.float32)
+            mono = mono + (sq * amt * lvl * 2.2 * sq_k).astype(np.float32)
             print(f"  car {car.get('id', '?')}: squeal {100 * (amt > 0.1).mean():.0f}% of the time", flush=True)
         # kerb rumble: banks without kerb samples get it all from here
         has_rmbl = any(any(isinstance(gg, dict) and gg.get("key") == "kerb" for gg in (lp[1] or [])) for lp in loops) \
             if isinstance(loops, list) else False
-        k_lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_KERB_SYNTH", "1.8")) * (0.4 if has_rmbl else 1.0)
+        k_lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_KERB_SYNTH", "0.8")) * (0.4 if has_rmbl else 1.0)
         mono = mono + kerb_rumble(spd, kerb_f_emit, k_lvl, n, seed=int(car.get("id", 0)) + 3)
         # Doppler pitch: resample the mono signal along emitted time
         src = t_emit * SR
@@ -1200,6 +1203,8 @@ def main():
         mix = onboard_mic(mix, spd_mic, cockpit=cockpit_bank)
         print("  onboard mic colouring")
     level = float(shot.get("wind_noise", 0.0) or 0.0)
+    if os.environ.get("LMU_WIND_LEVEL"):           # Sound tab: scales the shot's wind
+        level *= float(os.environ["LMU_WIND_LEVEL"])
     if level > 0:
         ref = float(np.sqrt(np.mean(mix ** 2))) or 0.05
         if os.environ.get("LMU_WIND", "gopro") == "old":
@@ -1209,9 +1214,13 @@ def main():
             # the camera's automatic gain pulls everything down on big gusts
             mix = mix * (1.0 / (1.0 + 0.6 * level * duck))[:, None] + wind
         print(f"  wind noise x{level:.2f}")
-    peak = np.abs(mix).max()
-    if peak > 0:
-        mix = mix / peak * 0.89
+    # loudness: scale by a near-peak level (not the single loudest sample: one
+    # kerb hit or crash used to pull the whole video ~8 dB down) and round off
+    # the few peaks above it with a soft limiter
+    ref = float(np.percentile(np.abs(mix), 99.9))
+    if ref > 0:
+        mix = mix / ref * 0.7
+        mix = (np.tanh(mix / 0.89) * 0.89).astype(np.float32)
     w = wave.open(out_path, "wb")
     w.setnchannels(2)
     w.setsampwidth(2)
