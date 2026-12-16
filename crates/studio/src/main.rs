@@ -2988,7 +2988,7 @@ fn path_panel(
             }
         });
         ui.horizontal(|ui| {
-            ui.label("FOV");
+            ui.label("FOV").on_hover_text("Field of view of the camera on screen (lower = more zoomed in)");
             let mut fov = if cam.fov > 1.0 { cam.fov } else { 50.0 };
             if ui.add(egui::Slider::new(&mut fov, 5.0..=100.0).suffix("°")).on_hover_text("Field of view of the camera on screen (lower = more zoomed in)").changed() {
                 cam.fov = fov;
@@ -3074,7 +3074,7 @@ fn path_panel(
         }
         if let Some(i) = cam_path.selected.filter(|&i| i < cam_path.keys.len()) {
             ui.horizontal(|ui| {
-                ui.label("Selected FOV");
+                ui.label("Selected FOV").on_hover_text("Field of view of the selected keyframe (lower = more zoomed in)");
                 let mut fov = cam_path.keys[i].fov;
                 if ui.add(egui::Slider::new(&mut fov, 5.0..=100.0).suffix("°")).on_hover_text("Field of view of the selected keyframe (lower = more zoomed in)").changed() {
                     cam_path.keys[i].fov = fov;
@@ -3086,7 +3086,7 @@ fn path_panel(
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Move to next key");
+                ui.label("Move to next key").on_hover_text("How the camera travels from this keyframe to the next (Hold = stay put, then cut)");
                 let mut e = cam_path.keys[i].ease;
                 egui::ComboBox::from_id_salt("ease_sel").selected_text(e.label()).show_ui(ui, |ui| {
                     for x in path::Ease::ALL {
@@ -3184,7 +3184,7 @@ fn path_panel(
         }
         if settings.tab == 0 {
         egui::Grid::new("export_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-            ui.label("Resolution");
+            ui.label("Resolution").on_hover_text("Video size (the portrait and square ones are for phones and social media)");
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("res")
                     .selected_text(format!("{}×{}", settings.width, settings.height))
@@ -3201,20 +3201,20 @@ fn path_panel(
                 ui.add(egui::DragValue::new(&mut settings.height).range(64..=4320).speed(8)).on_hover_text("custom height");
             });
             ui.end_row();
-            ui.label("Frame rate");
+            ui.label("Frame rate").on_hover_text("Frames per second of the video");
             ui.horizontal(|ui| {
                 for f in [24, 30, 60] {
                     ui.selectable_value(&mut settings.fps, f, format!("{f}")).on_hover_text("Frames per second of the video");
                 }
             });
             ui.end_row();
-            ui.label("Renderer");
+            ui.label("Renderer").on_hover_text("EEVEE: fast, real-time style, less realistic light. Cycles: path-traced, realistic light, reflections and smoke; much slower");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut settings.engine, export::Engine::Eevee, "EEVEE (fast)").on_hover_text("EEVEE: fast, real-time style renderer; less realistic light");
                 ui.selectable_value(&mut settings.engine, export::Engine::Cycles, "Cycles (best)").on_hover_text("Cycles: path-traced, realistic light, reflections and smoke; much slower");
             });
             ui.end_row();
-            ui.label("Samples");
+            ui.label("Samples").on_hover_text("How many samples each pixel gets: more = smoother and less noise, but slower");
             match settings.engine {
                 export::Engine::Eevee => ui.add(egui::Slider::new(&mut settings.eevee_samples, 4..=512).logarithmic(true)).on_hover_text("EEVEE samples per frame: more = smoother edges and soft shadows, slower"),
                 export::Engine::Cycles => ui.add(egui::Slider::new(&mut settings.cycles_samples, 8..=2048).logarithmic(true)).on_hover_text("Cycles samples per pixel: more = less noise, slower. With the denoiser 32–64 is usually enough"),
@@ -3236,7 +3236,8 @@ fn path_panel(
             });
             ui.end_row();
             if settings.look == 4 {
-                ui.label("Phone shake");
+                ui.label("Phone shake").on_hover_text("hand-held sway of the iPhone look: 0 = steady, 1 = as measured \
+                                    from a real iPhone held at a fence. Shows live in the viewport.");
                 ui.add(egui::Slider::new(&mut settings.phone_shake, 0.0..=2.0).step_by(0.05))
                     .on_hover_text("hand-held sway of the iPhone look: 0 = steady, 1 = as measured \
                                     from a real iPhone held at a fence. Shows live in the viewport.");
@@ -3251,11 +3252,13 @@ fn path_panel(
                 ui.end_row();
             }
             if settings.engine == export::Engine::Cycles {
-                ui.label("Denoiser");
+                ui.label("Denoiser").on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
                 ui.checkbox(&mut settings.denoise, "OpenImageDenoise (GPU)").on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
                 ui.end_row();
             }
-            ui.label("Motion blur");
+            ui.label("Motion blur").on_hover_text("How much moving cars and spinning wheels blur: how long the shutter stays open each frame. \
+                            180° (half a frame) is the film / TV standard, 360° smears the most, off = every frame sharp. \
+                            Phones in daylight are around 30–45°.");
             ui.add(
                 egui::Slider::new(&mut settings.motion_blur_amount, 0.0..=1.0)
                     .step_by(0.01)
@@ -3266,7 +3269,7 @@ fn path_panel(
                             Phones in daylight are around 30–45°.");
             settings.motion_blur = settings.motion_blur_amount > 0.005;
             ui.end_row();
-            ui.label("Mirrors");
+            ui.label("Mirrors").on_hover_text("mirrors / rear-view screen of the car the camera rides in: a second render of every frame from the driver's eye. Viewport is fast and flat-lit; Cycles is slow.");
             egui::ComboBox::from_id_salt("mirrors_engine")
                 .selected_text(export::MIRROR_MODES[settings.mirrors as usize % export::MIRROR_MODES.len()])
                 .show_ui(ui, |ui| {
@@ -3277,11 +3280,11 @@ fn path_panel(
                 .response
                 .on_hover_text("mirrors / rear-view screen of the car the camera rides in: a second render of every frame from the driver's eye. Viewport is fast and flat-lit; Cycles is slow.");
             ui.end_row();
-            ui.label("Telemetry overlay");
+            ui.label("Telemetry overlay").on_hover_text("Burn speed, gear, RPM, throttle, brake, and lap into the exported video. Requires matching replay telemetry.");
             ui.checkbox(&mut settings.telemetry_overlay, "")
                 .on_hover_text("Burn speed, gear, RPM, throttle, brake, and lap into the exported video. Requires matching replay telemetry.");
             ui.end_row();
-            ui.label("Aperture");
+            ui.label("Aperture").on_hover_text("Lens f-stop: low = shallow focus with a blurred background, high = everything sharp");
             ui.horizontal(|ui| {
                 ui.label(format!("f/{:.1}", settings.aperture_fstop));
                 ui.add(egui::Slider::new(&mut settings.aperture_fstop, 0.7..=22.0).logarithmic(true)).on_hover_text("Lens f-stop: low = shallow focus with a blurred background, high = everything sharp. Keyframes with their own aperture override it");
@@ -3290,7 +3293,7 @@ fn path_panel(
                 }
             });
             ui.end_row();
-            ui.label("Focus");
+            ui.label("Focus").on_hover_text("track the car nearest the center of frame (click a car or the ground in the viewport to lock focus there, like tapping on a phone; Esc to clear)");
             ui.horizontal(|ui| {
                 ui.checkbox(&mut settings.autofocus, "Auto").on_hover_text("track the car nearest the center of frame (click a car or the ground in the viewport to lock focus there, like tapping on a phone; Esc to clear)");
                 if !settings.autofocus {
@@ -3302,7 +3305,7 @@ fn path_panel(
                 }
             });
             ui.end_row();
-            ui.label("Exposure");
+            ui.label("Exposure").on_hover_text("Overall brightness in stops (+1 = twice as bright, −1 = half)");
             ui.horizontal(|ui| {
                 ui.add(egui::Slider::new(&mut settings.exposure, -4.0..=4.0).step_by(0.1).suffix(" EV")).on_hover_text("Overall brightness in stops (+1 = twice as bright, −1 = half)");
                 if ui.small_button("↺").on_hover_text("Reset to the default").clicked() {
@@ -3310,7 +3313,7 @@ fn path_panel(
                 }
             });
             ui.end_row();
-            ui.label("Sun");
+            ui.label("Sun").on_hover_text("How bright the sunlight is, in stops (higher = stronger sun and harder shadows)");
             ui.horizontal(|ui| {
                 ui.add(egui::Slider::new(&mut settings.sun_exposure, 0.0..=14.0).step_by(0.1).suffix(" EV"))
                     .on_hover_text("sun lamp exposure (Blender light normalisation off)");
@@ -3319,12 +3322,13 @@ fn path_panel(
                 }
             });
             ui.end_row();
-            ui.label("Cars within");
+            ui.label("Cars within").on_hover_text("Cars further than this from the camera aren't drawn, in the viewport and in renders \
+                                (Raidillon to La Source is ~800 m). Far cars cost GPU memory.");
             ui.add(egui::Slider::new(&mut settings.car_radius, 100.0..=3000.0).suffix(" m"))
                 .on_hover_text("Cars further than this from the camera aren't drawn, in the viewport and in renders \
                                 (Raidillon to La Source is ~800 m). Far cars cost GPU memory.");
             ui.end_row();
-            ui.label("Wind noise");
+            ui.label("Wind noise").on_hover_text("Wind on the camera's mic, growing with the camera's speed: best on relative, orbit and onboard cameras");
             ui.horizontal(|ui| {
                 ui.checkbox(&mut settings.wind_noise, "")
                     .on_hover_text("Wind on the camera's mic, growing with the camera's speed: best on relative, orbit and onboard cameras");
@@ -3401,7 +3405,7 @@ fn path_panel(
 /// so photos don't need a trip to the video tab).
 fn camera_shared_ui(ui: &mut egui::Ui, s: &mut export::ExportSettings) {
     egui::Grid::new("photo_camera_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-        ui.label("Camera look");
+        ui.label("Camera look").on_hover_text("What kind of camera the photo looks like it was taken with: Clean, GoPro, TV onboard, iPhone, or your own Custom look");
         ui.horizontal(|ui| {
             ui.selectable_value(&mut s.look, 0, "Clean").on_hover_text("Clean: a neutral camera, no lens effects");
             ui.selectable_value(&mut s.look, 1, "GoPro").on_hover_text("GoPro: wide action camera: fisheye bend, punchy contrast, everything in focus, exposed for the cockpit");
@@ -3417,7 +3421,7 @@ fn camera_shared_ui(ui: &mut egui::Ui, s: &mut export::ExportSettings) {
             }
             ui.end_row();
         }
-        ui.label("Mirrors");
+        ui.label("Mirrors").on_hover_text("Car mirrors and rear-view screens: off, rendered with EEVEE, with Cycles (accurate, slower) or the fast viewport version");
         egui::ComboBox::from_id_salt("photo_mirrors")
             .selected_text(export::MIRROR_MODES[s.mirrors as usize % export::MIRROR_MODES.len()])
             .show_ui(ui, |ui| {
@@ -3448,7 +3452,7 @@ fn lights_ui(ui: &mut egui::Ui, s: &mut export::ExportSettings) {
         row(ui, "Headlights", &mut s.headlights, "beams and the lamp glass (0 = off)");
         row(ui, "Tail lights", &mut s.tail_lights, "the always-on rear lights");
         row(ui, "Brake lights", &mut s.brake_lights, "the rear lights when braking");
-        ui.label("Rain light");
+        ui.label("Rain light").on_hover_text("Rear rain light: on automatically when the track is wet, always on, or off");
         egui::ComboBox::from_id_salt("rain_light")
             .selected_text(export::RAIN_LIGHT_MODES[s.rain_light as usize % export::RAIN_LIGHT_MODES.len()])
             .show_ui(ui, |ui| {
@@ -3458,7 +3462,7 @@ fn lights_ui(ui: &mut egui::Ui, s: &mut export::ExportSettings) {
             }).response.on_hover_text("Rear rain light: on automatically when the track is wet, always on, or off");
         ui.label("");
         ui.end_row();
-        ui.label("Headlight flashing");
+        ui.label("Headlight flashing").on_hover_text("From replay: your car flashes where you flashed in the session (needs telemetry). Auto: flashes when closing up on a car ahead. Pulse: steady double-flash every 2 s.");
         egui::ComboBox::from_id_salt("flash_mode")
             .selected_text(export::FLASH_MODES[s.flash as usize % export::FLASH_MODES.len()])
             .show_ui(ui, |ui| {
@@ -3478,7 +3482,7 @@ fn lights_ui(ui: &mut egui::Ui, s: &mut export::ExportSettings) {
 fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
     let d = export::PhotoSettings::default();
     egui::Grid::new("photo_grid").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
-        ui.label("Resolution");
+        ui.label("Resolution").on_hover_text("Photo size (pick one, or type your own below)");
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("photo_res")
                 .selected_text(format!("{}×{}", p.width, p.height))
@@ -3491,7 +3495,7 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
                     }
                 }).response.on_hover_text("Photo size (pick one, or type your own below)");
             ui.add(egui::DragValue::new(&mut p.width).range(64..=7680).speed(8)).on_hover_text("Photo width in pixels");
-            ui.label("×");
+            ui.label("×").on_hover_text("Photo height in pixels");
             ui.add(egui::DragValue::new(&mut p.height).range(64..=4320).speed(8)).on_hover_text("Photo height in pixels");
         });
         if ui.small_button("↺").on_hover_text("Reset to the default").clicked() {
@@ -3499,7 +3503,7 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
             p.height = d.height;
         }
         ui.end_row();
-        ui.label("Renderer");
+        ui.label("Renderer").on_hover_text("EEVEE: fast, real-time style, less realistic light. Cycles: path-traced, realistic light, reflections and smoke; much slower");
         ui.horizontal(|ui| {
             ui.selectable_value(&mut p.engine, export::Engine::Eevee, "EEVEE").on_hover_text("EEVEE: fast, real-time style renderer; less realistic light");
             ui.selectable_value(&mut p.engine, export::Engine::Cycles, "Cycles").on_hover_text("Cycles: path-traced, realistic light, reflections and smoke; much slower");
@@ -3508,7 +3512,7 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
             p.engine = d.engine;
         }
         ui.end_row();
-        ui.label("Samples");
+        ui.label("Samples").on_hover_text("How many samples each pixel gets: more = smoother and less noise, but slower");
         match p.engine {
             export::Engine::Eevee => ui.add(egui::Slider::new(&mut p.eevee_samples, 4..=1024).logarithmic(true)).on_hover_text("EEVEE samples: more = smoother edges and soft shadows, slower"),
             export::Engine::Cycles => ui.add(egui::Slider::new(&mut p.cycles_samples, 8..=4096).logarithmic(true)).on_hover_text("Cycles samples per pixel: more = less noise, slower"),
@@ -3519,14 +3523,14 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
         }
         ui.end_row();
         if p.engine == export::Engine::Cycles {
-            ui.label("Denoiser");
+            ui.label("Denoiser").on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
             ui.checkbox(&mut p.denoise, "OpenImageDenoise (GPU)").on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
             if ui.small_button("↺").on_hover_text("Reset to the default").clicked() {
                 p.denoise = d.denoise;
             }
             ui.end_row();
         }
-        ui.label("Shutter");
+        ui.label("Shutter").on_hover_text("How long the shutter stays open: slower shows motion blur on moving cars and wheels");
         ui.horizontal(|ui| {
             const STOPS: [f32; 14] = [0.0, 8000.0, 4000.0, 2000.0, 1000.0, 500.0, 250.0, 125.0,
                                       60.0, 30.0, 15.0, 8.0, 4.0, 2.0];
@@ -3549,7 +3553,7 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
             p.shutter = d.shutter;
         }
         ui.end_row();
-        ui.label("Aperture");
+        ui.label("Aperture").on_hover_text("Lens f-stop: low = shallow focus with a blurred background, high = everything sharp");
         ui.horizontal(|ui| {
             ui.label(format!("f/{:.1}", p.aperture_fstop));
             ui.add(egui::Slider::new(&mut p.aperture_fstop, 0.7..=22.0).logarithmic(true).show_value(false)).on_hover_text("Lens f-stop: low = shallow focus with a blurred background, high = everything sharp");
@@ -3558,7 +3562,7 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
             p.aperture_fstop = d.aperture_fstop;
         }
         ui.end_row();
-        ui.label("Focus");
+        ui.label("Focus").on_hover_text("Autofocus: keep the car nearest the centre sharp (click a car in the viewport to lock focus on it)");
         ui.horizontal(|ui| {
             ui.checkbox(&mut p.autofocus, "Auto").on_hover_text("Autofocus: keep the car nearest the centre sharp (click a car in the viewport to lock focus on it)");
             if !p.autofocus {
@@ -3570,13 +3574,13 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
             p.focus_distance = d.focus_distance;
         }
         ui.end_row();
-        ui.label("Exposure");
+        ui.label("Exposure").on_hover_text("Overall brightness in stops (+1 = twice as bright, −1 = half)");
         ui.add(egui::Slider::new(&mut p.exposure, -4.0..=4.0).step_by(0.1).suffix(" EV")).on_hover_text("Overall brightness in stops (+1 = twice as bright, −1 = half)");
         if ui.small_button("↺").on_hover_text("Reset to the default").clicked() {
             p.exposure = d.exposure;
         }
         ui.end_row();
-        ui.label("Sun");
+        ui.label("Sun").on_hover_text("How bright the sunlight is, in stops (higher = stronger sun and harder shadows)");
         ui.add(egui::Slider::new(&mut p.sun_exposure, 0.0..=14.0).step_by(0.1).suffix(" EV"))
             .on_hover_text("sun lamp exposure (Blender light normalisation off)");
         if ui.small_button("↺").on_hover_text("Reset to the default").clicked() {
@@ -4135,7 +4139,7 @@ fn onboard_tuner_ui(
                     ui.add(egui::DragValue::new(&mut tw.rot[i]).speed(0.1).range(-180.0..=180.0).fixed_decimals(1)).on_hover_text("Turn this onboard view's camera, in degrees");
                     ui.end_row();
                 }
-                ui.label("FOV (°)");
+                ui.label("FOV (°)").on_hover_text("Give this onboard view its own field of view");
                 ui.horizontal(|ui| {
                     let mut own = tw.fov.is_some();
                     let mut f = tw.fov.unwrap_or(base.2);
@@ -4220,10 +4224,10 @@ fn shake_ui(
                 .small(),
             );
             egui::Grid::new("shake").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Amplitude");
+                ui.label("Amplitude").on_hover_text("Overall strength of the onboard camera vibration (engine and road buzz)");
                 ui.add(egui::Slider::new(&mut s.amp, 0.0..=8.0).step_by(0.05).suffix("×")).on_hover_text("Overall strength of the onboard camera vibration (engine and road buzz)");
                 ui.end_row();
-                ui.label("Frequency");
+                ui.label("Frequency").on_hover_text("Main frequency of the vibration buzz");
                 ui.add(egui::Slider::new(&mut s.freq, 1.0..=40.0).step_by(0.5).suffix(" Hz")).on_hover_text("Main frequency of the vibration buzz");
                 ui.end_row();
                 ui.label("Speed curve").on_hover_text(
@@ -4232,7 +4236,7 @@ fn shake_ui(
                 );
                 ui.add(egui::Slider::new(&mut s.speed_curve, 0.0..=4.0).step_by(0.05)).on_hover_text("How the buzz grows with speed: 0 = the same at any speed, 1 = linear, 2 = squared (default)");
                 ui.end_row();
-                ui.label("Head movement");
+                ui.label("Head movement").on_hover_text("How much the driver's head (and helmet cam) moves with the g-forces");
                 ui.add(egui::Slider::new(&mut s.head, 0.0..=5.0).step_by(0.05).suffix("×")).on_hover_text("How much the driver's head (and helmet cam) moves with the g-forces");
                 ui.end_row();
                 ui.label("Look into corners").on_hover_text(
@@ -4322,7 +4326,7 @@ fn custom_look_ui(ui: &mut egui::Ui, c: &mut export::CustomLook) -> bool {
     let before = c.clone();
     egui::CollapsingHeader::new("Custom look").default_open(true).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label("Start from");
+            ui.label("Start from").on_hover_text("Load the GoPro look's settings as a starting point");
             if ui.small_button("GoPro").on_hover_text("Load the GoPro look's settings as a starting point").clicked() {
                 *c = export::CustomLook::preset(1);
             }
@@ -4342,7 +4346,7 @@ fn custom_look_ui(ui: &mut egui::Ui, c: &mut export::CustomLook) -> bool {
             ui.label("Night").on_hover_text("extra stops at night: real onboards meter for the cockpit, so the outside blows out");
             ui.add(egui::Slider::new(&mut c.exposure_night, -2.0..=7.0).step_by(0.1).suffix(" EV")).on_hover_text("Extra stops at night: real onboards meter for the cockpit, so the outside blows out");
             ui.end_row();
-            ui.label("Day");
+            ui.label("Day").on_hover_text("Extra stops in daylight");
             ui.add(egui::Slider::new(&mut c.exposure_day, -3.0..=4.0).step_by(0.1).suffix(" EV")).on_hover_text("Extra stops in daylight");
             ui.end_row();
             ui.label("Tone mapping").on_hover_text("Standard clips highlights like a camera sensor; AgX / Filmic roll them off like a film");
@@ -4359,7 +4363,7 @@ fn custom_look_ui(ui: &mut egui::Ui, c: &mut export::CustomLook) -> bool {
             ui.label("Distortion").on_hover_text("barrel / fisheye bend (GoPro ≈ 0.16)");
             ui.add(egui::Slider::new(&mut c.distortion, -0.1..=0.4).step_by(0.005)).on_hover_text("Barrel / fisheye bend of the lens (GoPro ≈ 0.16, 0 = none)");
             ui.end_row();
-            ui.label("Colour fringing");
+            ui.label("Colour fringing").on_hover_text("Colour fringes toward the edges of the frame (chromatic aberration)");
             ui.add(egui::Slider::new(&mut c.dispersion, 0.0..=0.05).step_by(0.001)).on_hover_text("Colour fringes toward the edges of the frame (chromatic aberration)");
             ui.end_row();
             ui.label("Vignette").on_hover_text("dark corners (0 = off)");
@@ -4367,10 +4371,10 @@ fn custom_look_ui(ui: &mut egui::Ui, c: &mut export::CustomLook) -> bool {
             ui.end_row();
             ui.strong("Colour");
             ui.end_row();
-            ui.label("Saturation");
+            ui.label("Saturation").on_hover_text("Colour intensity (1 = unchanged, 0 = black and white)");
             ui.add(egui::Slider::new(&mut c.saturation, 0.0..=2.0).step_by(0.01)).on_hover_text("Colour intensity (1 = unchanged, 0 = black and white)");
             ui.end_row();
-            ui.label("Contrast");
+            ui.label("Contrast").on_hover_text("Contrast (0 = unchanged)");
             ui.add(egui::Slider::new(&mut c.contrast, -30.0..=40.0).step_by(0.5)).on_hover_text("Contrast (0 = unchanged)");
             ui.end_row();
             ui.label("Black level").on_hover_text("lifts what counts as black: crushes shadows like a cheap sensor");
@@ -4381,10 +4385,10 @@ fn custom_look_ui(ui: &mut egui::Ui, c: &mut export::CustomLook) -> bool {
             ui.end_row();
             ui.strong("Sensor");
             ui.end_row();
-            ui.label("Grain");
+            ui.label("Grain").on_hover_text("Sensor noise added to the video");
             ui.add(egui::Slider::new(&mut c.grain, 0..=30)).on_hover_text("Sensor noise added to the video");
             ui.end_row();
-            ui.label("Sharpening");
+            ui.label("Sharpening").on_hover_text("Edge sharpening (phones and action cameras over-sharpen)");
             ui.add(egui::Slider::new(&mut c.sharpen, 0.0..=2.0).step_by(0.05)).on_hover_text("Edge sharpening (phones and action cameras over-sharpen)");
             ui.end_row();
             ui.strong("Compression");
@@ -4404,7 +4408,7 @@ fn custom_look_ui(ui: &mut egui::Ui, c: &mut export::CustomLook) -> bool {
                 }
             }).response.on_hover_text("Encoder speed: slower packs more quality into the same file size");
             ui.end_row();
-            ui.label("Chroma");
+            ui.label("Chroma").on_hover_text("normal video, plays everywhere");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut c.pix_fmt, "yuv420p".to_string(), "4:2:0")
                     .on_hover_text("normal video, plays everywhere");
