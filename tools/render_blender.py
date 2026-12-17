@@ -8606,6 +8606,11 @@ def main():
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(out, "scene.blend"), compress=False)
     except Exception as e:  # noqa: BLE001
         print(f"couldn't save blend: {e}", flush=True)
+    if os.environ.get("LMU_BUILD_ONLY"):
+        # build the scene now, render it later from scene.blend
+        say("STAGE", "scene built and saved: stopping before render (LMU_BUILD_ONLY)")
+        sys.stdout.flush()
+        os._exit(0)
 
     scene = bpy.context.scene
     n = shot["frame_count"]
