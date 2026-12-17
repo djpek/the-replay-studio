@@ -2152,7 +2152,7 @@ def replace_trees(shot, track_objs):
     # level of detail by how big the tree looks through the lens (zoom-aware)
     d = _lens_distance(shot, P)
     # 3D (light version) out to LMU_TREE_3D_M as the lens sees it; flat cards only past that
-    lod = np.where(d < near_m * 0.25, 0, np.where(d < float(os.environ.get("LMU_TREE_3D_M", "600")), 1, 2))
+    lod = np.where(d < near_m * 0.25, 0, np.where(d < float(os.environ.get("LMU_TREE_3D_M", "1200")), 1, 2))
     idx = np.array([slot.get((v, int(l)), slot.get((v, 1), slot.get((v, 0)))) for v, l in zip(V_all, lod)], dtype=np.int32)
     me = bpy.data.meshes.new("lmu_trees")
     me.vertices.add(len(P))
