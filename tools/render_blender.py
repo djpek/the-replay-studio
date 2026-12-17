@@ -2152,7 +2152,7 @@ def replace_trees(shot, track_objs):
     # level of detail by how big the tree looks through the lens (zoom-aware)
     d = _lens_distance(shot, P)
     # 3D (light version) out to LMU_TREE_3D_M as the lens sees it; flat cards only past that
-    lod = np.where(d < near_m * 0.25, 0, np.where(d < float(os.environ.get("LMU_TREE_3D_M", "1200")), 1, 2))
+    lod = np.where(d < near_m * 0.25, 0, np.where(d < float(os.environ.get("LMU_TREE_3D_M", "600")), 1, 2))
     idx = np.array([slot.get((v, int(l)), slot.get((v, 1), slot.get((v, 0)))) for v, l in zip(V_all, lod)], dtype=np.int32)
     me = bpy.data.meshes.new("lmu_trees")
     me.vertices.add(len(P))
@@ -8494,6 +8494,12 @@ def gpu_crash_restart(e):
     can recover, without persistent data, up to LMU_GPU_RETRIES times."""
     msg = str(e)
     if not any(k in msg for k in ("HIP", "Illegal address", "hipErrorIllegal", "Launch failed")):
+        return
+    # a fault while uploading the scene (hipMemcpyHtoD / alloc) is the card
+    # running out of memory, not a driver hiccup: the same settings would
+    # crash again, so take the smaller-scene restart instead
+    if any(k in msg for k in ("hipMemcpyHtoD", "hipMemAlloc", "out of GPU")):
+        oom_restart(msg[:120])
         return
     tries = int(os.environ.get("LMU_GPU_RETRY", "0"))
     if tries >= int(os.environ.get("LMU_GPU_RETRIES", "2")):
