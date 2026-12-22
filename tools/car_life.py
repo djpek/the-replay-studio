@@ -144,21 +144,21 @@ def soft(x, a, b):
 
 
 def panel_modes(p, lo, hi, axle, tyre_top):
-    """name -> (displacement in metres at energy 1, frequency band). p: vertices in car axes.
+    """name -> (displacement in metres at energy 1, frequency band). Millimetres: more reads as a wobbling toy. p: vertices in car axes.
     One field over space, so skin, decals and structure move together and no gaps open."""
     x, y, z = p.T
     zero = np.zeros_like(x)
     bump = lambda c, s: np.exp(-(((p - np.array(c)) / np.array(s)) ** 2).sum(1))
-    out = {"splitter": (np.stack([zero, zero, soft(-y, -lo[1] - 0.4, -lo[1]) * soft(-z, 0.05, 0.2) * (0.6 + 0.4 * np.abs(x) / hi[0])], 1) * 0.004, (6, 12))}
+    out = {"splitter": (np.stack([zero, zero, soft(-y, -lo[1] - 0.4, -lo[1]) * soft(-z, 0.05, 0.2) * (0.6 + 0.4 * np.abs(x) / hi[0])], 1) * 0.0009, (3, 7))}
     for nm, s in (("l", 1.0), ("r", -1.0)):
         w = bump((s * hi[0] * 0.85, axle, tyre_top + 0.08), (0.28, 0.38, 0.16))
-        out["wing_panel_" + nm] = (np.stack([s * w * 0.5, zero, w], 1) * 0.0022, (7, 13))
+        out["wing_panel_" + nm] = (np.stack([s * w * 0.5, zero, w], 1) * 0.0003, (4, 8))
         w = bump((s * hi[0] * 0.95, axle + 1.25, 0.05), (0.25, 0.5, 0.25))
-        out["door_" + nm] = (np.stack([s * w, zero, zero], 1) * 0.0022, (5, 11))
+        out["door_" + nm] = (np.stack([s * w, zero, zero], 1) * 0.0003, (3, 7))
         w = soft(s * x, 0.76, 0.98) * soft(z, 0.36, 0.44) * soft(-y, 0.2, 0.35) * soft(y, axle - 0.05, axle + 0.2)
-        out["mirror_" + nm] = (np.stack([zero, 0.5 * w, w], 1) * 0.0035, (8, 14))
+        out["mirror_" + nm] = (np.stack([zero, 0.5 * w, w], 1) * 0.0007, (4, 8))
     w = soft(y, hi[1] - 0.45, hi[1] - 0.2) * soft(z, 0.38, 0.5)
-    out["rear_wing"] = (np.stack([zero, zero, w * (0.4 + 0.6 * (x / hi[0]) ** 2)], 1) * 0.005, (4, 9))
+    out["rear_wing"] = (np.stack([zero, zero, w * (0.4 + 0.6 * (x / hi[0]) ** 2)], 1) * 0.0014, (2.5, 5))
     return out
 
 
@@ -191,7 +191,7 @@ def flex_body(objs, root, speed, fps, frames, ranges, seed=6):
     big = max(skin, key=lambda s: len(s[1]) * (np.ptp(s[1][:, 1]) > 3))[1]
     lo, hi = big.min(0), big.max(0)
     rng = np.random.default_rng(seed)
-    e = np.clip(energy(objs, speed, n), 0, 2.6) * K
+    e = np.clip(energy(objs, speed, n), 0, 1.6) * K
     want = sorted({i for a, b in ranges for i in range(max(0, a - frames[0] - 1), min(n, b - frames[0] + 2))})
     series, done = {}, 0
     for o, p, m in skin:
@@ -210,7 +210,7 @@ def flex_body(objs, root, speed, fps, frames, ranges, seed=6):
             if k not in series:
                 y = shiver(rng, n, fps, *band) * e
                 if k == "rear_wing":                                # pushed down by the air as well
-                    y = y - 1.4 * K * np.clip(speed / 70, 0, 1.2) ** 2
+                    y = y - 1.8 * K * np.clip(speed / 70, 0, 1.2) ** 2
                 series[k] = y
             sk = o.shape_key_add(name="life_" + k, from_mix=False)
             sk.slider_min, sk.slider_max = -10, 10
@@ -249,11 +249,12 @@ def shake_mount(cam, root, objs, speed, fps, frames, runs, inside=0.45):
     n = len(frames)
     c, fc = channel(cam, "location", n)
     r, fr = channel(cam, "rotation_quaternion", n)
-    if c is None or r is None or not runs or K <= 0:
+    k_cam = float(os.environ.get("LMU_LIFE_CAM", "0"))              # the studio shakes mounted cameras already: on top of that it was far too much
+    if c is None or r is None or not runs or K * k_cam <= 0:
         return 0
     rq, _ = channel(root, "rotation_quaternion", n)
     rng = np.random.default_rng(11)
-    e = np.clip(energy(objs, speed, n), 0, 2.6) * K
+    e = np.clip(energy(objs, speed, n), 0, 1.6) * K * k_cam
     off = np.stack([shiver(rng, n, fps, 6, 13) * a for a in (0.0007, 0.0006, 0.0014)], 1)
     ang = np.stack([shiver(rng, n, fps, *b) * math.radians(a) for a, b in ((0.10, (6, 13)), (0.05, (4, 10)), (0.09, (5, 12)))], 1)   # pitch, yaw, roll
     for a, b, at in runs:
