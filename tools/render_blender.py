@@ -7157,8 +7157,12 @@ def car_motion_jolts(shot, cl, cr, car_paths):
         # small stuff is replay noise; hits stand out
         def gate(x, thr):
             return np.sign(x) * np.maximum(np.abs(x) - thr, 0.0)
-        ev = np.convolve(gate(vert, 1.5), ring, mode="full")[:len(P)] * dt
-        es = np.convolve(gate(side, 8.0), ring, mode="full")[:len(P)] * dt
+        # Other cars' places are stored ~1 cm coarse, which reads as constant
+        # 3 m/s^2 hits: only what stands well out of a car's own noise counts
+        moving = np.linalg.norm(vel, axis=1) > 5.0
+        noise = (lambda x: 4.5 * float(np.median(np.abs(x[moving]))) if moving.sum() > 20 else 0.0)
+        ev = np.convolve(gate(vert, max(1.5, noise(vert))), ring, mode="full")[:len(P)] * dt
+        es = np.convolve(gate(side, max(8.0, noise(side))), ring, mode="full")[:len(P)] * dt
         hits += int((np.abs(vert) > 6).sum())
         for i in range(len(P)):
             if host[i] != c:

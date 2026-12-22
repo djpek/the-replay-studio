@@ -271,6 +271,45 @@ def shake_mount(cam, root, objs, speed, fps, frames, runs, inside=0.45):
     return len(runs)
 
 
+def camera_on_kerbs(cam, root, kerb, speed, fps, frames, runs, amount=1.0):
+    """A camera bolted to a race car: steady on the road, rattled while a tyre runs over a kerb. Takes the
+    constant buzz out of the baked camera path and puts the shake where the kerbs are. kerb: 0..1 per frame."""
+    n = len(frames)
+    c, fc = channel(cam, "location", n)
+    r, fr = channel(cam, "rotation_quaternion", n)
+    p, _ = channel(root, "location", n)
+    q, _ = channel(root, "rotation_quaternion", n)
+    if any(v is None for v in (c, r, p, q)) or not runs:
+        return 0.0
+    q = q / np.linalg.norm(q, axis=1, keepdims=True)
+    rng = np.random.default_rng(23)
+    w = np.exp(-0.5 * (np.arange(-9, 10) / 3.5) ** 2)
+    # quick to start, rings for ~0.12 s after the last ridge
+    e = np.zeros(n)
+    for i in range(1, n):
+        e[i] = max(kerb[i], e[i - 1] * math.exp(-1 / (0.12 * fps)))
+    e = e * np.clip(speed / 45.0, 0.45, 1.3) * amount
+    ang = np.stack([shiver(rng, n, fps, *b) * math.radians(d) for d, b in ((0.17, (8, 13)), (0.06, (7, 12)), (0.12, (7, 12)))], 1)
+    for a, b, at in runs:
+        m = slice(a, b + 1)
+        rel = qmul(q[m] * CONJ, r[m])
+        rel *= np.sign((rel * rel[len(rel) // 2]).sum(1))[:, None]
+        off = qrot(q[m] * CONJ, c[m] - p[m])
+        k = len(rel)
+        norm = np.convolve(np.ones(k), w, "same")
+        sm = lambda v: np.stack([np.convolve(v[:, i], w, "same") / norm for i in range(v.shape[1])], 1)
+        rel, off = sm(rel), sm(off)
+        rel /= np.linalg.norm(rel, axis=1, keepdims=True)
+        d = ang[m] * e[m][:, None] * (0.8 if abs(at[0]) < 0.75 and at[2] > 0 else 1.0) / 2
+        dq = np.concatenate([np.ones((k, 1)), d], 1)
+        r[m] = qmul(q[m], qmul(rel, dq / np.linalg.norm(dq, axis=1, keepdims=True)))
+        c[m] = p[m] + qrot(q[m], off)
+    for vals, fs in ((c, fc), (r, fr)):
+        for k, f in enumerate(fs):
+            rewrite(f, np.array(frames), vals[:, k])
+    return float((e > 0.2).mean())
+
+
 def speeds(root, n, fps):
     p, _ = channel(root, "location", n)
     if p is None:

@@ -205,6 +205,27 @@ pub fn set_kerbs(tris: &[[Vec3; 3]]) {
     *KERBS.write().unwrap() = Some(g);
 }
 
+/// Kerbs of a game track (their meshes aren't kept in memory): models/lmu/tracks/<location>.kerbs,
+/// written by tools/kerb_tris.py.
+pub fn load_kerbs(location: &str) -> usize {
+    let f = crate::models_dir().join(format!("lmu/tracks/{location}.kerbs"));
+    if !f.exists() {
+        let script = crate::models_dir().join("../tools/kerb_tris.py");
+        let _ = std::process::Command::new("python3").arg(script).arg(location).status();
+    }
+    let v: Vec<f32> = std::fs::read(&f)
+        .unwrap_or_default()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let tris: Vec<[Vec3; 3]> = v
+        .chunks_exact(6)
+        .map(|t| [Vec3::new(t[0], 0.0, t[1]), Vec3::new(t[2], 0.0, t[3]), Vec3::new(t[4], 0.0, t[5])])
+        .collect();
+    set_kerbs(&tris);
+    tris.len()
+}
+
 /// Is ground point `p` (x, z) on a kerb surface?
 pub fn on_kerb(p: Vec2) -> bool {
     let g = KERBS.read().unwrap();
@@ -536,20 +557,27 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
             w([0.87, 1.31, 0.73], 2.9) * vib[1] * s * 0.7,
         );
     }
-    // kerbs: a hard, jittery buzz while a tyre is on one
-    if set.kerb > 0.0 && set.amp > 0.0 {
-        let on = tyres_on_kerb(replay, id, t);
-        if on > 0 {
+    // kerbs: rattled while a tyre runs over one, ringing out for ~0.1 s after. This is what
+    // shakes a real onboard camera; on the road it hardly moves. 1x = like real footage.
+    if set.kerb > 0.0 {
+        let on = (0..5).map(|i| (tyres_on_kerb(replay, id, t - i as f32 * 0.05) > 0) as u8 as f32 * (-(i as f32) * 0.05 / 0.12).exp()).fold(0.0, f32::max);
+        if on > 0.02 {
             let n = view.to_lowercase();
             let kv = if n.contains("bumper") || n.contains("wing") || n.contains("splitter") { 1.6 } else { 1.0 };
-            let sp = (speed / 45.0).clamp(0.05, 2.0).powf(set.kerb_speed);
-            // x4: at 1x a COTA onboard export shook only ~1 px more on kerbs than off them
-            // (0.07 vs 0.045 deg per frame) - invisible; real onboards shudder hard
-            let a = 4.0 * set.kerb * sp * (on as f32 / 2.0).min(1.0) * kv;
-            // the kerb's ridges: a fresh random kick every ~1/60 s
-            let h = |s: f32| -> f32 { (((t * 60.0).floor() * 12.9898 + s * 78.233).sin() * 43758.547).fract() * 2.0 - 1.0 };
-            pos += Vec3::new(h(1.0) * 0.3, h(2.0), h(3.0) * 0.2) * 0.006 * a;
-            rot *= Quat::from_euler(EulerRot::YXZ, h(4.0) * 0.0015 * a, h(5.0) * 0.004 * a, h(6.0) * 0.003 * a);
+            let sp = (speed / 45.0).clamp(0.4, 1.4).powf(set.kerb_speed.min(1.5));
+            let a = set.kerb * sp * on * kv;
+            // unit noise around 8-13 Hz, made of sines that never line up
+            let h = |f: [f32; 4], ph: f32| -> f32 {
+                f.iter().enumerate().map(|(i, f)| (std::f32::consts::TAU * f * t + ph * (i as f32 + 1.0)).sin()).sum::<f32>() / 2f32.sqrt()
+            };
+            pos += Vec3::new(0.3 * h([8.3, 9.7, 11.9, 12.8], 1.1), h([8.9, 10.3, 11.3, 12.6], 2.3), 0.2 * h([7.9, 9.1, 10.9, 12.1], 0.7)) * 0.0025 * a;
+            let d = 1f32.to_radians();
+            rot *= Quat::from_euler(
+                EulerRot::YXZ,
+                0.06 * d * a * h([7.3, 8.9, 10.1, 11.7], 3.1),
+                0.17 * d * a * h([8.1, 9.9, 11.1, 12.9], 0.4),
+                0.12 * d * a * h([7.7, 9.3, 10.7, 12.2], 1.9),
+            );
         }
     }
     if set.rot_only {
@@ -906,4 +934,128 @@ pub fn phone_shake(t: f32, k: f32) -> (Vec3, Quat) {
         band(slow(0.03), [1.9, 4.2, 0.3, 2.7]),
     ) * (0.012 * k);
     (p, Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll))
+}
+
+/// Other cars' places are stored ~1 cm coarse, which reads as constant 3 m/s^2 hits: the level
+/// (up / sideways) a real hit of this car has to stand out of. Worked out once per car.
+fn place_noise(replay: &vcr::Replay, id: u8) -> (f32, f32) {
+    static SEEN: std::sync::Mutex<Vec<((usize, u32, u8), (f32, f32))>> = std::sync::Mutex::new(Vec::new());
+    let Some(car) = replay.cars.get(&id) else { return (0.0, 0.0) };
+    let key = (replay.cars.len(), (replay.end_time - replay.start_time).to_bits(), id);
+    if let Some((_, v)) = SEEN.lock().unwrap().iter().find(|(k, _)| *k == key) {
+        return *v;
+    }
+    const DT: f32 = 1.0 / 30.0;
+    let (mut up, mut side) = (Vec::new(), Vec::new());
+    for i in 0..1500 {
+        let t = replay.start_time + (replay.end_time - replay.start_time) * (i as f32 + 0.5) / 1500.0;
+        let p: Vec<Vec3> = (0..11).filter_map(|j| car.state_at(t + (j as f32 - 5.0) * DT)).map(|s| to_bevy(s.pos)).collect();
+        if p.len() < 11 || p[10].distance(p[0]) < 1.7 {
+            continue;
+        }
+        let acc: Vec<Vec3> = p.windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]) / (DT * DT)).collect();
+        let hp = acc[4] - acc.iter().sum::<Vec3>() / 9.0;
+        let v = p[10] - p[0];
+        up.push(hp.y.abs());
+        side.push(hp.dot(Vec3::new(-v.z, 0.0, v.x).normalize_or_zero()).abs());
+    }
+    let med = |mut x: Vec<f32>| {
+        x.sort_by(f32::total_cmp);
+        4.5 * x.get(x.len() / 2).copied().unwrap_or(0.0)
+    };
+    let v = (med(up), med(side));
+    let mut seen = SEEN.lock().unwrap();
+    if seen.len() > 300 {
+        seen.clear();
+    }
+    seen.push((key, v));
+    v
+}
+
+/// The render's "car hits" (render_blender.car_motion_jolts) for the viewport: a camera riding in
+/// a car gets kicked by sudden hits of its body, ringing for ~0.1 s. Camera-local offset.
+pub fn hit_jolt(replay: &vcr::Replay, id: u8, t: f32) -> (Vec3, Quat) {
+    let set = shake();
+    let none = (Vec3::ZERO, Quat::IDENTITY);
+    let Some(car) = replay.cars.get(&id).filter(|_| set.motion > 0.0) else { return none };
+    const DT: f32 = 1.0 / 30.0;
+    const W: usize = 9; // 0.3 s: slower motion is the suspension, not a hit
+    const M: usize = 8; // ring length
+    let n = W + M + 2;
+    let mut p = Vec::with_capacity(n);
+    for i in 0..n {
+        let Some(s) = car.state_at(t + (i as f32 - (n - 1 - W / 2) as f32) * DT) else { return none };
+        p.push(to_bevy(s.pos));
+    }
+    let acc: Vec<Vec3> = p
+        .windows(3)
+        .map(|w| (w[2] - 2.0 * w[1] + w[0]) / (DT * DT))
+        .map(|a| if a.length() > 400.0 { Vec3::ZERO } else { a }) // teleport
+        .collect();
+    let vel = p[n - 1] - p[0];
+    let right = Vec3::new(-vel.z, 0.0, vel.x).normalize_or_zero();
+    let gate = |x: f32, thr: f32| x.signum() * (x.abs() - thr).max(0.0);
+    let (mut ev, mut es) = (0.0, 0.0);
+    let c = acc.len() - 1 - W / 2; // the acceleration now
+    let (nv, ns) = place_noise(replay, id);
+    for j in 0..M {
+        let i = c - j;
+        let hp = acc[i] - acc[i - W / 2..=i + W / 2].iter().sum::<Vec3>() / W as f32;
+        let tt = j as f32 * DT;
+        let ring = (-tt / 0.09).exp() * (std::f32::consts::TAU * 9.0 * tt + 0.5).sin() * DT;
+        ev += gate(hp.y, nv.max(1.5)) * ring;
+        es += gate(hp.dot(right), ns.max(8.0)) * ring;
+    }
+    let k = set.motion;
+    let y = if set.rot_only { 0.0 } else { (ev * 0.027 * k).clamp(-0.05, 0.05) };
+    let rot = Quat::from_rotation_x((ev * 0.023 * k).clamp(-0.06, 0.06)) * Quat::from_rotation_z((es * 0.012 * k).clamp(-0.04, 0.04));
+    (Vec3::Y * y, rot)
+}
+
+/// The render's handheld trackside camera (render_blender.handheld_camera) for the viewport: a slow
+/// wander, more sway while panning (`rate` deg/s). `fov` = vertical, radians.
+pub fn handheld(t: f32, fov: f32, aspect: f32, rate: f32) -> Quat {
+    let k = shake().handheld;
+    if k <= 0.0 {
+        return Quat::IDENTITY;
+    }
+    let band = |lo: f32, hi: f32, ph: f32| -> f32 {
+        (0..4).map(|i| (std::f32::consts::TAU * (lo + (hi - lo) * [0.06, 0.37, 0.61, 0.97][i]) * t + ph * (i as f32 + 1.3)).sin()).sum::<f32>() / 2f32.sqrt()
+    };
+    let fov_h = 2.0 * ((fov / 2.0).tan() * aspect).atan();
+    let (a, b) = (0.004 * fov_h * k, 0.012 * fov_h * k * (rate / 25.0).min(1.0));
+    Quat::from_rotation_y(a * band(0.6, 2.0, 1.1) + b * band(1.8, 3.2, 0.4))
+        * Quat::from_rotation_x(a * 0.7 * band(0.6, 2.0, 2.7) + b * 0.6 * band(1.8, 3.2, 3.9))
+        * Quat::from_rotation_z(0.0025 * k * band(0.4, 1.2, 5.3))
+}
+
+/// `--shake-report <replay> <track location>`: how much the onboard camera shakes on and off the
+/// kerbs, per car (no window, no graphics card needed).
+pub fn shake_report(path: &std::path::Path, location: &str) {
+    let r = match vcr::Replay::open(path) {
+        Ok(r) => r,
+        Err(e) => return println!("{}: {e}", path.display()),
+    };
+    println!("{} kerb triangles", load_kerbs(location));
+    for &id in r.cars.keys() {
+        let (mut on, mut off) = ((0.0f32, 0u32), (0.0f32, 0u32));
+        let (mut hits, mut most) = (0.0f32, 0.0f32);
+        let mut t = r.start_time + 60.0;
+        while t < (r.start_time + 660.0).min(r.end_time) {
+            t += 1.0 / 60.0;
+            let Some(car) = r.cars.get(&id) else { continue };
+            if !matches!((car.state_at(t - 0.1), car.state_at(t)), (Some(a), Some(b)) if (to_bevy(b.pos) - to_bevy(a.pos)).length() > 2.0) {
+                continue;
+            }
+            let a = shake_offset(&r, id, t, "tvcockpit", [0.0015, 0.0015], 0.0).1.angle_between(Quat::IDENTITY).to_degrees();
+            let s = if tyres_on_kerb(&r, id, t) > 0 { &mut on } else { &mut off };
+            s.0 += a * a;
+            s.1 += 1;
+            let h = hit_jolt(&r, id, t).1.angle_between(Quat::IDENTITY).to_degrees();
+            hits += h * h;
+            most = most.max(h);
+        }
+        let rms = |s: (f32, u32)| (s.0 / s.1.max(1) as f32).sqrt();
+        println!("car {id}: on kerbs {:.0}% of the time, shake {:.3} deg on, {:.3} deg off; car hits {:.3} deg, most {most:.2}", 100.0 * on.1 as f32 / (on.1 + off.1).max(1) as f32, rms(on), rms(off), rms((hits, on.1 + off.1)));
+    }
 }

@@ -144,6 +144,9 @@ fn main() {
         }
         return;
     }
+    if argv.get(1).is_some_and(|a| a == "--shake-report") {
+        return cams::shake_report(std::path::Path::new(&argv[2]), &argv[3]);
+    }
     let mut args = parse_args();
     let shot_open = shotfile::PendingShot { shot: args.shot_open.take(), err: args.shot_err.take() };
     App::new()
@@ -253,6 +256,7 @@ fn main() {
         .add_systems(Update, head::animate_heads.after(animate_parts))
         .add_systems(Startup, mirrors::setup_mirrors)
         .add_systems(PostUpdate, mirrors::update_mirrors.before(bevy::transform::TransformSystem::TransformPropagate))
+        .add_systems(PostUpdate, moves_view.after(bevy::transform::TransformSystem::TransformPropagate).before(phone_shake_view))
         .add_systems(PostUpdate, phone_shake_view.after(bevy::transform::TransformSystem::TransformPropagate))
         .init_resource::<live_audio::LiveAudio>()
         .init_resource::<conditions::Conditions>()
@@ -1343,6 +1347,9 @@ fn load_pending(
     let mut fan_spots = Vec::new();
     let mut fan_targets = Vec::new();
     let native = lmu.track(&replay.track).cloned();
+    if let Some(t) = &native {
+        info!("kerbs: {} triangles for kerb shake", cams::load_kerbs(&t.location));
+    }
     let track_model = if let Some(t) = &native {
         info!("using game track {} for {}", t.location, replay.track.scene);
         let scene = assets.load_with_settings(
@@ -1898,6 +1905,51 @@ fn animate_parts(
 ) {
     let Some(l) = loaded else { return };
     anim::animate(&rigs, &mut tfs, &mut vis, &l.replay, &l.odo, playback.t);
+}
+
+/// Shows in the viewport what a render adds to the camera: kicks from the car's hits when the
+/// camera rides in a car, the operator's hands when it stands beside the track. Like the phone
+/// sway below only the drawn view moves, so nothing is baked in twice.
+fn moves_view(
+    playback: Res<Playback>,
+    loaded: Option<Res<Loaded>>,
+    export_settings: Res<export::ExportSettings>,
+    cam: Res<CamState>,
+    mut last: Local<Option<(f32, Vec3, Quat, f32, f32)>>, // t, place, turn, deg/s, m/s
+    mut q: Query<(&mut GlobalTransform, &Projection), With<MainCam>>,
+) {
+    let Some(l) = loaded else { return };
+    let Ok((mut gt, proj)) = q.single_mut() else { return };
+    if matches!(cam.mode, CamMode::Free | CamMode::Chase | CamMode::Orbit) {
+        return;
+    }
+    let tf = gt.compute_transform();
+    let t = playback.t;
+    let (rate, speed) = match *last {
+        Some((t0, p, r, rate, speed)) if t > t0 && t - t0 < 0.5 => {
+            let (a, v) = (r.angle_between(tf.rotation).to_degrees() / (t - t0), p.distance(tf.translation) / (t - t0));
+            let k = ((t - t0) / 0.15).min(1.0);
+            // a cut: start again
+            if v > 400.0 || a > 400.0 { (0.0, 0.0) } else { (rate + (a - rate) * k, speed + (v - speed) * k) }
+        }
+        Some((t0, _, _, rate, speed)) if t == t0 => (rate, speed), // paused
+        _ => (0.0, 0.0),
+    };
+    *last = Some((t, tf.translation, tf.rotation, rate, speed));
+    let host = l.replay.cars.iter().find(|(_, c)| c.state_at(t).is_some_and(|s| to_bevy(s.pos).distance(tf.translation) < 3.0)).map(|(&id, _)| id);
+    let (p, r) = if let Some(id) = host {
+        cams::hit_jolt(&l.replay, id, t)
+    } else if speed < 4.0 && export_settings.look != 4 {
+        let Projection::Perspective(pp) = proj else { return };
+        (Vec3::ZERO, cams::handheld(t, pp.fov, pp.aspect_ratio, rate))
+    } else {
+        return;
+    };
+    *gt = GlobalTransform::from(Transform {
+        translation: tf.translation + tf.rotation * p,
+        rotation: tf.rotation * r,
+        scale: tf.scale,
+    });
 }
 
 /// iPhone look: preview the hand-held sway in the viewport, whatever the
@@ -4259,8 +4311,9 @@ fn shake_ui(
         .show(ctx, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "Like LMU: a buzz that grows with speed (each car's own vibration from its cockpit file) \
-                     plus the head moving with braking and cornering in the cockpit view.",
+                    "Like a real onboard camera: it shakes on kerbs and hardly moves on the road, plus the \
+                     head moving with braking and cornering in the cockpit view. The viewport shows \
+                     the same shake as a render.",
                 )
                 .weak()
                 .small(),
@@ -4293,13 +4346,13 @@ fn shake_ui(
                 });
                 ui.end_row();
                 ui.label("Car hits").on_hover_text(
-                    "Renders: the camera and the sound get kicked by the car body's real hits \
+                    "The camera (viewport and renders) and the sound get kicked by the car body's real hits \
                      (kerb strikes, bumps, landings) when the camera rides in a car",
                 );
                 ui.add(egui::Slider::new(&mut s.motion, 0.0..=4.0).step_by(0.05).suffix("×")).on_hover_text("How hard real body hits (kerbs, bumps, landings) kick the camera and the sound");
                 ui.end_row();
-                ui.label("Handheld (trackside)").on_hover_text("Renders: standing cameras wander and sway like a real operator's");
-                ui.add(egui::Slider::new(&mut s.handheld, 0.0..=3.0).step_by(0.05).suffix("×")).on_hover_text("Standing trackside cameras wander and sway like a real operator's (renders)");
+                ui.label("Handheld (trackside)").on_hover_text("Standing cameras wander and sway like a real operator's (viewport and renders)");
+                ui.add(egui::Slider::new(&mut s.handheld, 0.0..=3.0).step_by(0.05).suffix("×")).on_hover_text("Standing trackside cameras wander and sway like a real operator's (viewport and renders)");
                 ui.end_row();
                 ui.label("Pan lag").on_hover_text("Renders: the pan trails the car a little and overshoots when it slows (0 = locked on)");
                 ui.add(egui::Slider::new(&mut s.pan_lag, 0.0..=3.0).step_by(0.05).suffix("×")).on_hover_text("The pan trails the car a little and overshoots when it slows (0 = locked on)");
@@ -4316,7 +4369,7 @@ fn shake_ui(
                 ui.label("Gravel dust").on_hover_text("Renders: a smoke-like dust cloud when a car puts wheels in the gravel");
                 ui.add(egui::Slider::new(&mut s.dust, 0.0..=3.0).step_by(0.05).suffix("×")).on_hover_text("Dust cloud when a car puts its wheels in the gravel (renders)");
                 ui.end_row();
-                ui.label("Kerbs (camera)").on_hover_text("Extra buzz while a tyre is on a kerb (not when the car only straddles one)");
+                ui.label("Kerbs (camera)").on_hover_text("Shake while a tyre is on a kerb, in the viewport and in renders. 1x = like real onboard footage");
                 ui.add(egui::Slider::new(&mut s.kerb, 0.0..=4.0).step_by(0.05).suffix("×")).on_hover_text("Extra camera buzz while a tyre is on a kerb");
                 ui.end_row();
                 ui.label("Kerbs (sound)").on_hover_text("Kerb rumble in rendered videos");
