@@ -23,6 +23,7 @@ mod standins;
 mod dash_hud;
 mod trackmap;
 mod export;
+mod game_cams;
 mod focus;
 mod shotfile;
 mod carlights;
@@ -63,6 +64,8 @@ struct Args {
     photo: Option<export::Engine>,
     /// onboard view index (with --cam onboard)
     view: Option<u8>,
+    /// the game TV camera set to start on (--cam tv1 .. tv5)
+    tv_set: u8,
     /// a render's shot.json to open at
     shot_open: Option<shotfile::ShotOpen>,
     shot_err: Option<String>,
@@ -110,6 +113,10 @@ fn parse_args() -> Args {
                     "onboard" => Some(CamMode::Onboard),
                     "relative" => Some(CamMode::Relative),
                     "tv" => Some(CamMode::Tv),
+                    "tv0" | "tv1" | "tv2" | "tv3" | "tv4" | "tv5" => {
+                        a.tv_set = v.as_bytes()[2] - b'0';
+                        Some(CamMode::Tv)
+                    }
                     "mytv" | "tvcustom" => Some(CamMode::TvCustom),
                     "fan" => Some(CamMode::Fan),
                     "path" => Some(CamMode::Path),
@@ -183,6 +190,7 @@ fn main() {
             mode: args.cam.unwrap_or(CamMode::Tv),
             car: args.car,
             onboard_view: args.view.unwrap_or(0),
+            tv_set: args.tv_set,
             yaw: args.yaw.unwrap_or(0.0),
             pitch: args.pitch.unwrap_or(0.0),
             orbit_dist: args.dist.unwrap_or(0.0),
@@ -352,6 +360,8 @@ struct CamState {
     fly_speed: f32,
     orbit_dist: f32,
     tv_spot: usize,
+    /// The game's TV camera set on screen (1-4, 5 = drone, 0 = the studio's own spots).
+    tv_set: u8,
     /// FOV (degrees) for free / chase / orbit cameras; 0 = default 50.
     fov: f32,
     /// Index into cams::ONBOARD.
@@ -399,7 +409,7 @@ fn key_for(cam: &CamState, t: f32, tf: &Transform, fov: f32) -> path::Key {
         k.cam = match cam.mode {
             CamMode::Chase => path::KeyCam::Chase { car },
             CamMode::Orbit => path::KeyCam::Orbit { car, yaw: cam.yaw, pitch: cam.pitch, dist: cam.orbit_dist },
-            CamMode::Tv => path::KeyCam::Tv { car },
+            CamMode::Tv => path::KeyCam::Tv { car, set: cam.tv_set },
             CamMode::Fan => path::KeyCam::Fan { car },
             CamMode::Onboard => path::KeyCam::Onboard { car, view: cam.onboard_view },
             CamMode::Relative => path::KeyCam::Relative {
@@ -1318,6 +1328,9 @@ fn load_pending(
         commands.entity(e).despawn();
     }
 
+    let n_cams = game_cams::load(&models_dir().join("lmu/track_cams.json"), &replay.track.scene);
+    info!("{n_cams} of the game's TV cameras for {}", replay.track.scene);
+
     let mut tv_spots = Vec::new();
     let mut tv_targets = Vec::new();
     let mut fan_spots = Vec::new();
@@ -1782,6 +1795,10 @@ fn keyboard(
         (KeyCode::Digit8, CamMode::TvCustom),
     ] {
         if keys.just_pressed(k) {
+            // 4 again: the next TV camera set, like the game's trackside key
+            if m == CamMode::Tv && cam.mode == CamMode::Tv {
+                cam.tv_set = game_cams::next(cam.tv_set);
+            }
             cam.mode = m;
         }
     }
@@ -2146,7 +2163,12 @@ fn camera_control(
             }
         }
         CamMode::Tv => {
-            if let (Some((p, _)), Some(l)) = (target, loaded.as_ref()) {
+            let game = cam.car.zip(loaded.as_ref()).and_then(|(car, l)| game_cams::pose(&l.replay, car, cam.tv_set, playback.t));
+            if let Some((p, r, f)) = game {
+                tf.translation = p;
+                tf.rotation = r;
+                fov = f.to_radians();
+            } else if let (Some((p, _)), Some(l)) = (target, loaded.as_ref()) {
                 if !l.tv_spots.is_empty() {
                     // Stay on a spot until the car is well past it, then cut to the nearest.
                     let cur = l.tv_spots[cam.tv_spot.min(l.tv_spots.len() - 1)];
@@ -2451,6 +2473,18 @@ fn ui(
                     (CamMode::Path, "P Path"),
                 ] {
                     ui.selectable_value(&mut cam.mode, m, label).on_hover_text("Camera mode (the number keys switch modes too)");
+                }
+                if cam.mode == CamMode::Tv {
+                    let sets = game_cams::sets();
+                    if !sets.is_empty() {
+                        for s in sets.into_iter().chain([0]) {
+                            ui.selectable_value(&mut cam.tv_set, s, game_cams::label(s)).on_hover_text(match s {
+                                0 => "The studio's own camera spots, one every 120 m",
+                                5 => "The game's moving helicopter / drone shots",
+                                _ => "The game's own trackside TV cameras, set 1-4 like in LMU (press 4 again for the next set)",
+                            });
+                        }
+                    }
                 }
                 if cam.mode == CamMode::TvCustom {
                     ui.label(egui::RichText::new("WASD/QE move the camera · wheel zoom · it follows the car (Tab picks it)").weak().small())
@@ -2891,7 +2925,8 @@ fn go_to_key(
             cam.pitch = pitch;
             cam.orbit_dist = dist;
         }
-        path::KeyCam::Tv { car } => {
+        path::KeyCam::Tv { car, set } => {
+            cam.tv_set = set;
             cam.mode = CamMode::Tv;
             cam.car = Some(car);
         }
@@ -3028,7 +3063,7 @@ fn path_panel(
                     };
                     let car_no = match k.cam {
                         path::KeyCam::Chase { car }
-                        | path::KeyCam::Tv { car }
+                        | path::KeyCam::Tv { car, .. }
                         | path::KeyCam::Fan { car }
                         | path::KeyCam::Orbit { car, .. }
                         | path::KeyCam::Onboard { car, .. }

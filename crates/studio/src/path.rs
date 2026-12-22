@@ -14,7 +14,12 @@ pub enum KeyCam {
     Free,
     Chase { car: u8 },
     Orbit { car: u8, yaw: f32, pitch: f32, dist: f32 },
-    Tv { car: u8 },
+    /// `set`: 1-4 = the game's TV camera sets, 5 = its drone shots, 0 = the studio's own spots.
+    Tv {
+        car: u8,
+        #[serde(default)]
+        set: u8,
+    },
     Onboard { car: u8, view: u8 },
     /// Trackside fan with a handheld telephoto (cams::fan).
     Fan { car: u8 },
@@ -35,7 +40,14 @@ impl KeyCam {
             KeyCam::Free => "free",
             KeyCam::Chase { .. } => "chase",
             KeyCam::Orbit { .. } => "orbit",
-            KeyCam::Tv { .. } => "TV",
+            KeyCam::Tv { set, .. } => match set {
+                1 => "TV 1",
+                2 => "TV 2",
+                3 => "TV 3",
+                4 => "TV 4",
+                5 => "drone",
+                _ => "TV",
+            },
             KeyCam::Fan { .. } => "fan",
             KeyCam::Onboard { .. } => "onboard",
             KeyCam::Relative { .. } => "relative",

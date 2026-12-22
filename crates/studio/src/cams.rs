@@ -841,7 +841,9 @@ pub fn live(
         KeyCam::Orbit { car, yaw, pitch, dist } => {
             orbit(replay, odo, car, t, yaw, pitch, dist).map(|(p, r)| (p, r, None))
         }
-        KeyCam::Tv { car } => tv(replay, odo, spots, car, t, start).map(|(p, r, f)| (p, r, Some(f))),
+        KeyCam::Tv { car, set } => crate::game_cams::pose(replay, car, set, t)
+            .or_else(|| tv(replay, odo, spots, car, t, start))
+            .map(|(p, r, f)| (p, r, Some(f))),
         KeyCam::Fan { car } => fan(replay, odo, fan_spots, car, t).map(|(p, r, f)| (p, r, Some(f))),
         // onboard keys keep the FOV they were keyed with (slider or the camera's own)
         KeyCam::Onboard { car, view } => onboard(replay, odo, onb, car, view, t).map(|(p, r, _)| (p, r, None)),
