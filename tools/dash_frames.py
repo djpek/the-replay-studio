@@ -3,7 +3,7 @@
 dash.json = {"key": <layout key>, "frames": [{field: [text, [r,g,b]]}, ...]} (from the
 studio export; "#name" entries are fractions for bars). Same layout rules, font and
 digit-height sizing as the live studio dash (crates/studio/src/dash_hud.rs)."""
-import json, os, sys
+import json, multiprocessing, os, sys
 from PIL import Image, ImageDraw, ImageFont
 
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -134,9 +134,22 @@ def render_dash_frames(dash, d, repo=REPO):
     bg = blackout(bg, layout)
     font = Fonts(os.path.join(repo, "crates", "studio", "fonts", "Oxanium.ttf"))
     os.makedirs(d, exist_ok=True)
-    for i, vals in enumerate(dash["frames"]):
-        draw_frame(bg, layout, vals, font).save(os.path.join(d, f"{i + 1:04d}.png"))
+    global _JOB
+    _JOB = (bg, layout, font, d, dash["frames"])
+    n = len(dash["frames"])
+    if n < 200:
+        for i in range(n):
+            _draw_one(i)
+    else:
+        # (forked workers share the frame list, nothing is copied)
+        with multiprocessing.get_context("fork").Pool(max(2, (os.cpu_count() or 4) - 2)) as pool:
+            pool.map(_draw_one, range(n), chunksize=32)
     return d
+
+
+def _draw_one(i):
+    bg, layout, font, d, frames = _JOB
+    draw_frame(bg, layout, frames[i], font).save(os.path.join(d, f"{i + 1:04d}.png"))
 
 
 if __name__ == "__main__":

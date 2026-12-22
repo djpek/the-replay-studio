@@ -238,10 +238,13 @@ def rig_hands(scene, root, mapping, hands, frames):
             o.shape_key_add(name="Basis", from_mix=False)
         for a in angles:
             sk = o.shape_key_add(name=f"steer_{a:+.2f}", from_mix=False)
-            data = sk.data
+            # all points at once: setting them one by one made Blender flag the
+            # whole scene as changed for each vertex (4 s a car)
+            co = np.empty(3 * len(rest), dtype=np.float32)
+            sk.data.foreach_get("co", co)
             for i in idx:
-                q = arm_deform(rest[i], ws[i], hub, axis, rim, a)
-                data[i].co = inv @ q
+                co[3 * i:3 * i + 3] = inv @ arm_deform(rest[i], ws[i], hub, axis, rim, a)
+            sk.data.foreach_set("co", co)
             sk.slider_min = 0.0
             sk.slider_max = 1.0
         # per frame: tent weights between the two neighbouring baked angles
@@ -4820,7 +4823,8 @@ def render_dash_frames(dash, out_dir, car_id):
     Blender's own Python has no PIL)."""
     d = os.path.join(out_dir, f"dash_{car_id}")
     src = os.path.join(out_dir, f"dash_{car_id}.json")
-    json.dump(dash, open(src, "w"))
+    with open(src, "w") as fh:
+        json.dump(dash, fh)
     tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash_frames.py")
     r = subprocess.run(["python3", tool, src, d], capture_output=True, text=True)
     if r.returncode != 0:
@@ -4837,6 +4841,10 @@ def apply_dash(objs, car, out_dir, frames_n):
             apply_dash(objs, dict(car, dash=dd, id=f"{car['id']}_{dd['key']}"), out_dir, frames_n)
         return
     if not dash or not dash.get("frames"):
+        return
+    if not any(sl.material and base_name(sl.material.name).removeprefix("DASHLIVE_") == dash["key"]
+               for o in objs for sl in getattr(o, "material_slots", [])):
+        print(f"dash: {dash['key']} not on car {car['id']} (interior left out), not drawn", flush=True)
         return
     try:
         d = render_dash_frames(dash, out_dir, car["id"])
@@ -5906,6 +5914,7 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6)
         import openvdb as vdb
     except Exception:  # noqa: BLE001
         return None
+    from concurrent.futures import ThreadPoolExecutor
     rng = np.random.default_rng(1000 + seed)
     parts = []                     # (frame offsets k, centres (L,3), sigma (L,), mass (L,))
     for tr in tracks:
@@ -5951,8 +5960,19 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6)
         gx = (lo[0] + (np.arange(dims[0]) + 0.5) * vs).astype(np.float32)[:, None, None]
         gy = (lo[1] + (np.arange(dims[1]) + 0.5) * vs).astype(np.float32)[None, :, None]
         gz = (lo[2] + (np.arange(dims[2]) + 0.5) * vs).astype(np.float32)[None, None, :]
-    for k in range(n_fr):
-        grid = np.zeros(tuple(dims), dtype=np.float32)
+    def one_frame(k):
+        # the box the smoke fills in this frame (a young cloud is a corner of the
+        # whole grid): only that is cleared, filled and written
+        now = []
+        for born, Ck, sig, mass in parts:
+            j = k - born
+            if 0 <= j < len(Ck) and mass[j] > 1e-4:
+                now.append((((Ck[j] - lo) / vs).astype(int), int(math.ceil(2.6 * sig[j] / vs))))
+        b0, b1 = np.zeros(3, int), np.ones(3, int)
+        if now:
+            b0 = np.clip(np.min([c - r for c, r in now], 0), 0, dims - 1)
+            b1 = np.clip(np.max([c + r + 1 for c, r in now], 0), b0 + 1, dims)
+        grid = np.zeros(tuple(b1 - b0), dtype=np.float32)
         for born, Ck, sig, mass in parts:
             j = k - born
             if j < 0 or j >= len(Ck) or mass[j] <= 1e-4:
@@ -5963,7 +5983,7 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6)
             g_ = kern.get(key)
             if g_ is None:
                 ax = np.arange(-rad, rad + 1, dtype=np.float32)
-                s_ = max(0.5, sv)
+                s_ = max(0.5, key[1])       # (the key's size, so the order frames are done in doesn't matter)
                 # a gaussian that falls to exactly zero at the kernel's edge: a plain cut-off
                 # one left a faint cube round every puff, and big puffs added up to visible boxes
                 g1 = np.maximum(0.0, np.exp(-0.5 * (ax / s_) ** 2) - math.exp(-0.5 * ((rad + 0.5) / s_) ** 2))
@@ -5978,23 +5998,29 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6)
             a1 = np.minimum(a1, dims)
             if (a1 <= a0).any():
                 continue
+            a0 = a0 - b0
+            a1 = a1 - b0
             grid[a0[0]:a1[0], a0[1]:a1[1], a0[2]:a1[2]] += mass[j] * g_[s0[0]:s1[0], s0[1]:s1[1], s0[2]:s1[2]]
         if car_box and k < len(car_box):
             # clear the car's own space (soft edges), so the dust goes round it
             (cc, cf) = car_box[k]
-            lf = np.abs((gx - cc.x) * cf.x + (gy - cc.y) * cf.y)
-            ls = np.abs(-(gx - cc.x) * cf.y + (gy - cc.y) * cf.x)
-            h = gz - cc.z
+            fx_, fy_, fz_ = gx[b0[0]:b1[0]], gy[:, b0[1]:b1[1]], gz[:, :, b0[2]:b1[2]]
+            lf = np.abs((fx_ - cc.x) * cf.x + (fy_ - cc.y) * cf.y)
+            ls = np.abs(-(fx_ - cc.x) * cf.y + (fy_ - cc.y) * cf.x)
+            h = fz_ - cc.z
             inside = (np.clip((2.5 - lf) / 0.4, 0, 1) * np.clip((1.1 - ls) / 0.3, 0, 1)
                       * np.clip((1.35 - h) / 0.3, 0, 1))
             grid *= (1.0 - inside).astype(np.float32)
         fg = vdb.FloatGrid()
-        fg.copyFromArray(grid, tolerance=2e-3)
+        fg.copyFromArray(grid, ijk=tuple(int(v) for v in b0), tolerance=2e-3)
         fg.name = "density"
         fg.saveFloatAsHalf = True
         fg.transform = vdb.createLinearTransform(matrix=[[vs, 0, 0, 0], [0, vs, 0, 0], [0, 0, vs, 0],
                                                          [float(lo[0]), float(lo[1]), float(lo[2]), 1]])
         vdb.write(os.path.join(d, f"dust_{k + 1:04d}.vdb"), grids=[fg])
+
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as ex:
+        list(ex.map(one_frame, range(n_fr)))
     vol = bpy.data.volumes.new(f"fx_smoke_{f0}")
     vol.filepath = os.path.join(d, "dust_0001.vdb")
     vol.is_sequence = True
@@ -6106,6 +6132,22 @@ def dust_trail(rng, c0, v_car, side, fps, car=None):
 
 
 _ROAD_Z = {}
+_ROAD_PARTS = []        # [world box x0 y0 z0 x1 y1 z1, object, BVH (built on first use)] of the track's meshes
+
+
+def set_road_parts(track_objs):
+    """The meshes road_z looks for the road in."""
+    _ROAD_Z.clear()
+    _ROAD_PARTS.clear()
+    for o in track_objs:
+        try:
+            if o.type != "MESH" or not o.data.polygons or o.hide_viewport:
+                continue
+            c = [o.matrix_world @ Vector(b) for b in o.bound_box]
+        except ReferenceError:      # removed since (tree cards)
+            continue
+        _ROAD_PARTS.append([min(v.x for v in c), min(v.y for v in c), min(v.z for v in c),
+                            max(v.x for v in c), max(v.y for v in c), max(v.z for v in c), o, None])
 
 
 def road_z(p, car_z):
@@ -6117,25 +6159,38 @@ def road_z(p, car_z):
     z = _ROAD_Z.get(key)
     if z is not None:
         return z
-    sc = bpy.context.scene
-    dg = _ROAD_Z.get("_dg")
-    if dg is None:
-        dg = _ROAD_Z["_dg"] = bpy.context.evaluated_depsgraph_get()
-    o = Vector((p.x, p.y, car_z + 1.5))
+    # rays against the track's own meshes only: scene.ray_cast goes through every
+    # instance (a million grass clumps and trees) for each point
+    top = car_z + 1.5
     z = car_z - 0.34
-    for _ in range(6):
-        ok, loc, nrm, idx, ob, mx = sc.ray_cast(dg, o, Vector((0, 0, -1)), distance=4.0)
-        if not ok:
-            break
-        r = ob
-        while r.parent is not None:
-            r = r.parent
-        nm = ob.name.lower()
-        if r.name.startswith("car_") or nm.startswith("fx_") or "skid" in nm or nrm.z < 0.5:
-            o = loc - Vector((0, 0, 0.002))
+    best = None
+    for part in _ROAD_PARTS:
+        x0, y0, z0, x1, y1, z1, ob = part[:7]
+        if not (x0 <= p.x <= x1 and y0 <= p.y <= y1 and z0 <= top and z1 >= top - 4.0):
             continue
-        z = loc.z
-        break
+        if part[7] is None:
+            from mathutils.bvhtree import BVHTree
+            mw = ob.matrix_world.copy()
+            mi = mw.inverted()
+            part[7] = (BVHTree.FromObject(ob, bpy.context.evaluated_depsgraph_get()), mw, mi,
+                       mi.to_3x3().transposed(), mi.to_3x3() @ Vector((0, 0, -1)))
+        bvh, mw, mi, nm_, dl = part[7]
+        o = Vector((p.x, p.y, top))
+        for _ in range(6):
+            loc, nrm, _i, _d = bvh.ray_cast(mi @ o, dl)
+            if loc is None:
+                break
+            loc = mw @ loc
+            if loc.z < top - 4.0:
+                break
+            if (nm_ @ nrm).normalized().z < 0.5:
+                o = loc - Vector((0, 0, 0.002))
+                continue
+            if best is None or loc.z > best:
+                best = loc.z
+            break
+    if best is not None:
+        z = best
     _ROAD_Z[key] = z
     return z
 
@@ -6291,6 +6346,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     dust when a tyre hits a kerb hard. Only for cars near the camera.
     shake.json 'sparks' / 'debris' (LMU_SPARKS / LMU_DEBRIS) scale them."""
     _SMOKE_OUT[0] = shot.get("out_dir")
+    set_road_parts(track_objs)
     ks, kd = shake_setting("sparks", 1.0), shake_setting("debris", 1.0)
     if ks <= 0 and kd <= 0 and shake_setting("dust", 1.0) <= 0:
         return
@@ -7698,14 +7754,16 @@ def build(shot):
             print(f"textures capped at {cyc.texture_limit_render} px", flush=True)
         # (the user's file used +2 exposure with a much dimmer sun/sky than ours)
         pass
-        # GPU does the rendering; the CPU only prepares the scene
+        # the CPU prepares the scene and denoises when that doesn't fit on the card
+        # (~9 s a frame at 4 threads): all but two threads, the desktop keeps those
         r.threads_mode = "FIXED"
-        r.threads = int(os.environ.get("LMU_BLENDER_THREADS", "4"))
+        r.threads = int(os.environ.get("LMU_BLENDER_THREADS") or max(4, (os.cpu_count() or 4) - 2))
         prefs = bpy.context.preferences.addons["cycles"].preferences
         # HIP-RT (hardware ray tracing) fails on the RX 6600 ("Failed to create
         # hiprt Global Stack Buffer") and pushes work back onto the CPU
+        # (LMU_HIPRT=1 turns it on: it does work in 5.3 when the scene fits)
         if hasattr(prefs, "use_hiprt"):
-            prefs.use_hiprt = False
+            prefs.use_hiprt = os.environ.get("LMU_HIPRT") == "1"
         device = "CPU"
         kinds = () if shot.get("cycles_cpu") or os.environ.get("LMU_CYCLES_CPU") else ("HIP", "OPTIX", "CUDA", "ONEAPI", "METAL")
         for kind in kinds:
@@ -7819,6 +7877,138 @@ def _near_tex(im):
     return NEAR_TEX_DIST.get(im.name, 1e9) < NEAR_TEX
 
 
+_TEX_SIZE = {}
+
+
+def tex_info(im):
+    """(w, h, float?) of an image from its file's header. im.size and
+    im.is_float decode the whole picture into RAM and keep it: with 1400
+    textures that was 20+ GB."""
+    if im.source != "FILE" or im.is_dirty:
+        return im.size[0], im.size[1], im.is_float
+    key = (im.name, im.filepath_raw, bool(im.packed_file))
+    if key in _TEX_SIZE:
+        return _TEX_SIZE[key]
+    head = b""
+    try:
+        if im.packed_file:
+            head = im.packed_file.data[:32]
+        else:
+            with open(bpy.path.abspath(im.filepath_raw), "rb") as fh:
+                head = fh.read(32)
+    except OSError:
+        pass
+    if head[:4] == b"\x89PNG":
+        r = (int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big"), head[24] == 16)
+    else:
+        r = (im.size[0], im.size[1], im.is_float)
+        im.buffers_free()
+    _TEX_SIZE[key] = r
+    return r
+
+
+def tex_size(im):
+    return tex_info(im)[:2]
+
+
+TEX_DIR = os.path.expanduser(os.environ.get("LMU_TEX_DIR", "~/.cache/lmu-replay-studio/textures"))
+
+
+def image_to_file(im, limit=0):
+    """Point an image at a file of its own (at most `limit` px, 0 = full size)
+    instead of a copy packed in the .blend. Cycles reads files itself: grey
+    maps take a quarter of the card's memory a Blender-held copy does, and
+    only files can be streamed by the texture cache. False when it can't be
+    (generated or edited images, sequences, odd formats)."""
+    import hashlib
+    import OpenImageIO as oiio
+    if im.source != "FILE" or im.is_dirty or tex_info(im)[2]:
+        return False
+    src = bpy.path.abspath(im.filepath_raw)
+    if im.packed_file:
+        data = im.packed_file.data
+        ext = ".jpg" if data[:2] == b"\xff\xd8" else ".png" if data[:4] == b"\x89PNG" else None
+        if ext is None:
+            return False
+        key = hashlib.sha1(data).hexdigest()[:20]
+    elif os.path.isfile(src):
+        st = os.stat(src)
+        key = hashlib.sha1(f"{os.path.abspath(src)} {st.st_size} {st.st_mtime_ns}".encode()).hexdigest()[:20]
+        data, ext = None, os.path.splitext(src)[1].lower()
+    else:
+        return False
+    stem = re.sub(r"[^\w.-]", "_", os.path.splitext(os.path.basename(im.filepath_raw.replace("\\", "/")) or im.name)[0])
+    d = os.path.join(TEX_DIR, f"{key}_{limit}")
+    os.makedirs(d, exist_ok=True)
+    if data is not None:
+        full = os.path.join(TEX_DIR, f"{key}_0", stem + ext)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        if not os.path.exists(full):
+            with open(full + ".tmp", "wb") as fh:
+                fh.write(data)
+            os.replace(full + ".tmp", full)
+        src = full
+    if not limit:
+        dst = src
+    else:
+        dst = os.path.join(d, stem + ".png")
+        if not os.path.exists(dst):
+            buf = oiio.ImageBuf(src)
+            sp = buf.spec()
+            k = limit / max(sp.width, sp.height, 1)
+            if buf.has_error or sp.width == 0:
+                return False
+            if k < 1.0:
+                buf = oiio.ImageBufAlgo.resize(buf, roi=oiio.ROI(0, max(1, int(sp.width * k)), 0, max(1, int(sp.height * k)),
+                                                                 0, 1, 0, sp.nchannels))
+            buf.set_write_format(oiio.UINT8)
+            if not buf.write(dst + ".tmp.png"):
+                return False
+            os.replace(dst + ".tmp.png", dst)
+    im.filepath_raw = dst
+    if im.packed_file:
+        im.unpack(method="REMOVE")
+    im.reload()
+    im.buffers_free()
+    return True
+
+
+def shrink_image(im, limit):
+    """Bring an image down to `limit` px: as a small file when possible (see
+    image_to_file), else in Blender's memory."""
+    try:
+        if image_to_file(im, limit):
+            return True
+    except Exception as e:  # noqa: BLE001
+        print(f"texture file {im.name}: {e}", flush=True)
+    w, h = im.size
+    k = limit / max(w, h)
+    im.scale(max(1, int(w * k)), max(1, int(h * k)))
+    return True
+
+
+def stream_liveries(scene):
+    """Liveries at full size through Cycles' texture cache: only the tiles a
+    frame shows, at the sharpness it shows them, are on the card (a full grid
+    takes ~0.1 GB instead of ~2). The cap for everything else is done with
+    small files, not Cycles' texture limit: that blurs cached textures too."""
+    r = scene.render
+    if os.environ.get("LMU_LIVERY_STREAM", "1") == "0" or not hasattr(r, "use_texture_cache"):
+        return
+    n = 0
+    for name in livery_images():
+        try:
+            n += image_to_file(bpy.data.images[name], 0)
+        except Exception as e:  # noqa: BLE001
+            print(f"livery {name}: {e}", flush=True)
+    d = os.path.join(os.path.dirname(TEX_DIR), "tx")
+    os.makedirs(d, exist_ok=True)
+    bpy.context.preferences.filepaths.texture_cache_directory = d
+    r.use_texture_cache = r.use_auto_generate_texture_cache = True
+    r.use_simplify = False
+    print(f"liveries: {n} streamed at full size", flush=True)
+
+
 def shrink_far_textures(cam_points, frames_n):
     """Downscale each image to what its nearest user can show: closest
     approach to the camera <25 m -> 2048, <120 m -> 1024, <500 m -> 512,
@@ -7872,19 +8062,19 @@ def shrink_far_textures(cam_points, frames_n):
     NEAR_TEX_DIST.clear()
     NEAR_TEX_DIST.update(near_med)
     shrunk = 0
+    paint = livery_images()
     tight = bool(scene.get("lmu_spray")) and os.environ.get("LMU_TEX_TIGHT", "0") == "1"
     for name, d in best.items():
         im = bpy.data.images.get(name)
-        if im is None or im.size[0] * im.size[1] == 0:
+        if im is None or name in paint or 0 in tex_size(im):
             continue
         cap = 2048 if d < 25 else 1024 if d < 120 else 512 if d < 500 else 256
         if tight and d >= 25:
             cap //= 2  # spray volumes need GPU memory too (8 GB card ran full)
-        w, h = im.size
+        w, h = tex_size(im)
         if max(w, h) > cap:
-            k = cap / max(w, h)
             try:
-                im.scale(max(1, int(w * k)), max(1, int(h * k)))
+                shrink_image(im, cap)
                 shrunk += 1
             except Exception:  # noqa: BLE001
                 pass
@@ -7900,13 +8090,30 @@ def tex_full_exceeds(budget):
     return tex + geo >= budget
 
 
+def livery_images():
+    """Names of the cars' paint textures (body and number / sponsor decals,
+    colour only: their AO and finish maps can be small, nobody reads those)."""
+    out = set()
+    for m in bpy.data.materials:
+        if not m.users or not m.node_tree or not re.match(r"(DASHLIVE_)?WC(CARBODY|EXTRA\d)", m.name, re.I):
+            continue
+        bs = principled(m)
+        for n in m.node_tree.nodes:
+            if n.type == "TEX_IMAGE" and n.image and n.image.colorspace_settings.name != "Non-Color" and \
+                    not re.search(r"__(ao|normal|rough|metal|orm)|finish", n.image.name, re.I):
+                out.add(n.image.name)
+    return out
+
+
 def cap_textures(limit):
     """Downscale every image bigger than `limit` px, except the road / kerb
-    surfaces and what's right at the camera. Returns (shrunk, kept)."""
+    surfaces, what's right at the camera and the liveries (streamed, see
+    stream_liveries). Returns (shrunk, kept)."""
     shrunk = kept = 0
+    paint = livery_images()
     for im in bpy.data.images:
-        w, h = im.size
-        if max(w, h) <= limit or w * h == 0:
+        w, h = tex_size(im)
+        if max(w, h) <= limit or w * h == 0 or im.name in paint:
             continue
         if ROAD_TEX.match(im.name) or ROAD_TEX.match(os.path.basename(im.filepath or "")):
             kept += 1       # road / kerb surfaces stay sharp
@@ -7915,9 +8122,8 @@ def cap_textures(limit):
         if max(w, h) <= lim:
             kept += 1
             continue
-        k = lim / max(w, h)
         try:
-            im.scale(max(1, int(w * k)), max(1, int(h * k)))
+            shrink_image(im, lim)
             shrunk += 1
         except Exception:  # noqa: BLE001
             pass
@@ -7982,13 +8188,16 @@ def estimate_vram(limit):
                     if n.type in ("TEX_IMAGE", "TEX_ENVIRONMENT") and n.image:
                         imgs.add(n.image)
     tex = 0
+    paint = livery_images()
     for im in imgs:
-        w, h = im.size
+        w, h = tex_size(im)
         if w * h == 0:
             continue
         lim = max(limit, NEAR_TEX_CAP) if limit and _near_tex(im) else limit
+        if im.name in paint:
+            lim = 512       # streamed: only what's on screen is on the card
         k = min(1.0, lim / max(w, h)) if lim else 1.0
-        bpp = 8 if im.is_float else 4
+        bpp = 8 if tex_info(im)[2] else 4
         tex += int(w * k) * int(h * k) * bpp
     geo = tris * 120  # vertices, normals, uvs, BVH nodes
     return tex, geo, len(imgs), tris
@@ -8016,10 +8225,15 @@ def fit_to_vram(scene, shot):
         if tex + geo < budget:
             cyc.texture_limit_render = limit
             say("STAGE", f"fits the GPU with {limit} px textures (~{(tex + geo) / 2**30:.1f} GB)")
+            if tex + geo > 2.5 * 2**30 and hasattr(cyc, "denoising_use_gpu") and os.environ.get("LMU_GPU_DENOISE") != "1":
+                # the denoiser wants ~1.5 GB more than this counts: a two-lap Spa
+                # frame that didn't fit took 5 minutes instead of 45 s
+                cyc.denoising_use_gpu = False
+                print("denoising on the CPU (big scene)", flush=True)
             # Full-size textures when they fit (the user's preference). When the
             # estimate needs a cap, apply it (shrinking by hand keeps the road
             # sharp): skipping it overfilled the card and hung the GPU.
-            biggest = max((max(im.size) for im in bpy.data.images if im.size[0]), default=0)
+            biggest = max((max(tex_size(im)) for im in bpy.data.images if im.users and 0 not in tex_size(im)), default=0)
             if scene.render.use_simplify or int(limit) < biggest and int(limit) < 2048 or \
                     int(limit) < biggest and tex_full_exceeds(budget):
                 scene.render.use_simplify = False
@@ -8047,6 +8261,42 @@ if _render_stats not in bpy.app.handlers.render_stats:
 
 
 WINDSCREEN_DIRT = float(os.environ.get("LMU_WINDSCREEN_DIRT", "1.0"))
+
+
+def clear_from_inside(mat):
+    """The game's outer windscreen is a grey, ~30 % opaque sheet. Lit as a
+    diffuse surface each of its flat triangles catches a low sun differently:
+    big triangles over the whole onboard view. From inside, its window area is
+    clear glass (the inner layer carries the dirt); banner, frame and stickers
+    (nearly opaque in the texture) stay, and so does the view from outside."""
+    nt = mat.node_tree
+    bs = principled(mat)
+    out = next((x for x in nt.nodes if x.type == "OUTPUT_MATERIAL" and x.inputs["Surface"].is_linked), None)
+    if bs is None or out is None or not bs.inputs["Alpha"].is_linked or nt.nodes.get("lmu_clear_inside"):
+        return False
+    N, L = nt.nodes.new, nt.links.new
+    solid = N("ShaderNodeMapRange")
+    solid.interpolation_type = "SMOOTHSTEP"
+    solid.inputs["From Min"].default_value = 0.6
+    solid.inputs["From Max"].default_value = 0.85
+    solid.inputs["To Min"].default_value = 1.0
+    solid.inputs["To Max"].default_value = 0.0
+    L(bs.inputs["Alpha"].links[0].from_socket, solid.inputs["Value"])
+    geo = N("ShaderNodeNewGeometry")
+    fac = N("ShaderNodeMath")
+    fac.operation = "MULTIPLY"
+    L(geo.outputs["Backfacing"], fac.inputs[0])
+    L(solid.outputs[0], fac.inputs[1])
+    tr = N("ShaderNodeBsdfTransparent")
+    tr.inputs["Color"].default_value = (0.93, 0.95, 0.94, 1.0)     # laminated glass: a slight green-grey tint
+    mx = N("ShaderNodeMixShader")
+    mx.name = "lmu_clear_inside"
+    old = out.inputs["Surface"].links[0].from_socket
+    L(fac.outputs[0], mx.inputs["Fac"])
+    L(old, mx.inputs[1])
+    L(tr.outputs[0], mx.inputs[2])
+    L(mx.outputs[0], out.inputs["Surface"])
+    return True
 
 
 def dirty_windscreen(root):
@@ -8130,6 +8380,8 @@ def dirty_windscreen(root):
                 mx = N("ShaderNodeMixShader")
                 L(amt.outputs[0], mx.inputs["Fac"]); L(orig, mx.inputs[1]); L(dirt.outputs[0], mx.inputs[2])
                 L(mx.outputs[0], out.inputs["Surface"])
+                if re.search(r"OUT\b", base_name(m.name), re.I):
+                    clear_from_inside(c)
                 made[m.name] = c
             slot.link = "OBJECT"
             slot.material = made[m.name]
@@ -8229,6 +8481,11 @@ def add_fan_fence(scene, shot):
     L(mix.outputs[0], out.inputs["Surface"])
     set_blend(mat, "CLIP")  # writes depth, so depth of field blurs it
     made = 0
+    # one plane shared by every panel. (bpy.ops.mesh.primitive_plane_add updates the
+    # whole scene each time: ~1 s a panel with a forest in it, 2 h on a two-lap shot)
+    me = bpy.data.meshes.new("catch_fence")
+    me.from_pydata([(-.5, -.5, 0), (.5, -.5, 0), (.5, .5, 0), (-.5, .5, 0)], [], [(0, 1, 2, 3)])
+    me.materials.append(mat)
     for a, b in spots:
         c = cf[(a + b) // 2]
         pos = cv(c[0:3])
@@ -8237,17 +8494,12 @@ def add_fan_fence(scene, shot):
         if fwd.length < 1e-3:
             continue
         fwd.normalize()
-        bpy.ops.mesh.primitive_plane_add(size=1.0)
-        pl = bpy.context.object
-        for col in list(pl.users_collection):
-            col.objects.unlink(pl)
+        pl = bpy.data.objects.new(f"catch_fence_{made}", me)
         scene.collection.objects.link(pl)
-        pl.name = f"catch_fence_{made}"
         pl.scale = (26.0, 3.6, 1.0)
         pl.location = pos + fwd * 2.2 + Vector((0, 0, 0.3))
         # plane's normal (local z) faces the camera, local y up
         pl.rotation_euler = (-fwd).to_track_quat("Z", "Y").to_euler()
-        pl.data.materials.append(mat)
         pl.visible_shadow = False
         made += 1
     print(f"fan camera: catch fence at {made} spot(s)", flush=True)
@@ -8486,6 +8738,71 @@ def jellyfin_sync(out):
         print(f"jellyfin sync failed: {e}", flush=True)
 
 
+def action_curves(act):
+    """All fcurves of an action, old style or layered (Blender 4.4+)."""
+    if hasattr(act, "fcurves"):
+        return list(act.fcurves)
+    return [fc for la in act.layers for st in la.strips for cb in st.channelbags for fc in cb.fcurves]
+
+
+def still_things_no_blur(scene):
+    """Object motion blur off on everything that never moves (track, trees,
+    grass, buildings). The camera's own blur still smears them; with it on,
+    Cycles keeps motion data for ~a million instances and a whole-lap scene
+    doesn't fit in 8 GB. LMU_STILL_BLUR=1 leaves it as it was."""
+    if os.environ.get("LMU_STILL_BLUR") == "1" or not scene.render.use_motion_blur:
+        return
+    known = {}
+
+    def moves(ob):
+        if ob.name in known:
+            return known[ob.name]
+        ad = ob.animation_data
+        mv = bool(ob.constraints) or bool(ad and (ad.drivers or ad.nla_tracks))
+        if not mv and ad and ad.action:
+            mv = any(fc.data_path not in ("hide_render", "hide_viewport") for fc in action_curves(ad.action))
+        if not mv and ob.data is not None:
+            sk = getattr(ob.data, "shape_keys", None)
+            mv = bool(sk and sk.animation_data)
+        if not mv and ob.parent is not None:
+            mv = moves(ob.parent)
+        known[ob.name] = mv
+        return mv
+
+    off = kept = 0
+    for ob in bpy.data.objects:
+        if ob.type not in {"MESH", "CURVE", "CURVES", "POINTCLOUD", "EMPTY"}:
+            continue
+        if ob.name.startswith(("fx_", "car_", "rain", "spray", "lmu_rain", "lmu_spray")) or moves(ob):
+            kept += 1
+            continue
+        ob.cycles.use_motion_blur = False
+        off += 1
+    print(f"motion blur: off on {off} still objects, kept on {kept}", flush=True)
+
+
+def merge_same_images():
+    """Cars loaded from separate files bring their own copy of the same
+    texture (name.001, ...): use one copy of each on the card."""
+    import hashlib
+    first, gone, mb = {}, [], 0.0
+    for im in bpy.data.images:
+        if im.source != "FILE" or im.is_dirty or not im.users or not im.packed_file:
+            continue
+        # (im.size would decode every texture into RAM: the file data is enough)
+        key = (hashlib.sha1(im.packed_file.data).digest(), im.colorspace_settings.name, im.alpha_mode)
+        if key in first:
+            im.user_remap(first[key])
+            mb += im.packed_file.size / 1e6
+            gone.append(im)
+        else:
+            first[key] = im
+    n = len(gone)
+    for im in gone:
+        bpy.data.images.remove(im)
+    print(f"images: {n} duplicates merged ({mb:.0f} MB of files), {len(bpy.data.images)} left", flush=True)
+
+
 def gpu_crash_restart(e):
     """AMD HIP faults ('Launch failed in HIP queue', 'Illegal address') hit
     about 1 in 6 night Cycles renders on Dec 5, with settings that render
@@ -8586,11 +8903,18 @@ def main():
         pass
     build(shot)
     scene0 = bpy.context.scene
+    try:
+        merge_same_images()
+        if scene0.render.engine == "CYCLES":
+            still_things_no_blur(scene0)
+    except Exception as e:  # noqa: BLE001
+        print(f"scene slimming failed: {e}", flush=True)
     if os.environ.get("LMU_NO_FIT"):
         # CPU previews: no GPU to fit, and the resized copies cost RAM
         say("STAGE", "texture fitting skipped (LMU_NO_FIT)")
     elif scene0.render.engine == "CYCLES":
         fit_to_vram(scene0, shot)
+        stream_liveries(scene0)
     else:
         # EEVEE keeps every texture on the GPU too: same distance-based shrink
         say("STAGE", "fitting textures to the GPU")
