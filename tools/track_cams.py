@@ -35,7 +35,7 @@ def parse(path):
         if m[1] == "ActivationLocation":
             cur["act"].append(v + [10.0])
         elif m[1] == "ActivationRadius" and cur["act"]:
-            cur["act"][-1][3] = v[0]
+            cur["act"][-1][3] = abs(v[0])          # (one Bahrain spot says -13)
         elif m[1] == "ControlPoint":
             cur["ctrl"].append(v)
         else:

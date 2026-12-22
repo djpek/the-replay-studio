@@ -117,20 +117,21 @@ fn cuts(replay: &vcr::Replay, cams: &[GameCam], car: u8, set: u8) -> Cuts {
                     let k = if d.length_squared() > 1e-4 { ((c - q).dot(d) / d.length_squared()).clamp(0.0, 1.0) } else { 1.0 };
                     let e = q + d * k - c;
                     // (the spots sit on the ideal line; cars run a few metres either side of it)
-                    if e.y.abs() < 15.0 { e.with_y(0.0).length() / (a[3] + 4.0) } else { 9.9 }
+                    if e.y.abs() < 15.0 { e.with_y(0.0).length() / (a[3].abs() + 4.0) } else { 9.9 }
                 }).fold(9.9, f32::min)
             };
             let cur = out.last().map(|(t0, i)| (*t0, *i));
             let near = |i: usize| p.distance(travel(&cams[i], 0.0));
             let want = if set == DRONE || cur.is_none() {
-                mine.iter().copied().min_by(|a, b| near(*a).total_cmp(&near(*b)))
+                // (no drone shot anywhere near: a trackside camera takes over, below)
+                mine.iter().copied().filter(|i| cur.is_none() || near(*i) < 380.0).min_by(|a, b| near(*a).total_cmp(&near(*b)))
             } else {
                 mine.iter().copied().map(|i| (depth(i), i)).filter(|x| x.0 < 1.0).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
             };
             // sets 3 and 4 leave stretches of some tracks uncovered: once the car is far off and still
             // driving away, borrow the camera of another set until this one picks it up again
             let want = want.or_else(|| {
-                let (_, i) = cur.filter(|_| set != DRONE)?;
+                let (_, i) = cur?;
                 let eye = travel(&cams[i], 0.0);
                 if eye.distance(p) < 280.0 || eye.distance(p) < eye.distance(q) {
                     return None;
