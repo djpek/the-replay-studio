@@ -855,6 +855,113 @@ def motion_strength():
         return 1.0
 
 
+def find_impacts(pos, present, fps):
+    """Crashes and contact: the car's speed or direction changes harder than tyres and brakes can
+    (a GT3 manages ~2 g, a prototype ~3.5). Returns [(frame, g)]."""
+    n = len(pos)
+    w = max(1, int(round(0.1 * fps)))
+    if n < 8 * w:
+        return []
+    p = np.where(present[:, None], pos, 0.0)[:, [0, 2]]
+    q = np.stack([np.convolve(p[:, j], np.ones(3) / 3, "same") for j in (0, 1)], 1)
+    v = (q[w:] - q[:-w]) * fps / w
+    g = np.zeros(n)
+    g[w:n - w] = np.linalg.norm(v[w:] - v[:-w], axis=1) * fps / w / 9.81
+    fast = np.linalg.norm(v, axis=1) > 110                   # a jump in the replay, not a crash
+    for i in np.flatnonzero(fast):
+        g[max(0, i - w):i + 2 * w + 1] = 0
+    for i in np.flatnonzero(~present):
+        g[max(0, i - 2 * w):i + 2 * w + 1] = 0
+    g[:2 * w] = g[-2 * w:] = 0
+    out, i = [], 0
+    while i < n:
+        if g[i] > 4.0:
+            e = min(n, i + int(0.7 * fps))
+            m = i + int(g[i:e].argmax())
+            out.append((m, float(g[m])))
+            i = e
+        else:
+            i += 1
+    return out
+
+
+def impact_sound(impacts, fps, n, inside, seed=0):
+    """What a crash sounds like: a crack that is over in a few ms, the body's boom, carbon and
+    fibreglass crunching, then pieces landing. A 4 g nudge is a knock, 15 g+ a bang that overloads
+    any microphone. Level 1 = as loud as the engine at full song."""
+    from scipy.signal import butter, sosfilt, fftconvolve
+    out = np.zeros(n)
+    for f, g in impacts:
+        rng = np.random.default_rng(int(f) * 7 + seed)
+        k = float(np.clip((g - 2.5) / 12.0, 0.08, 1.3))                    # how bad
+        m = int(SR * (0.5 + 1.6 * k))
+        t = np.arange(m) / SR
+        bp = lambda x, lo, hi: sosfilt(butter(2, [lo, hi], "band", fs=SR, output="sos"), x)
+        nz = lambda: rng.standard_normal(m)
+        crack = bp(nz(), 500, 7000) * np.exp(-t / (0.006 + 0.012 * k)) * (1 - np.exp(-t / 0.0004)) * 3.0
+        f0 = rng.uniform(52, 70)                                           # the shell: drops in pitch as it gives way
+        boom = np.sin(2 * np.pi * np.cumsum(f0 * (1 + 0.9 * np.exp(-t / 0.03))) / SR) * np.exp(-t / (0.07 + 0.08 * k)) * 2.6
+        slap = bp(nz(), 110, 480) * np.exp(-t / (0.035 + 0.05 * k)) * 3.2
+        # crunch: hundreds of little breaks, dense at first
+        ev = rng.random(m) < (900 * k * np.exp(-t / (0.10 + 0.22 * k)) + 60 * k * np.exp(-t / 0.5)) / SR
+        ex = ev * rng.lognormal(0, 0.8, m)
+        crunch = np.zeros(m)
+        for lo, hi, dec, w_ in ((280, 900, 0.012, 1.0), (900, 2600, 0.006, 0.9), (2600, 7000, 0.003, 0.6)):
+            L = int(SR * dec * 6)
+            ir = bp(rng.standard_normal(L + 400), lo, hi)[400:] * np.exp(-np.arange(L) / (SR * dec))
+            crunch += fftconvolve(ex, ir / (np.sqrt((ir ** 2).sum()) + 1e-9))[:m] * w_
+        crunch *= 1.1 * np.sqrt(np.clip(k, 0.1, 1.2))
+        y = crack + boom + slap + crunch
+        y = np.tanh(y * (0.7 + 1.1 * k)) * (0.5 + 3.4 * k)                    # the mic and the air both run out of room
+        if inside:
+            y = y * 1.15
+        a = int(f / fps * SR)
+        out[a:a + m] += y[:max(0, n - a)]
+    return out
+
+
+BANGS = []         # (sample, strength 0..1.3, bottoming) of the car the cockpit mic rides in
+# how far a really hard hit sticks out of the rest, per band (Hz lo, hi, dB, seconds): sausage kerbs and
+# the floor hitting the road in eight real GT3 onboards. The boom outlasts the crack.
+BANG_BANDS = ((38, 110, 12.5, 0.060), (110, 300, 6.5, 0.035), (300, 800, 9.0, 0.028),
+              (800, 2000, 9.5, 0.022), (2000, 5000, 10.5, 0.018), (5000, 10000, 11.0, 0.016))
+
+
+def bangs(mix, hits):
+    """The bang through the floor when the car lands on a kerb or bottoms out, added to the finished
+    cockpit sound so each band jumps as much as in a real onboard, whatever the car."""
+    from scipy.signal import butter, sosfilt
+    n = len(mix)
+    add = np.zeros((n, 2))
+    lv = []
+    for lo, hi, _, _ in BANG_BANDS:
+        y = sosfilt(butter(3, [lo, hi], "band", fs=SR, output="sos"), mix.mean(1))
+        e = np.convolve(y ** 2, np.ones(SR // 2) / (SR // 2), "same")
+        lv.append(np.sqrt(e))
+    for at, k, bottom in hits:
+        rng = np.random.default_rng(at)
+        m = int(SR * 0.45)
+        if at + m >= n:
+            continue
+        t = np.arange(m) / SR
+        two = rng.uniform(0.028, 0.05)                                   # front wheels, then the rear a moment later
+        for (lo, hi, db, dec), l in zip(BANG_BANDS, lv):
+            d = dec * (0.8 + 0.5 * k) * (2.2 if bottom and lo >= 800 else 1.0)          # the floor scrapes on a little
+            env = np.exp(-t / d) * (1 - np.exp(-t / (0.0006 if lo >= 300 else 0.003)))
+            env2 = np.where(t > two, np.exp(-(t - two) / d), 0) * 0.45
+            sos = butter(3, [lo, hi], "band", fs=SR, output="sos")
+            a = l[at] * math.sqrt(max(0.0, 10 ** (db * min(k, 1.3) / 10) - 1)) * 1.5
+            mid = rng.standard_normal(m + 2000)
+            for c in (0, 1):
+                w = sosfilt(sos, 0.8 * mid + 0.6 * rng.standard_normal(m + 2000))[2000:]
+                w /= np.sqrt((w ** 2).mean()) + 1e-12
+                if lo < 100:
+                    f = rng.uniform(52, 74) if c == 0 else f
+                    w = 0.5 * w + 1.2 * np.sin(2 * np.pi * np.cumsum(f * (1 + 0.5 * np.exp(-t / 0.02))) / SR)
+                add[at:at + m, c] += w * (env + env2) * a
+    return mix + add
+
+
 HITS = []          # (sample, strength) of the last chassis_hits call, for chassis_rattle
 
 
@@ -890,6 +997,10 @@ def chassis_hits(pos, present, fps, n, level, seed=11, gvert=None):
              if mag[i] >= mag[max(0, i - 1)] and mag[i] >= mag[min(len(mag) - 1, i + 1)]]
     print(f"  chassis hits: {len(peaks)} (x{k:.2f})")
     HITS.clear()
+    BANGS.clear()
+    for i in sorted(np.flatnonzero(mag > 4.2), key=lambda i: -mag[i]):
+        if all(abs(i * dt * SR - b[0]) > 0.13 * SR for b in BANGS):
+            BANGS.append((int(i * dt * SR), float(np.clip((mag[i] - 3.0) / 6.0, 0.2, 1.3)), bool(hp[i] > 6.0)))
     for i in peaks:
         a = min(3.0, (mag[i] - 4.0) / 12.0)
         if a > 0.02 and int(i * dt * SR) < n:
@@ -1032,6 +1143,10 @@ def onboard_mic(mix, speed, cockpit=False, car=None, rpm=None, thr=None):
         out = out + engine_notes(rpm, thr, car["notes"], len(out)) * float(np.sqrt(np.mean(out ** 2)))
     if cockpit and car:                                   # this car's own onboard, not the 720S
         out = band_eq(out, car["hz"], car["db"])
+    if cockpit and BANGS and os.environ.get("LMU_BANGS", "1") != "0":
+        g = float(os.environ.get("LMU_BANGS", "1"))
+        out = bangs(out, [(a, k * g, b) for a, k, b in BANGS])
+        print(f"  {len(BANGS)} hard hits through the floor (kerbs, bottoming out)")
     # camera AGC-style compression (RMS envelope, ~3:1 above threshold) + soft clip
     env = np.sqrt(np.convolve((out ** 2).mean(1), np.ones(int(SR * 0.3)) / int(SR * 0.3), mode="same")) + 1e-9
     thr = np.percentile(env, 40)
@@ -1379,6 +1494,12 @@ def main():
         if not (cockpit_bank and _rides) or os.environ.get("LMU_GAME_RATTLE") == "1":
             mono = mono + kerb_rumble(spd, kerb_f_emit, k_lvl, n, seed=int(car.get("id", 0)) + 3)
         src_mono = mono
+        if os.environ.get("LMU_IMPACTS", "1") != "0":
+            imp = find_impacts(pos, present, fps)
+            if imp:
+                print(f"  car {car.get('id', '?')}: " + ", ".join(f"hit at {f / fps:.1f} s ({g:.0f} g)" for f, g in imp))
+                mono = mono + (impact_sound(imp, fps, n, cockpit_bank and _rides, seed=int(car.get("id", 0) or 0))
+                               * float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_IMPACT_GAIN", "2.5"))).astype(np.float32)
         # Doppler pitch: resample the mono signal along emitted time
         src = t_emit * SR
         i0 = np.clip(src.astype(np.int64), 0, n - 2)
