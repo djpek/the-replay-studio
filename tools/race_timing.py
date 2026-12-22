@@ -1,141 +1,151 @@
-"""Running order and gaps of a shot, frame by frame: the cars' positions from the replay give how far
-round each one is, the game's result file (UserData/Log/Results/*.xml) gives the lap it is on.
+"""Running order, gaps, laps and pit visits of a whole race, from a replay and the game's result file.
 
-  python3 race_timing.py SHOT.json RESULT.xml OUT.json
+  python3 race_timing.py REPLAY.Vcr OUT.json [RESULT.xml]      (finds the result file itself if not given)
+
+The replay gives every car's position (vcrdump --positions), the result file (UserData/Log/Results/*.xml)
+when each lap began. Together: how far each car has gone, so who is ahead of whom, and by how much time.
 """
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import numpy as np
 
+ROOT = Path(__file__).resolve().parent.parent
+LMU = Path.home() / ".steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData"
+
 
 def read_result(path):
-    """[{name, number, team, laps: [(lap, start time, position at its end, lap time)]}], track length."""
-    root = ET.fromstring(re.sub(r"&(?!amp;|lt;|gt;|quot;|apos;|#)", "&amp;", re.sub(r"<!DOCTYPE.*?\]>", "", open(path, encoding="utf-8", errors="replace").read(), flags=re.S)))
-    rr = root.find("RaceResults")
+    txt = re.sub(r"<!DOCTYPE.*?\]>", "", open(path, encoding="utf-8", errors="replace").read(), flags=re.S)
+    rr = ET.fromstring(re.sub(r"&(?!amp;|lt;|gt;|quot;|apos;|#)", "&amp;", txt)).find("RaceResults")
     out = []
     for d in rr.iter("Driver"):
+        if d.find("Name") is None:
+            continue
         g = lambda k: (d.findtext(k) or "").strip()
         laps = []
         for l in d.findall("Lap"):
             try:
-                laps.append((int(l.get("num")), float(l.get("et")), int(l.get("p") or 0), float(l.text) if re.match(r"^\s*\d", l.text or "") else None))
+                laps.append((int(l.get("num")), float(l.get("et"))))
             except (TypeError, ValueError):
                 pass
-        out.append({"minutes": float(rr.findtext("RaceTime") or 0), "name": g("Name"), "number": g("CarNumber"), "team": g("TeamName"), "grid": int(g("GridPos") or 0), "laps": laps, "class": g("CarClass"), "car": g("CarType")})
-    return out, float(rr.findtext("TrackLength") or 0), rr.findtext("TrackVenue")
+        out.append({"name": g("Name"), "number": g("CarNumber"), "team": g("TeamName"), "grid": int(g("GridPos") or 0), "laps": laps,
+                    "class": g("CarClass"), "car": g("CarType"), "pits": int(g("Pitstops") or 0)})
+    return {"drivers": out, "race": rr.find("Race") is not None, "venue": rr.findtext("TrackVenue") or "", "minutes": float(rr.findtext("RaceTime") or 0),
+            "set_laps": int(rr.findtext("RaceLaps") or 0)}
 
 
-def centre_line(p, fps, line):
-    """One lap of a car's path from the start line, a point every ~2 m, and its length."""
-    step = np.r_[0, np.linalg.norm(np.diff(p, axis=0), axis=1)]
-    s = np.cumsum(step)
-    near = np.linalg.norm(p - line, axis=1)
-    hits = [i for i in range(1, len(p) - 1) if near[i] < 30 and near[i] <= near[i - 1] and near[i] < near[i + 1]]
-    if len(hits) < 2 or s[hits[1]] - s[hits[0]] < 1000:
-        return None
-    a, b = hits[0], hits[1]
-    q = np.arange(s[a], s[b], 2.0)
-    return np.stack([np.interp(q, s, p[:, k]) for k in (0, 1, 2)], 1), s[b] - s[a], hits
+def find_result(names, near, folder=LMU / "Log/Results"):
+    """The race result with the same drivers, written closest to the replay's own time."""
+    best = None
+    for f in folder.glob("*R*.xml"):
+        away = abs(f.stat().st_mtime - near)
+        if away > 6 * 3600:
+            continue
+        try:
+            r = read_result(f)
+        except ET.ParseError:
+            continue
+        same = len({d["name"] for d in r["drivers"]} & names) / max(1, len(names))
+        if r["race"] and same > 0.5 and (best is None or (same, -away) > best[0]):
+            best = ((same, -away), f)
+    return best and best[1]
 
 
-def along(p, line, length):
-    """Distance round the lap (0..length) of each position."""
+def positions(replay, hz=5):
+    with tempfile.NamedTemporaryFile(dir=Path.home() / ".cache") as t:
+        subprocess.run([str(ROOT / "target/release/vcrdump"), str(replay), "--positions", t.name, str(hz)], check=True)
+        b = open(t.name, "rb")
+        head = json.loads(b.readline())
+        return head, np.frombuffer(b.read(), "<f4").reshape(len(head["cars"]), head["n"], 3).astype(float)
+
+
+def build(replay, result=None):
     from scipy.spatial import cKDTree
-    d, i = cKDTree(line).query(p)
-    return i * length / len(line), d
-
-
-def build(shot, result):
-    fps, n, t0 = float(shot["fps"]), shot["frame_count"], float(shot["start_time"])
-    t = t0 + np.arange(n) / fps
-    drivers, _, venue = read_result(result)
-    by = {d["name"]: d for d in drivers}
-    P, D = {}, {}
-    for c in shot["cars"]:
-        d = by.get(c["name"])
-        if d and d["laps"] and len(c["frames"]) >= n and all(c["frames"][:n]):
-            P[c["id"]] = np.array([f[:3] for f in c["frames"][:n]], float)
-            D[c["id"]] = d
-    # the start line: where cars are when a lap begins (many crossings, the median point)
-    pts = []
-    for i, d in D.items():
-        for lap, et, _p, _lt in d["laps"]:
-            if t[0] < et < t[-1] and lap > 1:
-                k = (et - t0) * fps
-                pts.append([np.interp(k, np.arange(n), P[i][:, a]) for a in range(3)])
+    head, P = positions(replay)
+    hz, t = head["hz"], head["start"] + np.arange(head["n"]) / head["hz"]
+    result = result or find_result({c["name"] for c in head["cars"]}, os.stat(replay).st_mtime)
+    if not result:
+        raise SystemExit("No race result file for this replay (only races have running order and gaps).")
+    R = read_result(result)
+    by = {d["name"]: d for d in R["drivers"]}
+    cars = [(i, c, by[c["name"]]) for i, c in enumerate(head["cars"]) if c["name"] in by and by[c["name"]]["laps"]]
+    # where cars are when a lap begins = the line
+    pts = [P[i][int((et - t[0]) * hz)] for i, _c, d in cars for lap, et in d["laps"][1:] if t[0] < et < t[-1] - 1]
+    pts = np.array([p for p in pts if np.isfinite(p).all()])
     if len(pts) < 5:
-        raise SystemExit(f"only {len(pts)} line crossings in this shot: is it the right result file ({venue})?")
-    pts = np.array(pts)
+        raise SystemExit(f"{Path(result).name} doesn't fit this replay")
     line = np.median(pts, 0)
-    print(f"{venue}: {len(D)} cars, {len(pts)} line crossings, spread {np.median(np.linalg.norm(pts - line, axis=1)):.1f} m")
-    ref = next(filter(None, (centre_line(P[i], fps, line) for i in P)))
-    path, length, _h = ref
-    print(f"lap {length:.0f} m")
-    prog = {}
-    for i in P:
-        s, off = along(P[i], path, length)
-        starts = np.array([et for _l, et, _p, _x in D[i]["laps"]])
-        nums = np.array([l for l, *_ in D[i]["laps"]])
-        lap = nums[np.clip(np.searchsorted(starts, t, "right") - 1, 0, len(nums) - 1)].astype(float)
-        # the crossing time and the nearest point can disagree for a moment at the line
-        # (the grid stands behind the line when lap 1 is started)
-        lap += np.where((s > length * 0.9) & (_since(t, starts) < np.where(t < starts[min(1, len(starts) - 1)], 25, 3)), -1, 0)
-        lap += np.where((s < length * 0.1) & (_until(t, starts) < 3), 1, 0)
-        lap += np.where(t < starts[0], np.where(s > length * 0.5, -1, 0), 0)
-        gone = t > starts[-1] + 300
-        prog[i] = np.where(gone, -1, np.maximum.accumulate(lap + s / length))
-    ids = sorted(prog)
-    M = np.stack([prog[i] for i in ids])
-    order = np.argsort(-M, axis=0, kind="stable")
-    lead = M.max(0)
-    rows = []
-    for f in range(0, n, max(1, int(fps // 2))):
-        cur, L = [], lead[f]
-        ahead = None
+    # one clean racing lap: the fastest between two line crossings
+    laps = [(b[1] - a[1], i, a[1], b[1]) for i, _c, d in cars for a, b in zip(d["laps"][1:], d["laps"][2:]) if t[0] < a[1] and b[1] < t[-1] and b[1] - a[1] > 20]
+    ref = min(laps)
+    k0, k1 = int((ref[2] - t[0]) * hz), int((ref[3] - t[0]) * hz)
+    q = P[ref[1]][k0:k1 + 1]
+    s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
+    L = s[-1]
+    way = np.stack([np.interp(np.arange(0, L, 2.0), s, q[:, a]) for a in range(3)], 1)
+    tree = cKDTree(way)
+    print(f"{Path(result).name}: {R['venue']}, {len(cars)} cars, lap {L:.0f} m, line found from {len(pts)} crossings (within {np.median(np.linalg.norm(pts - line, axis=1)):.0f} m)")
+    green = min(d["laps"][0][1] for _i, _c, d in cars)
+    M, pit = [], []
+    for i, _c, d in cars:
+        p = np.where(np.isfinite(P[i]), P[i], 1e6)
+        off, j = tree.query(p)
+        x = j * 2.0 / L
+        x[off > 1e4] = 0
+        st = np.array([e for _n, e in d["laps"]])
+        nm = np.array([n for n, _e in d["laps"]], float)
+        k = np.searchsorted(st, t, "right") - 1
+        lap = np.where(k >= 0, nm[np.clip(k, 0, None)], nm[0])
+        since = np.where(k >= 0, t - st[np.clip(k, 0, None)], 1e9)
+        until = np.where(k + 1 < len(st), st[np.clip(k + 1, None, len(st) - 1)] - t, 1e9)
+        lap = lap - ((x > 0.9) & (since < np.where(k <= 0, 25, 4))) + ((x < 0.1) & (until < 4) & (k >= 0))
+        lap = np.where(k < 0, nm[0] - (x > 0.5), lap)
+        v = np.r_[0, np.linalg.norm(np.diff(p, axis=0), axis=1)] * hz
+        pit.append((off > 9) & (v < 24) & ((x < 0.12) | (x > 0.88)) & (t > green + 60))
+        g = lap + x
+        g[~np.isfinite(P[i]).all(1)] = -1
+        # a car's distance only grows (a spin or a tow back must not reorder the field)
+        M.append(np.where(g < 0, -1, np.maximum.accumulate(np.where(t < green, -9, g))))
+        M[-1] = np.where((t < green) & (g >= 0), g, M[-1])
+    M, pit = np.array(M), np.array(pit)
+    step = max(1, int(hz // 2))
+    rows, order = [], np.argsort(-M, axis=0, kind="stable")
+
+    def gap(a, b, f):
+        """Seconds car b is behind car a: how long ago a was where b is now. Whole laps count as laps."""
+        d = M[a, f] - M[b, f]
+        if d <= 0:
+            return 0.0, 0
+        h = M[a, :f + 1]
+        lo = max(0, int((green - t[0]) * hz))
+        k = lo + np.searchsorted(h[lo:], M[b, f]) if f > lo else np.searchsorted(h, M[b, f])
+        k = min(max(k, 1), f)
+        w = 0 if h[k] <= h[k - 1] else (M[b, f] - h[k - 1]) / (h[k] - h[k - 1])
+        return max(0.0, (f - (k - 1 + min(1, max(0, w)))) / hz), int(d)
+
+    for f in range(0, len(t), step):
+        if t[f] < green - 60:
+            continue
+        cur, ahead = [], None
         for r in order[:, f]:
-            i = ids[r]
             if M[r, f] < 0:
                 continue
-            gap = _behind(lead, L, M[r, f], f, fps, D, ids, i, order[0, f])
-            it = None if ahead is None else _behind(M[ahead], M[ahead, f], M[r, f], f, fps, D, ids, i, ahead)
-            cur.append([i, None if gap is None else round(float(gap), 3), None if it is None else round(float(it), 3), int(M[r, f])])
+            g, gl = gap(order[0, f], r, f)
+            n, nl = gap(ahead, r, f) if ahead is not None else (0.0, 0)
+            cur.append([cars[r][1]["id"], round(float(g), 3), round(float(n), 3), int(M[r, f]), gl, nl, int(pit[r, f])])
             ahead = r
-        rows.append({"f": f, "t": round(float(t[f]), 2), "o": cur})
-    info = {str(i): {"name": D[i]["name"], "number": D[i]["number"], "car": D[i]["car"], "grid": D[i]["grid"]} for i in ids}
-    return {"venue": venue, "length": round(float(length)), "fps": fps, "green": min(d["laps"][0][1] for d in drivers if d["laps"]), "race_seconds": 60 * drivers[0]["minutes"], "laps": max((d["laps"][-1][0] for d in drivers if d["laps"]), default=0), "step": max(1, int(fps // 2)), "cars": info, "rows": rows,
-            "progress": {str(i): [round(float(v), 5) for v in prog[i][::3]] for i in ids}}
-
-
-def _since(t, starts):
-    k = np.searchsorted(starts, t, "right") - 1
-    return np.where(k >= 0, t - starts[np.clip(k, 0, None)], 1e9)
-
-
-def _until(t, starts):
-    k = np.searchsorted(starts, t, "right")
-    return np.where(k < len(starts), starts[np.clip(k, None, len(starts) - 1)] - t, 1e9)
-
-
-def _behind(curve, now, mine, f, fps, D, ids, i, r):
-    """Seconds since the car ahead was where this car is now (its own history), else the gap at the last line."""
-    if now - mine <= 1e-9:
-        return 0.0
-    k = np.searchsorted(curve[:f + 1], mine)
-    if k > 0:
-        a, b = curve[k - 1], curve[k]
-        x = k - 1 + (0 if b <= a else (mine - a) / (b - a))
-        return (f - x) / fps
-    lap = int(mine)
-    a = next((et for l, et, *_ in D[ids[r]]["laps"] if l == lap), None)
-    b = next((et for l, et, *_ in D[i]["laps"] if l == lap), None)
-    return b - a if a is not None and b is not None else None
+        rows.append([round(float(t[f]), 2), cur])
+    info = {str(c["id"]): {"name": d["name"], "number": d["number"], "car": d["car"], "class": d["class"], "team": d["team"], "grid": d["grid"]} for _i, c, d in cars}
+    return {"venue": R["venue"], "length": round(float(L)), "green": green, "race_seconds": 60 * R["minutes"], "race_laps": R["set_laps"], "cars": info, "rows": rows}
 
 
 if __name__ == "__main__":
-    out = build(json.load(open(sys.argv[1])), sys.argv[2])
-    json.dump(out, open(sys.argv[3], "w"))
-    print(f"{len(out['rows'])} rows, {os.path.getsize(sys.argv[3]) // 1024} kB")
+    out = build(sys.argv[1], sys.argv[3] if len(sys.argv) > 3 else None)
+    json.dump(out, open(sys.argv[2], "w"), separators=(",", ":"))
+    print(f"{len(out['rows'])} rows, {os.path.getsize(sys.argv[2]) // 1024} kB")

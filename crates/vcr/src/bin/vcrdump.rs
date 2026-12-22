@@ -24,6 +24,31 @@ fn main() {
         }
         return;
     }
+    // `vcrdump <file> --positions <out.bin> <hz>`: where every car is, for tools/race_timing.py. One JSON
+    // line (times, cars), then x y z as f32 per car and step in the studio's axes (NaN = not there).
+    if let Some(i) = args.iter().position(|a| a == "--positions") {
+        use std::io::Write;
+        let out = args.get(i + 1).expect("--positions <out.bin> <hz>");
+        let hz: f32 = args.get(i + 2).and_then(|v| v.parse().ok()).unwrap_or(5.0);
+        let n = ((r.end_time - r.start_time) * hz) as usize + 1;
+        let cars: Vec<_> = r.drivers.iter().filter(|d| r.cars.contains_key(&d.id)).collect();
+        let q = |s: &str| format!("{:?}", s);
+        let list: Vec<String> = cars
+            .iter()
+            .map(|d| format!("{{\"id\":{},\"name\":{},\"number\":{},\"team\":{}}}", d.id, q(&d.name), q(&d.number), q(&d.team)))
+            .collect();
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out).expect("can't write the output file"));
+        writeln!(f, "{{\"start\":{},\"hz\":{hz},\"n\":{n},\"scene\":{},\"cars\":[{}]}}", r.start_time, q(&r.track.scene), list.join(",")).unwrap();
+        for d in &cars {
+            for k in 0..n {
+                let p = r.cars[&d.id].state_at(r.start_time + k as f32 / hz).map(|s| s.pos).unwrap_or([f32::NAN; 3]);
+                for v in [p[0], p[1], -p[2]] {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            }
+        }
+        return;
+    }
     println!("header : {}", r.header);
     println!(
         "track  : {} ({} v{})",

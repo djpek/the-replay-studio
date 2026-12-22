@@ -161,6 +161,23 @@ fn start_remix(dir: &str) {
         .spawn();
 }
 
+fn last_line(dir: &str, log: &str) -> Option<String> {
+    let t = std::fs::read_to_string(std::path::Path::new(dir).join(log)).ok()?;
+    t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.chars().take(90).collect())
+}
+
+fn start_overlay(dir: &str) {
+    let log = std::path::Path::new(dir).join("overlay.log");
+    let _ = std::fs::write(&log, "starting...\n");
+    let _ = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("nice -n 10 python3 \"$0\" \"$1\" >> \"$2\" 2>&1 || echo \"FAILED: $(tail -1 \"$2\")\" >> \"$2\"")
+        .arg(repo().join("tools/tv_overlay.py"))
+        .arg(dir)
+        .arg(&log)
+        .spawn();
+}
+
 /// The 🔊 Sound button (in the top bar, see settings.rs) opens this window.
 pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, capture: Res<crate::Capture>) {
     if capture.clean || !s.open {
@@ -260,7 +277,22 @@ pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, captur
                     ui.label(st);
                 }
             });
-            if busy {
+            // the game's official broadcast overlay, over the finished video
+            let tv = last_line(&d, "overlay.log");
+            let tv_busy = tv.as_deref().is_some_and(|l| !l.starts_with("DONE") && !l.starts_with("FAILED"));
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!tv_busy && !busy, egui::Button::new("📺 Add WEC TV graphics"))
+                    .on_hover_text("Le Mans Ultimate's own broadcast overlay (timing tower, race clock, driver box) with this race's real order, gaps and pit stops. Makes video_wec.mp4 next to video.mp4; races only.")
+                    .clicked()
+                {
+                    start_overlay(&d);
+                }
+                if let Some(st) = tv {
+                    ui.label(st);
+                }
+            });
+            if busy || tv_busy {
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
         }
