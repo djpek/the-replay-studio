@@ -698,6 +698,30 @@ def _velvet(ms, seed, tau_ms, density=2000.0):
 CAM_LEFT_DB = float(os.environ.get("LMU_MIC_LEFT_DB", "5.8"))
 
 
+def car_mic(vehicle):
+    """How this car's real onboard recording differs from the 720S colouring:
+    {"hz": [...], "db": [...], "left_db": x} from models/lmu/mic_eq.json
+    (fitted by tools/mic_fit.py), or None = the 720S as it is."""
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu")
+    if os.environ.get("LMU_CAR_MIC", "1") == "0":
+        return None
+    try:
+        eq = json.load(open(os.path.join(d, "mic_eq.json")))
+        car = json.load(open(os.path.join(d, "index.json")))["vehicles"][str(vehicle).upper()]["car"].upper()
+        return next((v for k, v in eq.items() if k in car), None)
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def band_eq(x, hz, db):
+    """Linear-phase filter through the (hz, db) points."""
+    from scipy.signal import firwin2, fftconvolve
+    f = np.linspace(0, SR / 2, 2049)
+    g = np.interp(np.log(np.maximum(f, 1.0)), np.log(hz), db)
+    taps = firwin2(4097, f, 10 ** (g / 20.0), fs=SR)
+    return np.stack([fftconvolve(x[:, c], taps, mode="same") for c in range(x.shape[1])], axis=1)
+
+
 def _allpass_decor(seed, n=2048):
     """Flat-magnitude, random-phase FIR (~43 ms): decorrelates without
     colouring (random echo patterns gave +10 dB narrow peaks: tinny)."""
@@ -904,7 +928,7 @@ def cabin_rattles(speed, kerb, level, n, seed=7):
     return L, R
 
 
-def onboard_mic(mix, speed, cockpit=False):
+def onboard_mic(mix, speed, cockpit=False, car=None):
     """Colour the stereo mix like an onboard camera microphone. `speed` (m/s
     per output sample) drives the body / road rumble."""
     from scipy.signal import lfilter
@@ -920,6 +944,8 @@ def onboard_mic(mix, speed, cockpit=False):
     for kind, f0, g, q in (MIC_EQ_COCKPIT if cockpit else MIC_EQ):
         b, a = _biquad(kind, f0, g, q)
         out = lfilter(b, a, out, axis=0)
+    if cockpit and car:                                   # this car's own onboard, not the 720S
+        out = band_eq(out, car["hz"], car["db"])
     # camera AGC-style compression (RMS envelope, ~3:1 above threshold) + soft clip
     env = np.sqrt(np.convolve((out ** 2).mean(1), np.ones(int(SR * 0.3)) / int(SR * 0.3), mode="same")) + 1e-9
     thr = np.percentile(env, 40)
@@ -979,6 +1005,7 @@ def main():
     used = 0
     onboard_speed = None
     cockpit_bank = False
+    my_mic = None
     for car in shot["cars"]:
         if os.environ.get("LMU_SOLO_CAR") and str(car.get("id")) != os.environ["LMU_SOLO_CAR"]:
             continue                                   # debugging: one car only
@@ -1030,6 +1057,7 @@ def main():
         if _rides and inside_bank and os.environ.get("LMU_MIC") != "off":
             loops, shifts = inside_bank
             cockpit_bank = True
+            my_mic = car_mic(car.get("vehicle"))
             print(f"  car {car.get('id', '?')}: cockpit sound bank ({len(loops)} loops)")
         if not loops:
             continue
@@ -1375,11 +1403,11 @@ def main():
         mix = np.stack([L, R], axis=1) if onboard else reverb(np.stack([L, R], axis=1))
     if onboard and cockpit_bank:
         # onboard cameras sit off-centre: the real 720S onboard is ~6 dB left-heavy
-        mix[:, 1] *= 10 ** (-CAM_LEFT_DB / 20.0)
+        mix[:, 1] *= 10 ** (-(my_mic["left_db"] if my_mic else CAM_LEFT_DB) / 20.0)
     if onboard:
         spd_mic = onboard_speed[1] if onboard_speed is not None else np.full(len(mix), 50.0)
-        mix = onboard_mic(mix, spd_mic, cockpit=cockpit_bank)
-        print("  onboard mic colouring")
+        mix = onboard_mic(mix, spd_mic, cockpit=cockpit_bank, car=my_mic)
+        print("  onboard mic colouring" + (" (this car's own)" if my_mic else ""))
     level = float(shot.get("wind_noise", 0.0) or 0.0)
     if os.environ.get("LMU_WIND_LEVEL"):           # Sound tab: scales the shot's wind
         level *= float(os.environ["LMU_WIND_LEVEL"])
