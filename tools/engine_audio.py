@@ -713,6 +713,30 @@ def car_mic(vehicle):
         return None
 
 
+def engine_notes(rpm, thr, notes, n, seed=5):
+    """The engine notes the game's cockpit recordings lack: tones at multiples ("orders") of the crank
+    speed, at the level measured in the car's real onboard. notes = [[order, db], ...] relative to the
+    rest of the sound. A real engine never holds a note still, so each wavers a little in level and
+    timing; off the throttle they drop back."""
+    from scipy.signal import lfilter
+    rng = np.random.default_rng(seed)
+    ph = 2 * np.pi * np.cumsum(rpm / 60.0) / SR
+    kn = int(SR * 0.03)
+    m = n // kn + 3
+    at = np.arange(n) / kn
+    out = np.zeros((n, 2))
+    load = 0.22 + 0.78 * np.clip(thr, 0, 1)
+    load = lfilter([1 / 480.0], [1, -(1 - 1 / 480.0)], load)
+    for o, db in notes:
+        wob = np.interp(at, np.arange(m), np.clip(rng.normal(1, 0.28, m), 0.35, 1.8))
+        jit = np.interp(at, np.arange(m), np.cumsum(rng.normal(0, 0.16, m)))
+        a = 10 ** (db / 20.0) * math.sqrt(2) * wob * load
+        p0, d = rng.uniform(0, 6.28), rng.uniform(-0.5, 0.5)
+        out[:, 0] += a * np.sin(o * ph + p0 + jit)
+        out[:, 1] += a * np.sin(o * ph + p0 + jit + d)        # nearly the same on both sides
+    return out
+
+
 def band_eq(x, hz, db):
     """Linear-phase filter through the (hz, db) points."""
     from scipy.signal import firwin2, fftconvolve
@@ -831,6 +855,9 @@ def motion_strength():
         return 1.0
 
 
+HITS = []          # (sample, strength) of the last chassis_hits call, for chassis_rattle
+
+
 def chassis_hits(pos, present, fps, n, level, seed=11, gvert=None):
     """Thumps through the chassis on the car's real body hits: sudden
     vertical acceleration (kerb strikes, bumps, landings) from the replay,
@@ -862,8 +889,11 @@ def chassis_hits(pos, present, fps, n, level, seed=11, gvert=None):
     peaks = [i for i in np.flatnonzero(mag > 4.0)
              if mag[i] >= mag[max(0, i - 1)] and mag[i] >= mag[min(len(mag) - 1, i + 1)]]
     print(f"  chassis hits: {len(peaks)} (x{k:.2f})")
+    HITS.clear()
     for i in peaks:
         a = min(3.0, (mag[i] - 4.0) / 12.0)
+        if a > 0.02 and int(i * dt * SR) < n:
+            HITS.append((int(i * dt * SR), a))
         if a <= 0.02:
             continue
         f = 45.0 + 30.0 * rng.random()
@@ -892,6 +922,53 @@ def kerb_rumble(speed, kerb, level, n, seed=3):
     return ((buzz + grit) * env * loud * level).astype(np.float32)
 
 
+def susp_velocity(speed, kerb):
+    """Average suspension speed (m/s), guessed: a smooth road hardly moves it, a kerb a lot."""
+    return 0.055 * np.clip(speed / 60.0, 0, 1.3) + np.clip(kerb, 0, 1.2) * 0.45 * np.clip(speed / 40.0, 0.3, 1.3)
+
+
+def chassis_rattle(speed, kerb, hits, level, n, seed=7):
+    """The car's loose parts knocking: floor and tub, doors, dash and ducts, small clips. Each part
+    has its own ring, place and weight, is set off by what the suspension does (kerbs, real hits;
+    next to nothing on a smooth road) and bounces a few times. Never the same twice, unlike a loop.
+    `hits` = strength 0..3 of body hits per output sample (sparse)."""
+    from scipy.signal import fftconvolve, lfilter
+    rng = np.random.default_rng(seed + 100)
+    x = np.clip((susp_velocity(speed, kerb) - 0.05) / 0.5, 0, 1.2)
+    L, R = np.zeros(n), np.zeros(n)
+    #        parts, Hz, decay s, knocks/s at full, weight, bounces
+    kinds = ((3, (55, 115), 0.05, 13, 5.0, 0), (4, (170, 420), 0.028, 16, 0.3, 2),
+             (4, (450, 1150), 0.013, 18, 0.3, 3), (4, (1600, 3800), 0.0045, 14, 0.5, 3))
+    for cnt, (lo, hi), dec, per_s, w, bounce in kinds:
+        for _ in range(cnt):
+            m = int(SR * dec * 7)
+            t = np.arange(m) / SR
+            f0 = math.exp(rng.uniform(math.log(lo), math.log(hi)))
+            ir = np.zeros(m)
+            for k, g in ((1.0, 1.0), (rng.uniform(1.5, 1.9), 0.55), (rng.uniform(2.3, 3.1), 0.3)):
+                ir += g * np.sin(2 * math.pi * min(f0 * k, 9000) * t + rng.uniform(0, 6)) * np.exp(-t * k ** 0.7 / dec)
+            ir *= 1 - np.exp(-t / 0.0004)                    # soft contact, not a click
+            ir /= np.sqrt((ir ** 2).sum()) + 1e-12
+            at = np.flatnonzero(rng.random(n) < per_s * x / SR)
+            am = x[at] * rng.lognormal(-0.2, 0.55, len(at))
+            h = np.flatnonzero(hits > 0)                     # a hit sets most parts off, a little apart
+            h = h[rng.random(len(h)) < 0.7]
+            at = np.r_[at, np.minimum(h + rng.integers(0, int(0.012 * SR), len(h)), n - 1)]
+            am = np.r_[am, hits[h] * rng.uniform(0.5, 1.2, len(h))]
+            ex = np.zeros(n)
+            gap = rng.uniform(0.010, 0.022)
+            for b in range(bounce + 1):                      # drops back and bounces, quicker and softer
+                q = at + int(SR * gap * (1 - 0.65 ** b) / 0.35 * 1.0)
+                ok = q < n
+                np.add.at(ex, q[ok], am[ok] * 0.55 ** b * (1 if b % 2 == 0 else -1))
+            y = fftconvolve(ex, ir)[:n] * w * math.sqrt(SR / per_s) * 0.02
+            pan = float(np.clip(rng.normal(0, 0.45), -0.9, 0.9)) * (0.3 if hi < 200 else 1.0)
+            L += y * math.sqrt(0.5 * (1 - pan))
+            R += y * math.sqrt(0.5 * (1 + pan))
+    k = level * float(os.environ.get("LMU_RATTLE", "1.0")) * 32.0
+    return (L * k).astype(np.float32), (R * k).astype(np.float32)
+
+
 def cabin_rattles(speed, kerb, level, n, seed=7):
     """Little things moving in the cockpit: short ticks / rattles / creaks at
     random spots in the stereo field, busier with speed and on kerbs, plus a
@@ -899,7 +976,7 @@ def cabin_rattles(speed, kerb, level, n, seed=7):
     rng = np.random.default_rng(seed)
     L = np.zeros(n, dtype=np.float32)
     R = np.zeros(n, dtype=np.float32)
-    rate = (0.6 + 3.5 * np.clip(speed / 60.0, 0, 1.5) + 20.0 * kerb) / SR
+    rate = (0.2 + 0.8 * np.clip(speed / 60.0, 0, 1.5) + 8.0 * kerb) / SR
     hits = np.where(rng.random(n) < rate)[0]
     for k in hits:
         dur = rng.uniform(0.003, 0.025)
@@ -932,7 +1009,7 @@ def cabin_rattles(speed, kerb, level, n, seed=7):
     return L, R
 
 
-def onboard_mic(mix, speed, cockpit=False, car=None):
+def onboard_mic(mix, speed, cockpit=False, car=None, rpm=None, thr=None):
     """Colour the stereo mix like an onboard camera microphone. `speed` (m/s
     per output sample) drives the body / road rumble."""
     from scipy.signal import lfilter
@@ -948,6 +1025,8 @@ def onboard_mic(mix, speed, cockpit=False, car=None):
     for kind, f0, g, q in (MIC_EQ_COCKPIT if cockpit else MIC_EQ):
         b, a = _biquad(kind, f0, g, q)
         out = lfilter(b, a, out, axis=0)
+    if cockpit and car and car.get("notes") and rpm is not None:
+        out = out + engine_notes(rpm, thr, car["notes"], len(out)) * float(np.sqrt(np.mean(out ** 2)))
     if cockpit and car:                                   # this car's own onboard, not the 720S
         out = band_eq(out, car["hz"], car["db"])
     # camera AGC-style compression (RMS envelope, ~3:1 above threshold) + soft clip
@@ -1009,7 +1088,7 @@ def main():
     used = 0
     onboard_speed = None
     cockpit_bank = False
-    my_mic = None
+    my_mic = my_rpm = None
     for car in shot["cars"]:
         if os.environ.get("LMU_SOLO_CAR") and str(car.get("id")) != os.environ["LMU_SOLO_CAR"]:
             continue                                   # debugging: one car only
@@ -1060,8 +1139,14 @@ def main():
             _rides = True
         if _rides and inside_bank and os.environ.get("LMU_MIC") != "off":
             loops, shifts = inside_bank
+            if os.environ.get("LMU_GAME_RATTLE") != "1":     # one looped recording every LMU player knows; ours: chassis_rattle
+                loops = [l for l in loops if "chassis_noise" not in l[0].lower()]
             cockpit_bank = True
             my_mic = car_mic(car.get("vehicle"))
+            whine = float(os.environ.get("LMU_CAR_WHINE") or (my_mic or {}).get("whine", 1.0))
+            if whine != 1.0:                                  # gearbox whine of this car, against its real onboard
+                loops = [(sm, list(v) + [{"key": "velocity", "value": [[0, whine, 0], [1e9, whine, 0]]}], p_, ls)
+                         if "tranny" in sm.lower() or "trans" in sm.lower() else (sm, v, p_, ls) for sm, v, p_, ls in loops]
             print(f"  car {car.get('id', '?')}: cockpit sound bank ({len(loops)} loops)")
         if not loops:
             continue
@@ -1119,7 +1204,7 @@ def main():
         kx = float(shot.get("kerb_speed_exp", 0.0))
         kerb_ff = np.clip(kerb_ff * kk * np.clip(spd_f / 45.0, 0.05, 2) ** kx, 0, 1.5)
         if kerb_ff.any():
-            print(f"  car {car['id']}: tyres on kerbs {100 * (kerb_ff > 0.5).mean():.0f}% of the time")
+            print(f"  car {car.get('id', '?')}: tyres on kerbs {100 * (kerb_ff > 0.5).mean():.0f}% of the time")
         kerb_f_emit = np.interp(t_emit, tf, kerb_ff)
         # sharp sequential shifts: the replay's 30 Hz rpm smears an upshift
         # into a slow slide (sounded like an automatic). Rebuild each one as
@@ -1209,12 +1294,17 @@ def main():
             "slipSpeedAvg": slip,
             "availForceAvg": 6000.0 + spd ** 2 * 1.2,
             "suspensionMax": np.full(n, 0.3),
+            # without these two the game's curves were skipped and the sound ran at full
+            # volume all the time: the chassis rattle, and the brakes as if stone cold
+            "suspVelAvg": susp_velocity(spd, kerb_f_emit),
+            "brakeTempAvg": np.full(n, 380.0),
             "kerb": kerb_f_emit,
             "dirtAvg": np.zeros(n), "waterDepthAvg": np.zeros(n),
             "tractionControlCut": np.zeros(n), "pitLimiterCut": np.zeros(n),
         }
         side_l = side_r = None
         if cockpit_bank and _rides:
+            my_rpm = (rpm.copy(), thr * cut)
             # the game's separate left / right inside-wind recordings keep their sides
             nm = lambda l: os.path.basename(l[0].replace("\\", "/")).lower()
             ll = [l for l in loops if re.search(r"_l_in|_left", nm(l))]
@@ -1356,8 +1446,16 @@ def main():
             ml, mr = cabin_resonance(mono)
             hit = chassis_hits(pos, present, fps, n, lvl,
                                gvert=telemetry_vert_g(shot, car, float(shot.get("start_time", 0.0)) + np.arange(nf) / fps))
-            L += (cl + side_l + rl + ml + hit) * gain
-            R += (cr + side_r + rr_ + mr + hit * 0.9) * gain
+            hv_ = np.zeros(n)
+            for i_, a_ in HITS:
+                hv_[i_] = max(hv_[i_], a_)
+            kl, kr = chassis_rattle(spd, kerb_f_emit, hv_, lvl, n, seed=int(car.get("id", 0) or 0))
+            if os.environ.get("LMU_DEBUG_RATTLE"):
+                for nm_, q_ in (("engine etc", cl), ("rattle", kl), ("ticks", rl), ("hits", hit), ("resonance", ml), ("wind", side_l)):
+                    q2 = np.sqrt(np.convolve(np.asarray(q_, float) ** 2, np.ones(4800) / 4800, "same"))
+                    print(f"    {nm_:11s} median {20 * np.log10(np.median(q2) + 1e-9):6.1f} dB  loudest 2% {20 * np.log10(np.percentile(q2, 98) + 1e-9):6.1f} dB")
+            L += (cl + side_l + rl + ml + hit + kl) * gain
+            R += (cr + side_r + rr_ + mr + hit * 0.9 + kr) * gain
             print("  stereo cabin, rattles, panel resonances")
         else:
             L += mono * gain * np.sqrt(0.5 * (1 - pan)).astype(np.float32)
@@ -1410,7 +1508,10 @@ def main():
         mix[:, 1] *= 10 ** (-(my_mic["left_db"] if my_mic else CAM_LEFT_DB) / 20.0)
     if onboard:
         spd_mic = onboard_speed[1] if onboard_speed is not None else np.full(len(mix), 50.0)
-        mix = onboard_mic(mix, spd_mic, cockpit=cockpit_bank, car=my_mic)
+        if os.environ.get("LMU_DUMP_MIX") and my_rpm:         # for tools/mic_fit.py
+            np.savez(os.environ["LMU_DUMP_MIX"], mix=mix.astype(np.float32), spd=spd_mic, rpm=my_rpm[0], thr=my_rpm[1])
+        mix = onboard_mic(mix, spd_mic, cockpit=cockpit_bank, car=my_mic,
+                          rpm=my_rpm[0] if my_rpm else None, thr=my_rpm[1] if my_rpm else None)
         print("  onboard mic colouring" + (" (this car's own)" if my_mic else ""))
     level = float(shot.get("wind_noise", 0.0) or 0.0)
     if os.environ.get("LMU_WIND_LEVEL"):           # Sound tab: scales the shot's wind
