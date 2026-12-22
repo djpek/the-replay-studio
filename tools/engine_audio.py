@@ -898,10 +898,10 @@ def impact_sound(impacts, fps, n, inside, seed=0):
         t = np.arange(m) / SR
         bp = lambda x, lo, hi: sosfilt(butter(2, [lo, hi], "band", fs=SR, output="sos"), x)
         nz = lambda: rng.standard_normal(m)
-        crack = bp(nz(), 500, 7000) * np.exp(-t / (0.006 + 0.012 * k)) * (1 - np.exp(-t / 0.0004)) * 3.0
+        crack = bp(nz(), 500, 7000) * np.exp(-t / (0.02 + 0.03 * k)) * (1 - np.exp(-t / 0.006)) * 0.7
         f0 = rng.uniform(52, 70)                                           # the shell: drops in pitch as it gives way
-        boom = np.sin(2 * np.pi * np.cumsum(f0 * (1 + 0.9 * np.exp(-t / 0.03))) / SR) * np.exp(-t / (0.07 + 0.08 * k)) * 2.6
-        slap = bp(nz(), 110, 480) * np.exp(-t / (0.035 + 0.05 * k)) * 3.2
+        boom = np.sin(2 * np.pi * np.cumsum(f0 * (1 + 0.9 * np.exp(-t / 0.03))) / SR) * np.exp(-t / (0.10 + 0.12 * k)) * (1 - np.exp(-t / 0.012)) * 3.2
+        slap = bp(nz(), 110, 480) * np.exp(-t / (0.05 + 0.07 * k)) * (1 - np.exp(-t / 0.008)) * 3.2
         # crunch: hundreds of little breaks, dense at first
         ev = rng.random(m) < (900 * k * np.exp(-t / (0.10 + 0.22 * k)) + 60 * k * np.exp(-t / 0.5)) / SR
         ex = ev * rng.lognormal(0, 0.8, m)
@@ -921,44 +921,42 @@ def impact_sound(impacts, fps, n, inside, seed=0):
 
 
 BANGS = []         # (sample, strength 0..1.3, bottoming) of the car the cockpit mic rides in
-# how far a really hard hit sticks out of the rest, per band (Hz lo, hi, dB, seconds): sausage kerbs and
-# the floor hitting the road in eight real GT3 onboards. The boom outlasts the crack.
-BANG_BANDS = ((38, 110, 12.5, 0.060), (110, 300, 6.5, 0.035), (300, 800, 9.0, 0.028),
-              (800, 2000, 9.5, 0.022), (2000, 5000, 10.5, 0.018), (5000, 10000, 11.0, 0.016))
+# how far a hard kerb hit sticks out of the rest, per band (Hz lo, hi, dB): ten kerb hits in real GT3
+# onboards. Nearly all of it is a deep thud that swells over ~80 ms and rolls away over 200 ms; a fast
+# attack or anything much above 1 kHz turns it into a gunshot.
+BANG_BANDS = ((36, 110, 13.5), (110, 300, 1.8), (300, 800, 2.6), (800, 2000, 0.8), (2000, 6000, 0.8))
 
 
 def bangs(mix, hits):
-    """The bang through the floor when the car lands on a kerb or bottoms out, added to the finished
-    cockpit sound so each band jumps as much as in a real onboard, whatever the car."""
-    from scipy.signal import butter, sosfilt
+    """The thud through the floor when the car lands on a kerb or bottoms out, added to the finished
+    cockpit sound so each band rises as much as in a real onboard, whatever the car."""
+    from scipy.signal import butter, sosfiltfilt
     n = len(mix)
     add = np.zeros((n, 2))
     lv = []
-    for lo, hi, _, _ in BANG_BANDS:
-        y = sosfilt(butter(3, [lo, hi], "band", fs=SR, output="sos"), mix.mean(1))
-        e = np.convolve(y ** 2, np.ones(SR // 2) / (SR // 2), "same")
-        lv.append(np.sqrt(e))
+    for lo, hi, _ in BANG_BANDS:
+        y = sosfiltfilt(butter(2, [lo, hi], "band", fs=SR, output="sos"), mix.mean(1))
+        lv.append(np.sqrt(np.convolve(y ** 2, np.ones(SR) / SR, "same")))
+    rise = int(0.085 * SR)
+    m = rise + int(0.75 * SR)
+    t = (np.arange(m) - rise) / SR
     for at, k, bottom in hits:
-        rng = np.random.default_rng(at)
-        m = int(SR * 0.45)
-        if at + m >= n:
+        s0 = at - rise
+        if s0 < 0 or s0 + m >= n:
             continue
-        t = np.arange(m) / SR
-        two = rng.uniform(0.028, 0.05)                                   # front wheels, then the rear a moment later
-        for (lo, hi, db, dec), l in zip(BANG_BANDS, lv):
-            d = dec * (0.8 + 0.5 * k) * (2.2 if bottom and lo >= 800 else 1.0)          # the floor scrapes on a little
-            env = np.exp(-t / d) * (1 - np.exp(-t / (0.0006 if lo >= 300 else 0.003)))
-            env2 = np.where(t > two, np.exp(-(t - two) / d), 0) * 0.45
-            sos = butter(3, [lo, hi], "band", fs=SR, output="sos")
-            a = l[at] * math.sqrt(max(0.0, 10 ** (db * min(k, 1.3) / 10) - 1)) * 1.5
-            mid = rng.standard_normal(m + 2000)
+        rng = np.random.default_rng(at)
+        up = np.where(t < 0, 0.5 - 0.5 * np.cos(np.pi * np.clip(1 + t / 0.085, 0, 1)), 1.0)
+        env = up * np.where(t > 0, 0.62 * np.exp(-np.maximum(t, 0) / 0.055) + 0.38 * np.exp(-np.maximum(t, 0) / 0.24), 1.0)
+        env = env * np.clip((t[-1] - t) / 0.1, 0, 1)
+        for (lo, hi, db), l in zip(BANG_BANDS, lv):
+            if bottom and 110 <= lo < 800:
+                db += 2.0                                           # the floor itself: a little more body
+            a = l[at] * math.sqrt(max(0.0, 10 ** (db * min(k, 1.3) / 10) - 1))
+            sos = butter(2, [lo, hi], "band", fs=SR, output="sos")
+            mid = rng.standard_normal(m)
             for c in (0, 1):
-                w = sosfilt(sos, 0.8 * mid + 0.6 * rng.standard_normal(m + 2000))[2000:]
-                w /= np.sqrt((w ** 2).mean()) + 1e-12
-                if lo < 100:
-                    f = rng.uniform(52, 74) if c == 0 else f
-                    w = 0.5 * w + 1.2 * np.sin(2 * np.pi * np.cumsum(f * (1 + 0.5 * np.exp(-t / 0.02))) / SR)
-                add[at:at + m, c] += w * (env + env2) * a
+                w = sosfiltfilt(sos, 0.92 * mid + 0.4 * rng.standard_normal(m))
+                add[s0:s0 + m, c] += w / (np.sqrt((w ** 2).mean()) + 1e-12) * env * a
     return mix + add
 
 
