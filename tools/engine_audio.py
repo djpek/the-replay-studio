@@ -937,8 +937,11 @@ def chassis_rattle(speed, kerb, hits, level, n, seed=7):
     x = np.clip((susp_velocity(speed, kerb) - 0.05) / 0.5, 0, 1.2)
     L, R = np.zeros(n), np.zeros(n)
     #        parts, Hz, decay s, knocks/s at full, weight, bounces
-    kinds = ((3, (55, 115), 0.05, 13, 5.0, 0), (4, (170, 420), 0.028, 16, 0.3, 2),
-             (4, (450, 1150), 0.013, 18, 0.3, 3), (4, (1600, 3800), 0.0045, 14, 0.5, 3))
+    kinds = ((4, (48, 105), 0.055, 12, 5.0, 0),)
+    loose = float(os.environ.get("LMU_LOOSE_PARTS", "0"))         # doors, dash, clips: not heard in real onboards
+    if loose > 0:
+        kinds += ((4, (170, 420), 0.028, 16, 0.3 * loose, 2), (4, (450, 1150), 0.013, 18, 0.3 * loose, 3),
+                  (4, (1600, 3800), 0.0045, 14, 0.5 * loose, 3))
     for cnt, (lo, hi), dec, per_s, w, bounce in kinds:
         for _ in range(cnt):
             m = int(SR * dec * 7)
@@ -1088,6 +1091,10 @@ def main():
     used = 0
     onboard_speed = None
     cockpit_bank = False
+    # does the camera ride in one of the cars (cockpit sound)?
+    in_cabin = bool(onb_car) or (os.environ.get("LMU_MIC") != "off" and any(
+        np.mean([f is not None and math.dist(f[:3], c_[:3]) < 3.0 for f, c_ in list(zip(c["frames"], shot["camera"]))[::15]]) > 0.5
+        for c in shot["cars"]))
     my_mic = my_rpm = None
     for car in shot["cars"]:
         if os.environ.get("LMU_SOLO_CAR") and str(car.get("id")) != os.environ["LMU_SOLO_CAR"]:
@@ -1140,7 +1147,8 @@ def main():
         if _rides and inside_bank and os.environ.get("LMU_MIC") != "off":
             loops, shifts = inside_bank
             if os.environ.get("LMU_GAME_RATTLE") != "1":     # one looped recording every LMU player knows; ours: chassis_rattle
-                loops = [l for l in loops if "chassis_noise" not in l[0].lower()]
+                # (its kerb rumble loops too: they flutter twice as much as a real 720S at 150-600 Hz)
+                loops = [l for l in loops if not re.search(r"chassis_noise|rumble|rmbl", l[0].lower())]
             cockpit_bank = True
             my_mic = car_mic(car.get("vehicle"))
             whine = float(os.environ.get("LMU_CAR_WHINE") or (my_mic or {}).get("whine", 1.0))
@@ -1310,7 +1318,9 @@ def main():
             ll = [l for l in loops if re.search(r"_l_in|_left", nm(l))]
             rr = [l for l in loops if re.search(r"_r_in|_right", nm(l))]
             center = [l for l in loops if l not in ll and l not in rr]
-            side_l, side_r = synth_car(ll, car_dir, env, n), synth_car(rr, car_dir, env, n)
+            # the game's inside wind flutters like something loose: further back than in the game
+            kw = float(os.environ.get("LMU_INSIDE_WIND", "0.3"))
+            side_l, side_r = synth_car(ll, car_dir, env, n) * kw, synth_car(rr, car_dir, env, n) * kw
             # low wind rumble reaches both sides of the mic alike: share it
             from scipy.signal import butter as _bt, sosfilt as _sf
             _lo = _bt(4, 300, "low", fs=SR, output="sos")
@@ -1366,7 +1376,8 @@ def main():
         has_rmbl = any(any(isinstance(gg, dict) and gg.get("key") == "kerb" for gg in (lp[1] or [])) for lp in loops) \
             if isinstance(loops, list) else False
         k_lvl = float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_KERB_SYNTH", "0.8")) * (0.4 if has_rmbl else 1.0)
-        mono = mono + kerb_rumble(spd, kerb_f_emit, k_lvl, n, seed=int(car.get("id", 0)) + 3)
+        if not (cockpit_bank and _rides) or os.environ.get("LMU_GAME_RATTLE") == "1":
+            mono = mono + kerb_rumble(spd, kerb_f_emit, k_lvl, n, seed=int(car.get("id", 0)) + 3)
         src_mono = mono
         # Doppler pitch: resample the mono signal along emitted time
         src = t_emit * SR
@@ -1442,8 +1453,10 @@ def main():
             # riding in the car: a stereo cabin instead of a panned point source
             cl, cr = stereo_cabin(mono)
             lvl = float(np.sqrt(np.mean(mono ** 2))) * 0.1
-            rl, rr_ = cabin_rattles(spd, kerb_f_emit, lvl, n)
-            ml, mr = cabin_resonance(mono)
+            # real onboards don't tick and rattle: a kerb is a deep thump through the floor
+            tk = float(os.environ.get("LMU_CABIN_TICKS", "0"))
+            rl, rr_ = cabin_rattles(spd, kerb_f_emit, lvl * tk, n) if tk > 0 else (np.zeros(n, np.float32), np.zeros(n, np.float32))
+            ml, mr = cabin_resonance(mono, level=0.15)
             hit = chassis_hits(pos, present, fps, n, lvl,
                                gvert=telemetry_vert_g(shot, car, float(shot.get("start_time", 0.0)) + np.arange(nf) / fps))
             hv_ = np.zeros(n)
@@ -1458,6 +1471,11 @@ def main():
             R += (cr + side_r + rr_ + mr + hit * 0.9 + kr) * gain
             print("  stereo cabin, rattles, panel resonances")
         else:
+            if in_cabin:
+                # the other cars from inside a closed cockpit: dull and far down. Unmuffled, their kerb
+                # rumble and tyres sounded like something rattling in our own car
+                from scipy.signal import butter as _bc, sosfilt as _sc
+                mono = (_sc(_bc(2, 420, "low", fs=SR, output="sos"), mono) * float(os.environ.get("LMU_OTHERS_INSIDE", "0.25"))).astype(np.float32)
             L += mono * gain * np.sqrt(0.5 * (1 - pan)).astype(np.float32)
             R += mono * gain * np.sqrt(0.5 * (1 + pan)).astype(np.float32)
             if acou is not None:
