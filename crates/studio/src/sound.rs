@@ -283,7 +283,7 @@ pub fn sound_ui(mut contexts: EguiContexts, mut s: ResMut<SoundSettings>, captur
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(!tv_busy && !busy, egui::Button::new("📺 Add WEC TV graphics"))
-                    .on_hover_text("Le Mans Ultimate's own broadcast overlay (timing tower, race clock, driver box) with this race's real order, gaps and pit stops. Makes video_wec.mp4 next to video.mp4; races only.")
+                    .on_hover_text("Le Mans Ultimate's own broadcast overlay (timing tower, race clock, driver box) with this race's real order, gaps and pit stops (best laps in practice and qualifying). Makes video_wec.mp4 next to video.mp4.")
                     .clicked()
                 {
                     start_overlay(&d);

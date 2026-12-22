@@ -68,45 +68,93 @@ class Web(BaseHTTPRequestHandler):
     do_POST = do_PUT = do_GET
 
 
-def show(tower=True, driver=None, intervals=True):
+def show(tower=True, driver=None, intervals=True, session="RACE1"):
     on = lambda s, e=True: {"enabled": e, "show": s}
     return {
-        "leagueName": "FIA WORLD ENDURANCE CHAMPIONSHIP", "leagueLogoType": "wec", "leagueLogoUrl": "", "eventType": "RACE1", "speedUnit": "kmh",
+        "leagueName": "FIA WORLD ENDURANCE CHAMPIONSHIP", "leagueLogoType": "wec", "leagueLogoUrl": "", "eventType": session, "speedUnit": "kmh",
         "primaryOverlays": {"checkeredFlag": False, "fullCourseYellow": False, "greenFlag": False, "redFlag": False, "safetyCar": False, "tower": tower, "yellowFlag": False},
         "towerDataOverlays": {"championshipStandingsAll": False, "championshipStandingsTop": False, "driver": True, "gaps": not intervals, "gridProgress": False,
                               "intervals": intervals, "pitStops": False, "team": False, "virtualEnergy": False},
         "uiGaps": on(not intervals), "uiIntervals": on(intervals),
         "lowerThirdOverlays": {k: on(k == "driverId" and driver is not None) for k in ("announcer", "carId", "comparison", "driverId", "event", "information", "qualifying")},
-        "selectedDriverId": driver, "selectedClassFilter": "Mixed", "visibleClasses": ["GT3"],
+        "selectedDriverId": driver, "selectedClassFilter": "Mixed", "visibleClasses": list(CLASSES),
     }
+
+
+def tv_name(n):
+    """The page shows the last word (3 letters in the tower): "craig s" would come out as "S"."""
+    n = re.sub(r"#\d+$", "", n).strip()
+    w = n.split()
+    return " ".join([w[-1]] + w[:-1]) if len(w) > 1 and len(w[-1].strip(".")) == 1 else n
+
+
+CLASSES = ("Hyper", "LMP2_ELMS", "LMP2", "LMP3", "GTE", "GT3")
 
 
 class Race:
     def __init__(self, T):
         self.T = T
         self.times = [r[0] for r in T["rows"]]
+        self.shown = {}
+
+    def settle(self, k0, k1):
+        """The rows k0..k1 as a TV tower shows them: two cars swap once the new order has held for about a
+        second (side by side they would flicker), and the gaps change every 1.2 s so they can be read."""
+        rows, hold, cur = self.T["rows"], 3, None
+        for k in range(k0, k1 + 1):
+            real = {c[0]: i for i, c in enumerate(rows[k][1])}
+            if cur is None:
+                cur = [c[0] for c in rows[k][1]]
+            cur = [c for c in cur if c in real] + [c for c in real if c not in cur]
+            soon = [{c[0]: i for i, c in enumerate(rows[min(j, len(rows) - 1)][1])} for j in range(k, k + hold + 1)]
+            moved = True
+            while moved:
+                moved = False
+                for i in range(len(cur) - 1):
+                    a, b = cur[i], cur[i + 1]
+                    if all(q.get(b, 99) < q.get(a, 99) for q in soon):
+                        cur[i], cur[i + 1] = b, a
+                        moved = True
+            g = {c[0]: c for c in rows[k - (k - k0) % 3][1]}
+            now = {c[0]: c for c in rows[k][1]}
+            kg = k - (k - k0) % 3
+            ahead = {b[0]: a[0] for a, b in zip(rows[kg][1], rows[kg][1][1:])}
+            line = []
+            for i, c in enumerate(cur):
+                v = list(g.get(c, now[c])[:3]) + now[c][3:]
+                if i and ahead.get(c) != cur[i - 1] and cur[i - 1] in g and c in g:    # held order: the gap between these two
+                    v[2] = abs(v[1] - g[cur[i - 1]][1])
+                v[2] = max(v[2], 0.021) if i else 0.0
+                line.append(v)
+            self.shown[k] = line
 
     def key(self, t):
         return max(0, bisect.bisect_right(self.times, t) - 1)
 
     def at(self, t):
         T = self.T
-        rows = T["rows"][self.key(t)][1]
-        cars, n_class = [], {}
-        for pos, (cid, g, it, lap, gl, nl, pit) in enumerate(rows, 1):
+        k = self.key(t)
+        rows = self.shown.get(k) or T["rows"][k][1]
+        cars, n_class, first, last = [], {}, {}, {}
+        for pos, (cid, g, it, lap, gl, nl, pit, *best) in enumerate(rows, 1):
             c = T["cars"][str(cid)]
-            cls = c["class"].replace("LMGT3", "GT3").replace("Hypercar", "Hyper") or "GT3"
+            cls = c["class"] if c["class"] in CLASSES else "GT3"
+            first.setdefault(cls, (g, gl))
+            g0, l0 = first[cls]
+            if cls in last and last[cls][2] != pos - 1:          # the car ahead in the class, not on the road
+                it, nl = max(0.021, g - last[cls][0]), max(0, gl - last[cls][1])
+            last[cls] = (g, gl, pos)
             n_class[cls] = n_class.get(cls, 0) + 1
-            name = re.sub(r"#\d+$", "", c["name"])
+            name = tv_name(c["name"])
             team = re.sub(r"#\d+$", "", c["team"])
             cars.append({
                 "slotID": cid, "position": pos, "classPosition": n_class[cls], "driverName": name, "fullTeamName": c["car"] if team in ("", name) else team, "carNumber": c["number"],
                 "carClass": cls, "vehicleName": c["car"], "vehicleFilename": "", "manufacturerName": next((n for k, n in MAKERS if k in c["car"].lower()), c["car"].split()[0]),
-                "carImageUrl": "data:,", "driverImageUrl": "data:,", "timeBehindLeader": g, "timeBehindClassLeader": g, "timeBehindNext": it,
-                "lapsBehindLeader": gl, "lapsBehindClassLeader": gl, "lapsBehindNext": nl, "qualification": c["grid"], "lapsCompleted": max(0, lap - 1),
-                "bestLapTime": 0, "lastLapTime": 0, "pitting": bool(pit), "pitstops": 0, "finishStatus": "FSTAT_NONE", "flag": "GREEN", "sector": "SECTOR1", "timeIntoLap": 1,
+                "carImageUrl": "data:,", "driverImageUrl": "data:,", "timeBehindLeader": g, "timeBehindClassLeader": max(0, g - g0), "timeBehindNext": it,
+                "lapsBehindLeader": gl, "lapsBehindClassLeader": max(0, gl - l0), "lapsBehindNext": nl, "qualification": c["grid"], "lapsCompleted": max(0, lap - 1),
+                "bestLapTime": best[0] if best else 0, "lastLapTime": 0, "pitting": bool(pit), "pitstops": 0, "finishStatus": "FSTAT_NONE", "flag": "GREEN", "sector": "SECTOR1", "timeIntoLap": 1,
                 "countLapFlag": "COUNT_LAP_AND_TIME", "veFraction": 0.9, "inGarageStall": False, "status": "NONE", "hasFocus": False, "carVelocity": {"velocity": 0}})
-        info = {"session": "RACE1", "trackName": T["venue"], "currentEventTime": max(0.0, t - T["green"]), "endEventTime": T["race_seconds"] or 7200, "gamePhase": 5,
+        info = {"session": T.get("session", "RACE1"), "trackName": T["venue"], "currentEventTime": max(0.0, t - T["green"]), "endEventTime": T["race_seconds"] or 7200, "gamePhase": 5,
                 "maximumLaps": T["race_laps"] or 2147483647, "numberOfVehicles": len(cars), "raceCompletion": {"timeCompletion": 0.0}, "sectorFlag": ["NONE"] * 3,
                 "yellowFlagState": "NONE", "lapNumber": rows[0][3] if rows else 0}
         return info, cars
@@ -132,6 +180,8 @@ async def main():
     ap.add_argument("--map")
     ap.add_argument("--focus", type=int, help="car id for the driver box (default: the car the camera follows)")
     ap.add_argument("--no-driver", action="store_true", help="tower only")
+    ap.add_argument("--fps", type=float, default=30.0, help="with --map")
+    ap.add_argument("--box", type=float, default=7.0, help="seconds the driver box stays in (0 = always)")
     ap.add_argument("--still", type=float, help="one test picture at this replay time (s)")
     a = ap.parse_args()
     d = Path(a.dir).expanduser()
@@ -148,6 +198,7 @@ async def main():
         T = json.load(open(race))
         out = d / "tv_overlay"
         t0_, fps = float(shot["start_time"]), float(shot["fps"])
+        a.fps = fps
         todo = [("still", a.still)] if a.still is not None else [(f"o_{i + 1:05d}", t0_ + i / fps) for i in range(shot["frame_count"])]
         try:
             for k in json.load(open(d / "camera_path.json"))["keys"]:
@@ -157,16 +208,26 @@ async def main():
             pass
     out.mkdir(parents=True, exist_ok=True)
     race = Race(T)
+    # stretches of continuous time (a cut-up video jumps between them)
+    begin = 0
+    for i in range(1, len(todo) + 1):
+        if i == len(todo) or not 0 <= todo[i][1] - todo[i - 1][1] < 1:
+            race.settle(race.key(todo[begin][1]), race.key(todo[i - 1][1]))
+            begin = i
 
     def follows(t):
         if a.no_driver:
             return None
         c = a.focus if a.focus is not None else next((c for kt, c in reversed(keys) if kt <= t + 1e-3), None)
         c = T["cars"].get(str(c))
-        return re.sub(r"#\d+$", "", c["name"]) if c else None
+        return tv_name(c["name"]) if c else None
+
+    def number(t):
+        c = a.focus if a.focus is not None else next((c for kt, c in reversed(keys) if kt <= t + 1e-3), None)
+        return (T["cars"].get(str(c)) or {}).get("number", "")
 
     who = follows(todo[0][1])
-    Web.state = show(driver=who)
+    Web.state = show(driver=who, intervals="session" not in T, session=T.get("session", "RACE1"))
     threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", PORT), Web).serve_forever, daemon=True).start()
     clients = set()
 
@@ -204,17 +265,35 @@ async def main():
             await call("Page.navigate", url=f"http://127.0.0.1:{PORT}/overlays/overlays.html")
             await asyncio.sleep(5)
             await call("Runtime.evaluate", expression="document.head.appendChild(Object.assign(document.createElement('style'),{textContent:'html,body,#app,#app>*{background:transparent!important;background-color:transparent!important}'}))")
+            await call("Runtime.evaluate", expression=(Path(__file__).resolve().parent / "tv_overlay_anim.js").read_text())
             await asyncio.sleep(1)
-            last, t0 = None, time.time()
+            last, t0, before, still = None, time.time(), None, False
             for i, (name, t) in enumerate(todo):
+                cut = before is not None and not 0 <= t - before < 1
+                before, fresh = t, cut
                 if follows(t) != who:
                     who = follows(t)
-                    Web.state = show(driver=who)
+                    Web.state = show(driver=who, intervals="session" not in T, session=T.get("session", "RACE1"))
+                    await asyncio.sleep(0.5)            # the page looks for this every 0.3 s
+                    fresh = True
                 key = race.key(t)
                 if key != last:
                     for ws in list(clients):
                         await push(ws, t)
                     last = key
+                    fresh = True
+                    await asyncio.sleep(0.04)
+                vt = i / a.fps if a.still is None else 5.0
+                j = await call("Runtime.evaluate", returnByValue=True, expression=f"tvFrame({vt:.4f}, {str(cut).lower()}, {len(todo) / a.fps if a.still is None else 99}, {a.box or 1e6}, {json.dumps(number(t))})")
+                busy = j.get("result", {}).get("value")
+                if busy is None:
+                    raise SystemExit(f"overlay animation failed: {j}")
+                if still and not busy and not fresh:     # nothing moved since the last picture
+                    f = out / f"{name}.png"
+                    f.unlink(missing_ok=True)
+                    os.link(out / f"{todo[i - 1][0]}.png", f)
+                    continue
+                still = not busy
                 r = await call("Page.captureScreenshot", format="png", optimizeForSpeed=True)
                 (out / f"{name}.png").write_bytes(base64.b64decode(r["data"]))
                 if i % 200 == 199:

@@ -38,7 +38,7 @@ fn main() {
             .map(|d| format!("{{\"id\":{},\"name\":{},\"number\":{},\"team\":{}}}", d.id, q(&d.name), q(&d.number), q(&d.team)))
             .collect();
         let mut f = std::io::BufWriter::new(std::fs::File::create(out).expect("can't write the output file"));
-        writeln!(f, "{{\"start\":{},\"hz\":{hz},\"n\":{n},\"scene\":{},\"cars\":[{}]}}", r.start_time, q(&r.track.scene), list.join(",")).unwrap();
+        writeln!(f, "{{\"start\":{},\"hz\":{hz},\"n\":{n},\"scene\":{},\"event\":{},\"cars\":[{}]}}", r.start_time, q(&r.track.scene), q(&r.track.event_json), list.join(",")).unwrap();
         for d in &cars {
             for k in 0..n {
                 let p = r.cars[&d.id].state_at(r.start_time + k as f32 / hz).map(|s| s.pos).unwrap_or([f32::NAN; 3]);

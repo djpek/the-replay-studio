@@ -137,6 +137,13 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).is_some_and(|a| a == "--cam-report") {
+        for f in &argv[2..] {
+            game_cams::report(std::path::Path::new(f), &models_dir());
+        }
+        return;
+    }
     let mut args = parse_args();
     let shot_open = shotfile::PendingShot { shot: args.shot_open.take(), err: args.shot_err.take() };
     App::new()

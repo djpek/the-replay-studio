@@ -127,6 +127,21 @@ fn cuts(replay: &vcr::Replay, cams: &[GameCam], car: u8, set: u8) -> Cuts {
             } else {
                 mine.iter().copied().map(|i| (depth(i), i)).filter(|x| x.0 < 1.0).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
             };
+            // sets 3 and 4 leave stretches of some tracks uncovered: once the car is far off and still
+            // driving away, borrow the camera of another set until this one picks it up again
+            let want = want.or_else(|| {
+                let (_, i) = cur.filter(|_| set != DRONE)?;
+                let eye = travel(&cams[i], 0.0);
+                if eye.distance(p) < 280.0 || eye.distance(p) < eye.distance(q) {
+                    return None;
+                }
+                (0..cams.len())
+                    .filter(|i| cams[*i].g & 15 != 0)
+                    .map(|i| (depth(i), i))
+                    .filter(|x| x.0 < 1.0)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|x| x.1)
+            });
             if let Some(w) = want {
                 let stay = if set == DRONE { 6.0 } else { 1.0 };
                 let keep = cur.is_some_and(|(t0, i)| i == w || t - t0 < stay || (set != DRONE && depth(i) < 1.0));
@@ -186,4 +201,60 @@ pub fn pose(replay: &vcr::Replay, car: u8, set: u8, t: f32) -> Option<(Vec3, Qua
 pub fn cut_list(replay: &vcr::Replay, car: u8, set: u8) -> Vec<(f32, Vec3)> {
     let cams = CAMS.read().unwrap();
     cuts(replay, &cams, car, set).iter().map(|(t, i)| (*t, Vec3::from_array(cams[*i].p))).collect()
+}
+
+/// `--cam-report <replay>`: how well each set covers a lap (no window, no graphics card needed).
+pub fn report(path: &std::path::Path, models: &std::path::Path) {
+    let r = match vcr::Replay::open(path) {
+        Ok(r) => r,
+        Err(e) => return println!("{}: {e}", path.display()),
+    };
+    let n = load(&models.join("lmu/track_cams.json"), &r.track.scene);
+    // the car that drives the furthest
+    let far = |id: u8| -> f32 {
+        let mut d = 0.0;
+        let mut p = None::<Vec3>;
+        let mut t = r.start_time;
+        while t < r.end_time {
+            let q = car_at(&r, id, t);
+            if let (Some(a), Some(b)) = (p, q) {
+                d += a.distance(b).min(500.0);
+            }
+            p = q;
+            t += 5.0;
+        }
+        d
+    };
+    let Some(car) = r.cars.keys().copied().max_by(|a, b| far(*a).total_cmp(&far(*b))) else { return };
+    println!("{} | {} | {n} cameras | car {car}", path.file_stem().unwrap_or_default().to_string_lossy(), r.track.scene);
+    for set in sets() {
+        let cams = CAMS.read().unwrap();
+        let cuts = cuts(&r, &cams, car, set);
+        let (mut dist, mut shots, mut off) = (Vec::new(), Vec::new(), 0usize);
+        for w in cuts.windows(2) {
+            shots.push(w[1].0 - w[0].0);
+        }
+        drop(cams);
+        let mut t = r.start_time + 60.0;
+        while t < r.end_time - 5.0 {
+            if let (Some(p), Some((e, _, _)), Some(q)) = (car_at(&r, car, t), pose(&r, car, set, t), car_at(&r, car, t + 0.5)) {
+                if q.distance(p) > 10.0 {
+                    dist.push(e.distance(p));
+                    off += (e.distance(p) > 450.0) as usize;
+                }
+            }
+            t += 0.5;
+        }
+        shots.sort_by(f32::total_cmp);
+        dist.sort_by(f32::total_cmp);
+        if shots.is_empty() || dist.is_empty() {
+            println!("   {:6} nothing", label(set));
+            continue;
+        }
+        let q = |v: &[f32], k: f32| v[((v.len() - 1) as f32 * k) as usize];
+        println!(
+            "   {:6} shots {:4}  length median {:4.1} s, 95% {:5.1} s | distance median {:4.0} m, 95% {:5.0} m | over 450 m {:4.1}%",
+            label(set), shots.len(), q(&shots, 0.5), q(&shots, 0.95), q(&dist, 0.5), q(&dist, 0.95), 100.0 * off as f32 / dist.len() as f32
+        );
+    }
 }

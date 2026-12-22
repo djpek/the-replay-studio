@@ -28,22 +28,27 @@ def read_result(path):
         if d.find("Name") is None:
             continue
         g = lambda k: (d.findtext(k) or "").strip()
-        laps = []
+        laps, times = [], []
         for l in d.findall("Lap"):
             try:
                 laps.append((int(l.get("num")), float(l.get("et"))))
             except (TypeError, ValueError):
-                pass
-        out.append({"name": g("Name"), "number": g("CarNumber"), "team": g("TeamName"), "grid": int(g("GridPos") or 0), "laps": laps,
+                continue
+            try:
+                times.append((laps[-1][1] + float(l.text), float(l.text)))
+            except (TypeError, ValueError):
+                pass                                      # no time set: --.----
+        out.append({"name": g("Name"), "number": g("CarNumber"), "team": g("TeamName"), "grid": int(g("GridPos") or 0), "laps": laps, "times": times,
                     "class": g("CarClass"), "car": g("CarType"), "pits": int(g("Pitstops") or 0)})
-    return {"drivers": out, "race": rr.find("Race") is not None, "venue": rr.findtext("TrackVenue") or "", "minutes": float(rr.findtext("RaceTime") or 0),
+    kind = next((e for e in rr if e.find("Driver") is not None), None)
+    return {"drivers": out, "race": rr.find("Race") is not None, "session_minutes": float((kind.findtext("Minutes") if kind is not None else 0) or 0), "venue": rr.findtext("TrackVenue") or "", "minutes": float(rr.findtext("RaceTime") or 0),
             "set_laps": int(rr.findtext("RaceLaps") or 0)}
 
 
-def find_result(names, near, folder=LMU / "Log/Results"):
-    """The race result with the same drivers, written closest to the replay's own time."""
+def find_result(names, near, kind="R", folder=LMU / "Log/Results"):
+    """The result file of that kind of session (R, Q or P) with the same drivers, written closest to the replay's own time."""
     best = None
-    for f in folder.glob("*R*.xml"):
+    for f in folder.glob(f"*-*{kind}?.xml"):
         away = abs(f.stat().st_mtime - near)
         if away > 6 * 3600:
             continue
@@ -52,7 +57,7 @@ def find_result(names, near, folder=LMU / "Log/Results"):
         except ET.ParseError:
             continue
         same = len({d["name"] for d in r["drivers"]} & names) / max(1, len(names))
-        if r["race"] and same > 0.5 and (best is None or (same, -away) > best[0]):
+        if r["race"] == (kind == "R") and same > 0.5 and (best is None or (same, -away) > best[0]):
             best = ((same, -away), f)
     return best and best[1]
 
@@ -69,10 +74,14 @@ def build(replay, result=None):
     from scipy.spatial import cKDTree
     head, P = positions(replay)
     hz, t = head["hz"], head["start"] + np.arange(head["n"]) / head["hz"]
-    result = result or find_result({c["name"] for c in head["cars"]}, os.stat(replay).st_mtime)
+    m = re.search(r'"session"\s*:\s*"(\w)', head.get("event", ""))
+    kind = m[1].upper() if m else "R"
+    result = result or find_result({c["name"] for c in head["cars"]}, os.stat(replay).st_mtime, kind)
     if not result:
-        raise SystemExit("No race result file for this replay (only races have running order and gaps).")
+        raise SystemExit("The game has no result file for this session, so there is no timing for it.")
     R = read_result(result)
+    if not R["race"]:
+        return by_lap_time(head, R, t, result, kind)
     by = {d["name"]: d for d in R["drivers"]}
     cars = [(i, c, by[c["name"]]) for i, c in enumerate(head["cars"]) if c["name"] in by and by[c["name"]]["laps"]]
     # where cars are when a lap begins = the line
@@ -143,6 +152,30 @@ def build(replay, result=None):
         rows.append([round(float(t[f]), 2), cur])
     info = {str(c["id"]): {"name": d["name"], "number": d["number"], "car": d["car"], "class": d["class"], "team": d["team"], "grid": d["grid"]} for _i, c, d in cars}
     return {"venue": R["venue"], "length": round(float(L)), "green": green, "race_seconds": 60 * R["minutes"], "race_laps": R["set_laps"], "cars": info, "rows": rows}
+
+
+def by_lap_time(head, R, t, result, kind):
+    """Practice and qualifying: the order is by best lap so far."""
+    ids = {c["name"]: c["id"] for c in head["cars"]}
+    cars = [(ids[d["name"]], d) for d in R["drivers"] if d["name"] in ids]
+    first = min((e for _i, d in cars for _n, e in d["laps"]), default=t[0])
+    rows = []
+    for w in np.arange(t[0], t[-1], 0.5):
+        cur = []
+        for i, d in cars:
+            done = [x for e, x in d["times"] if e <= w]
+            cur.append([min(done) if done else 1e9, i, sum(1 for _n, e in d["laps"] if e <= w)])
+        cur.sort()
+        lead, prev, row = cur[0][0] if cur else 0, None, []
+        for b, i, n in cur:
+            ok = b < 1e9
+            row.append([i, round(b - lead, 3) if ok else 0, round(b - prev, 3) if ok and prev else 0, n, 0, 0, 0, round(b, 3) if ok else 0])
+            prev = b if ok else prev
+        rows.append([round(float(w), 2), row])
+    print(f"{Path(result).name}: {R['venue']}, {len(cars)} cars, {'qualifying' if kind == 'Q' else 'practice'}")
+    info = {str(i): {k: d[k] for k in ("name", "number", "car", "class", "team", "grid")} for i, d in cars}
+    return {"venue": R["venue"], "session": "QUALIFY1" if kind == "Q" else "PRACTICE1", "length": 0, "green": min(first, t[0]), "race_seconds": 60 * R["session_minutes"], "race_laps": 0,
+            "cars": info, "rows": rows}
 
 
 if __name__ == "__main__":
