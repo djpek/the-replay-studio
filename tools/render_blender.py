@@ -3881,7 +3881,9 @@ def light_series(car, frames_n, fps):
     brake = list(car.get("brake") or [0.0] * frames_n)
     # race cars run their tail lights all the time; the brake lights the same
     # LEDs at full (the game blends only switch them on with the brake)
-    brake_on = [BRAKE_LIGHT * brake_k if b > 0.25 else TAIL_LIGHT * tail_k for b in brake]
+    # by day the tail lamps are only just lit: at full they read as brake lights that never go off
+    tail_day = max(0.22, 1.0 - DAYLIGHT, min(1.0, 2.0 * max(RAIN_LEVEL, WETNESS)))
+    brake_on = [BRAKE_LIGHT * brake_k if b > 0.25 else TAIL_LIGHT * tail_day * tail_k for b in brake]
     glow, g = [], 0.0
     for b in brake:
         g = min(1.0, g + b * 0.5 / fps) if b > 0.25 else max(0.0, g - 0.12 / fps)
@@ -4280,28 +4282,104 @@ def disc_temps(brake, spd, fps, front=True):
     peaks ~700-800 C after a long hard stop (e.g. the end of a long straight)."""
     dt = 1.0 / fps
     heat = 4.2 if front else 2.9
-    t, out = 350.0, np.empty(len(spd))
+    skin = 3.2 if front else 2.2          # the rubbed faces run 100-200 C over the core while the pads press
+    t, f, out = 350.0, 0.0, np.empty(len(spd))
     for i in range(len(spd)):
         tau = 20.0 / (1.0 + spd[i] / 40.0)
         t += heat * brake[i] * spd[i] * dt + (250.0 - t) * dt / tau
-        out[i] = t
+        f += (skin * brake[i] * spd[i] - f) * min(1.0, dt / 0.6)
+        out[i] = t + f
     return out
+
+
+def glow_strength(T, k=1.0):
+    """How bright a disc at T deg C glows: a dull red you only see in the shade
+    from ~430 C, clear in the sun at 600+."""
+    return np.clip((np.asarray(T) - 420.0) / 330.0, 0.0, 1.3) ** 1.8 * 2.0 * k
+
+
+def disc_glow_material(src, name, T, k, frames):
+    """Pure glow: adds light by temperature and is invisible when cold. The
+    game's DISCGLOW layer is a picture of a red-hot disc; used as paint it was
+    orange in the sun with cold brakes and black in the shade with hot ones."""
+    img = next((x.image for x in src.node_tree.nodes if x.type == "TEX_IMAGE" and x.image), None)
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes.new, nt.links.new
+    out, add, tr, em = N("ShaderNodeOutputMaterial"), N("ShaderNodeAddShader"), N("ShaderNodeBsdfTransparent"), N("ShaderNodeEmission")
+    bb, kk = N("ShaderNodeBlackbody"), N("ShaderNodeMath")
+    bb.name, em.name, kk.name, kk.operation = "lmu_disc_bb", "lmu_disc_em", "lmu_disc_k", "MULTIPLY"
+    kk.inputs[0].default_value = 1.0
+    if img:
+        tx, bw, mu = N("ShaderNodeTexImage"), N("ShaderNodeRGBToBW"), N("ShaderNodeMath")
+        tx.image, mu.operation = img, "MULTIPLY"
+        L(tx.outputs["Color"], bw.inputs[0])
+        L(bw.outputs[0], mu.inputs[0])
+        L(tx.outputs["Alpha"], mu.inputs[1])
+        nz = N("ShaderNodeMapRange")          # the picture's brightness only shapes the glow (hot band, cooler rim)
+        nz.inputs["From Max"].default_value = 0.35
+        L(mu.outputs[0], nz.inputs["Value"])
+        L(nz.outputs[0], kk.inputs[0])
+    else:
+        # BMW, Lexus, Ferrari: a bare plate without a picture. A hot ring where the pads run,
+        # fading towards the hub and the rim (the plate is centred on the wheel, x is the axle)
+        tc, sp, yy, zz, r2 = N("ShaderNodeTexCoord"), N("ShaderNodeSeparateXYZ"), N("ShaderNodeMath"), N("ShaderNodeMath"), N("ShaderNodeMath")
+        ring = N("ShaderNodeValToRGB")
+        yy.operation = zz.operation = "MULTIPLY"
+        r2.operation = "ADD"
+        rt = N("ShaderNodeMath")
+        rt.operation = "SQRT"
+        L(tc.outputs["Object"], sp.inputs[0])
+        for ax, mm in (("Y", yy), ("Z", zz)):
+            L(sp.outputs[ax], mm.inputs[0])
+            L(sp.outputs[ax], mm.inputs[1])
+        L(yy.outputs[0], r2.inputs[0])
+        L(zz.outputs[0], r2.inputs[1])
+        L(r2.outputs[0], rt.inputs[0])
+        L(rt.outputs[0], ring.inputs[0])
+        e = ring.color_ramp.elements
+        e[0].position, e[0].color = 0.105, (0, 0, 0, 1)
+        e[1].position, e[1].color = 0.2, (0, 0, 0, 1)
+        for at, v in ((0.135, 0.22), (0.165, 0.38), (0.188, 0.2)):
+            x = e.new(at)
+            x.color = (v, v, v, 1)
+        L(ring.outputs[0], kk.inputs[0])
+    L(kk.outputs[0], em.inputs["Strength"])
+    L(bb.outputs[0], em.inputs["Color"])
+    L(tr.outputs[0], add.inputs[0])
+    L(em.outputs[0], add.inputs[1])
+    L(add.outputs[0], out.inputs["Surface"])
+    animate(nt, 'nodes["lmu_disc_bb"].inputs[0].default_value', [list(np.asarray(T) + 273.0 + 170.0)], frames)     # cameras show it more orange than a pure black body
+    animate(nt, 'nodes["lmu_disc_k"].inputs[1].default_value', [list(glow_strength(T, k))], frames)
+    return m
 
 
 def brake_disc_glow(objs, car, n, fps, frames):
     """Discs that glow through the rims after hard braking (blackbody colour
-    of their temperature), only visibly above ~550 C - mostly a night thing."""
+    of their temperature). Cars with a DISCGLOW layer glow there; on the
+    others the disc's own material gets the glow added."""
     k = float(os.environ.get("LMU_DISC_GLOW", "1.0"))
-    if k <= 0:
-        return 0
     brake, _rpm, _thr, spd = _car_series(car, n)
     temps = {True: disc_temps(brake, spd, fps, True), False: disc_temps(brake, spd, fps, False)}
+    is_front = lambda nm: "_lf" in nm or "_rf" in nm or "front" in nm or "_f_" in nm
+    layer = [(o, sl) for o in objs if o.type == "MESH" for sl in o.material_slots
+             if sl.material and sl.material.use_nodes and re.search(r"DISC_?GLOW", sl.material.name, re.I)]
     mats, done = {}, 0
-    for o in objs:
+    for o, slot in layer:
+        front = is_front(o.name.lower())
+        key = (slot.material.name, front)
+        if key not in mats:
+            mats[key] = disc_glow_material(slot.material, f"lmu_discglow_{'F' if front else 'R'}_{car.get('id')}_{len(mats)}", temps[front], k, frames)
+        slot.link = "OBJECT"
+        slot.material = mats[key]
+        done += 1
+    for o in ([] if layer or k <= 0 else objs):
         nm = o.name.lower()
         if o.type != "MESH" or not ("_bd_" in nm or "disc" in nm or "rotor" in nm) or "decal" in nm:
             continue
-        front = "_lf" in nm or "_rf" in nm or "front" in nm or "_f_" in nm
+        front = is_front(nm)
         for slot in o.material_slots:
             m = slot.material
             if not m or not m.use_nodes:
@@ -4317,30 +4395,21 @@ def brake_disc_glow(objs, car, n, fps, frames):
                     continue
                 src = out.inputs["Surface"].links[0].from_socket
                 bsdf = src.node
-                # the game's disc material masks the disc with its texture's alpha:
-                # glow only where the disc is drawn
                 mask = bsdf.inputs["Alpha"].links[0].from_socket \
                     if bsdf.type == "BSDF_PRINCIPLED" and "Alpha" in bsdf.inputs and bsdf.inputs["Alpha"].links else None
-                bb = nt.nodes.new("ShaderNodeBlackbody")
-                bb.name = "lmu_disc_bb"
-                em = nt.nodes.new("ShaderNodeEmission")
-                em.name = "lmu_disc_em"
-                kk = nt.nodes.new("ShaderNodeMath")
-                kk.operation = "MULTIPLY"
-                kk.name = "lmu_disc_k"
+                bb, em, kk = nt.nodes.new("ShaderNodeBlackbody"), nt.nodes.new("ShaderNodeEmission"), nt.nodes.new("ShaderNodeMath")
+                bb.name, em.name, kk.name, kk.operation = "lmu_disc_bb", "lmu_disc_em", "lmu_disc_k", "MULTIPLY"
                 kk.inputs[0].default_value = 1.0
                 if mask is not None:
                     nt.links.new(mask, kk.inputs[0])
-                nt.links.new(kk.outputs[0], em.inputs["Strength"])
                 add = nt.nodes.new("ShaderNodeAddShader")
+                nt.links.new(kk.outputs[0], em.inputs["Strength"])
                 nt.links.new(bb.outputs[0], em.inputs["Color"])
                 nt.links.new(src, add.inputs[0])
                 nt.links.new(em.outputs[0], add.inputs[1])
                 nt.links.new(add.outputs[0], out.inputs["Surface"])
-                T = temps[front]
-                glow = np.clip((T - 520.0) / 280.0, 0.0, 1.0) ** 1.5 * 6.0 * k
-                animate(nt, 'nodes["lmu_disc_bb"].inputs[0].default_value', [list(T + 273.0)], frames)
-                animate(nt, 'nodes["lmu_disc_k"].inputs[1].default_value', [list(glow)], frames)
+                animate(nt, 'nodes["lmu_disc_bb"].inputs[0].default_value', [list(temps[front] + 273.0)], frames)
+                animate(nt, 'nodes["lmu_disc_k"].inputs[1].default_value', [list(glow_strength(temps[front], k))], frames)
                 mats[key] = c
             slot.link = "OBJECT"
             slot.material = mats[key]
@@ -4350,7 +4419,29 @@ def brake_disc_glow(objs, car, n, fps, frames):
     return done
 
 
-_AXES = {}
+def single_interior(objs):
+    """The car blends hold the interior twice in the same place: COCKPIT (for
+    the cockpit cameras) and COCKPIT_OUT (a coarser one for outside). Drawn
+    together their panels fight, and whole panels flash from frame to frame.
+    Removes the coarse twins; returns the objects that are left."""
+    def under(o):
+        while o.parent:
+            o = o.parent
+            b = re.sub(r"\.\d+$", "", o.name).upper()
+            if b in ("COCKPIT", "COCKPIT_OUT"):
+                return b
+        return ""
+    stem = lambda o: re.sub(r"(_\d+)?_lod\d$", "", re.sub(r"\.\d+$", "", o.name), flags=re.I).lower()
+    where = [(o, under(o)) for o in objs if o.type == "MESH"]
+    fine = {stem(o) for o, w in where if w == "COCKPIT"}
+    coarse = [o for o, w in where if w == "COCKPIT_OUT" and stem(o) in fine and not o.children]
+    if not coarse:
+        return list(objs)
+    gone = {o.as_pointer() for o in coarse}
+    left = [o for o in objs if o.as_pointer() not in gone]
+    for o in coarse:
+        bpy.data.objects.remove(o, do_unlink=True)
+    return left
 
 
 def _car_axes(root, path, frames_n, fps):
@@ -7379,7 +7470,7 @@ def build(shot):
                 o.cycles.use_camera_cull = True
                 o.cycles.use_distance_cull = True
         if car.get("model") and car["model"].endswith(".blend"):
-            copied = [o for o in cars_coll.objects if o.parent and descends(o, root)]
+            copied = single_interior([o for o in cars_coll.objects if o.parent and descends(o, root)])
             solid_rims(copied)
             try:
                 standin_materials(copied)
@@ -7397,6 +7488,7 @@ def build(shot):
             if car.get("dash"):
                 apply_dash(copied, car, shot["out_dir"], n)
             bake_car_lights(copied, light_series(car, n, shot["fps"]), frames)
+            copied = [o for o in cars_coll.objects if o.parent and descends(o, root)]     # cockpit lamps were removed
             try:
                 brake_disc_glow(copied, car, n, shot["fps"], frames)
                 exhaust_flames(scene, copied, root, car, locs, n, shot["fps"], frames)
@@ -7500,6 +7592,26 @@ def build(shot):
             dirty_windscreen(MIRROR_HOST[0][0])
         except Exception as e:  # noqa: BLE001
             print(f"windscreen dirt failed: {e}", flush=True)
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import car_life
+        n_life = shot["frame_count"]
+        fits = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "setup_fit.json")))
+        for r_, c_ in CAR_ROOTS if n_life > 2 else ():
+            fit = next((v for k, v in fits.items() if f"/{k}/" in (c_.get("model") or "")), None)
+            if fit:
+                car_life.seat_car(r_, list(descendants(r_)), fit, lambda x, y, z: road_z(Vector((x, y, z)), z), list(range(1, n_life + 1)), [(1, n_life)], cam)
+        grime = float(os.environ.get("LMU_GRIME", "1"))
+        print(f"dark tyres {car_life.dark_tyres()}, grimy panels {sum(car_life.race_grime(r_, list(descendants(r_)), grime) for r_, _c in CAR_ROOTS)}", flush=True)
+        if n_life > 2:
+            car_life.bring_to_life(scene, [(r_, [o for o in descendants(r_)]) for r_, _c in CAR_ROOTS], shot["fps"],
+                                   list(range(1, n_life + 1)), [(1, n_life)])
+    except Exception as e:  # noqa: BLE001
+        print(f"car life failed: {e}", flush=True)
+    try:
+        clear_windscreens()
+    except Exception as e:  # noqa: BLE001
+        print(f"clear windscreens failed: {e}", flush=True)
     try:
         add_track_rubber(shot, car_paths, track_objs)
     except Exception as e:  # noqa: BLE001
@@ -8297,6 +8409,54 @@ def clear_from_inside(mat):
     L(tr.outputs[0], mx.inputs[2])
     L(mx.outputs[0], out.inputs["Surface"])
     return True
+
+
+def clear_from_outside(mat):
+    """Windscreens from outside: the window area is glass (clear, with sharp
+    reflections), not a rough grey sheet with the onboard dirt on it. Banner,
+    frame and stickers stay. The view from inside is left as it is."""
+    nt = mat.node_tree
+    bs = principled(mat)
+    out = next((x for x in nt.nodes if x.type == "OUTPUT_MATERIAL" and x.inputs["Surface"].is_linked), None)
+    if bs is None or out is None or not bs.inputs["Alpha"].is_linked or nt.nodes.get("lmu_clear_outside"):
+        return False
+    N, L = nt.nodes.new, nt.links.new
+    outer = bool(re.search(r"OUT", mat.name, re.I))
+    win = N("ShaderNodeMapRange")
+    win.interpolation_type = "SMOOTHSTEP"
+    win.inputs["From Min"].default_value, win.inputs["From Max"].default_value = 0.6, 0.85
+    win.inputs["To Min"].default_value, win.inputs["To Max"].default_value = 1.0, 0.0
+    L(bs.inputs["Alpha"].links[0].from_socket, win.inputs["Value"])
+    geo, side, fac = N("ShaderNodeNewGeometry"), N("ShaderNodeMath"), N("ShaderNodeMath")
+    # the outer layer faces outwards, the inner one into the cabin
+    side.operation, fac.operation = ("SUBTRACT" if outer else "MULTIPLY"), "MULTIPLY"
+    side.inputs[0].default_value = side.inputs[1].default_value = 1.0
+    L(geo.outputs["Backfacing"], side.inputs[1])
+    L(side.outputs[0], fac.inputs[0])
+    L(win.outputs[0], fac.inputs[1])
+    tr = N("ShaderNodeBsdfTransparent")
+    tr.inputs["Color"].default_value = (0.86, 0.9, 0.88, 1.0) if outer else (1.0, 1.0, 1.0, 1.0)
+    glass = tr
+    if outer:
+        gl, fr, glass = N("ShaderNodeBsdfGlossy"), N("ShaderNodeFresnel"), N("ShaderNodeMixShader")
+        gl.inputs["Roughness"].default_value = 0.03
+        fr.inputs["IOR"].default_value = 1.5
+        L(fr.outputs[0], glass.inputs["Fac"])
+        L(tr.outputs[0], glass.inputs[1])
+        L(gl.outputs[0], glass.inputs[2])
+    mx = N("ShaderNodeMixShader")
+    mx.name = "lmu_clear_outside"
+    L(fac.outputs[0], mx.inputs["Fac"])
+    L(out.inputs["Surface"].links[0].from_socket, mx.inputs[1])
+    L(glass.outputs[0], mx.inputs[2])
+    L(mx.outputs[0], out.inputs["Surface"])
+    return True
+
+
+def clear_windscreens():
+    n = sum(clear_from_outside(m) for m in bpy.data.materials
+            if m.users and m.use_nodes and re.search(r"WIND(SHIELD|SCREEN)_?(OUT|IN)(\.\d+)?(_DIRTY)?(\.\d+)?$", m.name, re.I))
+    print(f"windscreens clear from outside: {n}", flush=True)
 
 
 def dirty_windscreen(root):

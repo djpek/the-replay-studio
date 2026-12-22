@@ -1,0 +1,550 @@
+"""Small movements that make the cars look alive: true wheel spin between frames, body panels
+that flex and shiver, and mounted cameras that shake with the car. Everything follows the
+replay: speed and suspension travel. LMU_LIFE scales it (1 = default, 0 = off).
+Car axes: x across, -y forwards, z up."""
+import math, os, re
+import bpy
+import numpy as np
+from mathutils import Euler, Quaternion, Vector
+
+K = float(os.environ.get("LMU_LIFE", "1.0"))
+
+
+def curves(idb):
+    ad = idb.animation_data if idb else None
+    if not ad or not ad.action:
+        return []
+    if len(getattr(ad.action, "fcurves", [])):
+        return list(ad.action.fcurves)
+    try:
+        return list(ad.action.layers[0].strips[0].channelbag(ad.action_slot).fcurves)
+    except (IndexError, AttributeError):
+        return []
+
+
+def channel(idb, path, n):
+    """Key values of one property, frames x components, or None."""
+    fs = sorted((f for f in curves(idb) if f.data_path == path), key=lambda f: f.array_index)
+    if not fs or any(len(f.keyframe_points) != n for f in fs):
+        return None, fs
+    out = np.empty((len(fs), n * 2), np.float32)
+    for k, f in enumerate(fs):
+        f.keyframe_points.foreach_get("co", out[k])
+    return out[:, 1::2].T.astype(float), fs
+
+
+def rewrite(f, xs, ys):
+    """Replace all keys of a curve (linear)."""
+    kp = f.keyframe_points
+    kp.clear()
+    kp.add(len(xs))
+    co = np.empty(len(xs) * 2, np.float32)
+    co[0::2], co[1::2] = xs, ys
+    kp.foreach_set("co", co)
+    kp.foreach_set("interpolation", np.full(len(xs), 1, np.int32))     # LINEAR
+    f.update()
+
+
+def qmul(a, b):
+    w1, x1, y1, z1 = a.T
+    w2, x2, y2, z2 = b.T
+    return np.stack([w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                     w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2], 1)
+
+
+def qrot(q, v):
+    w, u = q[:, :1], q[:, 1:]
+    t = 2 * np.cross(u, v)
+    return v + w * t + np.cross(u, t)
+
+
+CONJ = np.array([1.0, -1, -1, -1])
+
+
+def true_wheel_spin(objs, speed, fps, frames, ranges):
+    """The replay has one wheel pose per frame. Above ~100 km/h a wheel turns more than half
+    a turn in that time, and blending pose to pose goes the short way: backwards, and slowly,
+    so wheels looked frozen. Adds poses in between that go the way the car is driving."""
+    n, x0, done = len(frames), frames[0], 0
+    want = np.zeros(n, bool)
+    for a, b in ranges:
+        want[max(0, a - x0 - 2):b - x0 + 3] = True
+    for o in objs:
+        if o.type != "MESH" or o.rotation_mode != "QUATERNION" or not re.search(r"tire|tyre|rim|_bd_|disc|wheel_", o.name, re.I) or "swheel" in o.name.lower():
+            continue
+        q, fs = channel(o, "rotation_quaternion", n)
+        if q is None:
+            continue
+        q /= np.linalg.norm(q, axis=1, keepdims=True)
+        d = qmul(q[1:], q[:-1] * CONJ)
+        d[d[:, 0] < 0] *= -1
+        half = np.arctan2(np.linalg.norm(d[:, 1:], axis=1), d[:, 0])
+        side = np.where(d[:, 1] >= 0, 1.0, -1.0)
+        s = 2 * half * side                                        # signed turn about +x, the short way
+        dist = speed[:-1] / fps
+        slow = (dist > 0.25) & (dist < 0.8)                        # slower than half a turn a frame: nothing to guess
+        if slow.sum() < 10:
+            continue
+        rate = np.median(s[slow] / dist[slow])
+        if not 2.0 < abs(rate) < 4.5:                              # 1 / tyre radius
+            continue
+        true = s + 2 * math.pi * np.round((rate * dist - s) / (2 * math.pi))
+        ax = d[:, 1:] / np.maximum(np.linalg.norm(d[:, 1:], axis=1, keepdims=True), 1e-9) * side[:, None]
+        xs, qs = [], []
+        for i in range(n):
+            xs.append(frames[i])
+            qs.append(q[i])
+            if i < n - 1 and want[i] and abs(true[i]) > 0.6:
+                m = max(2, math.ceil(abs(true[i]) / 1.0))          # at most ~57 degrees a step
+                for k in range(1, m):
+                    a = true[i] * k / m / 2
+                    r = np.array([[math.cos(a), *(math.sin(a) * ax[i])]])
+                    xs.append(frames[i] + k / m)
+                    qs.append(qmul(r, q[i:i + 1])[0])
+        qs = np.array(qs)
+        flip = np.cumprod(np.concatenate([[1.0], np.where((qs[1:] * qs[:-1]).sum(1) < 0, -1.0, 1.0)]))
+        qs *= flip[:, None]
+        for k, f in enumerate(fs):
+            rewrite(f, np.array(xs), qs[:, k])
+        done += 1
+    return done
+
+
+def energy(objs, speed, n):
+    """How hard the car is being shaken, per frame: a hum that grows with speed, plus what the
+    suspension is doing (kerbs, bumps). About 0.5 on a fast smooth straight, 2+ over a kerb."""
+    z = []
+    for o in objs:
+        if o.type == "MESH" and re.search(r"tire_(l|r)(f|r)|tire_(f|r)(l|r)", o.name, re.I):
+            loc, _ = channel(o, "location", n)
+            if loc is not None:
+                z.append(loc[:, 2])
+    hit = np.zeros(n)
+    for w in z:
+        a = np.abs(np.diff(w, 2, prepend=w[0], append=w[-1]))
+        hit = np.maximum(hit, a)
+    hit = np.clip(hit / 0.006, 0, 2.0)
+    out, e = np.empty(n), 0.0
+    for i in range(n):
+        e = max(hit[i], e * 0.72)                                   # rings on for a few frames
+        out[i] = e
+    return 0.55 * np.clip(speed / 60.0, 0, 1.2) + out
+
+
+def shiver(rng, n, fps, lo, hi):
+    """Unit noise between two frequencies."""
+    t = np.arange(n) / fps
+    x = sum(rng.uniform(0.6, 1) * np.sin(2 * math.pi * rng.uniform(lo, hi) * t + rng.uniform(0, 6.283)) for _ in range(5))
+    return x / max(1e-6, x.std())
+
+
+def soft(x, a, b):
+    t = np.clip((x - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def panel_modes(p, lo, hi, axle, tyre_top):
+    """name -> (displacement in metres at energy 1, frequency band). p: vertices in car axes.
+    One field over space, so skin, decals and structure move together and no gaps open."""
+    x, y, z = p.T
+    zero = np.zeros_like(x)
+    bump = lambda c, s: np.exp(-(((p - np.array(c)) / np.array(s)) ** 2).sum(1))
+    out = {"splitter": (np.stack([zero, zero, soft(-y, -lo[1] - 0.4, -lo[1]) * soft(-z, 0.05, 0.2) * (0.6 + 0.4 * np.abs(x) / hi[0])], 1) * 0.004, (6, 12))}
+    for nm, s in (("l", 1.0), ("r", -1.0)):
+        w = bump((s * hi[0] * 0.85, axle, tyre_top + 0.08), (0.28, 0.38, 0.16))
+        out["wing_panel_" + nm] = (np.stack([s * w * 0.5, zero, w], 1) * 0.0022, (7, 13))
+        w = bump((s * hi[0] * 0.95, axle + 1.25, 0.05), (0.25, 0.5, 0.25))
+        out["door_" + nm] = (np.stack([s * w, zero, zero], 1) * 0.0022, (5, 11))
+        w = soft(s * x, 0.76, 0.98) * soft(z, 0.36, 0.44) * soft(-y, 0.2, 0.35) * soft(y, axle - 0.05, axle + 0.2)
+        out["mirror_" + nm] = (np.stack([zero, 0.5 * w, w], 1) * 0.0035, (8, 14))
+    w = soft(y, hi[1] - 0.45, hi[1] - 0.2) * soft(z, 0.38, 0.5)
+    out["rear_wing"] = (np.stack([zero, zero, w * (0.4 + 0.6 * (x / hi[0]) ** 2)], 1) * 0.005, (4, 9))
+    return out
+
+
+def flex_body(objs, root, speed, fps, frames, ranges, seed=6):
+    """Shape keys on the outside meshes of one car, keyed inside `ranges`."""
+    n = len(frames)
+    skin = []
+    for o in objs:
+        if o.type != "MESH" or o.hide_render and not curves(o) or not len(o.data.vertices):
+            continue
+        up, names = o, []
+        while up and up != root:
+            names.append(up.name.upper())
+            up = up.parent
+        if any(re.match(r"COCKPIT|DRIVER|HELMET|WHEEL|[LR][FR](TIRE|SPINDLE)|DISPLAYPANEL", x) for x in names) or re.search(r"numplate|swheel|wiper", o.name, re.I):
+            continue
+        m = np.eye(4)
+        up = o
+        while up and up != root:                                    # still parts: pose inside the car
+            m = np.array(up.matrix_basis if up.parent is None else up.matrix_parent_inverse @ up.matrix_basis) @ m
+            up = up.parent
+        v = np.empty(len(o.data.vertices) * 3, np.float32)
+        o.data.vertices.foreach_get("co", v)
+        p = v.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+        if np.abs(p).max() > 5:
+            continue
+        skin.append((o, p, m))
+    if not skin:
+        return 0
+    big = max(skin, key=lambda s: len(s[1]) * (np.ptp(s[1][:, 1]) > 3))[1]
+    lo, hi = big.min(0), big.max(0)
+    rng = np.random.default_rng(seed)
+    e = np.clip(energy(objs, speed, n), 0, 2.6) * K
+    want = sorted({i for a, b in ranges for i in range(max(0, a - frames[0] - 1), min(n, b - frames[0] + 2))})
+    series, done = {}, 0
+    for o, p, m in skin:
+        modes = panel_modes(p, lo, hi, lo[1] + 1.1, 0.3)
+        live = {k: v for k, v in modes.items() if np.abs(v[0]).max() > 2e-4}
+        if not live:
+            continue
+        if o.data.users > 1:
+            o.data = o.data.copy()
+        me, inv = o.data, np.linalg.inv(m[:3, :3])
+        co = np.empty(len(p) * 3, np.float32)
+        me.vertices.foreach_get("co", co)
+        if not me.shape_keys:
+            o.shape_key_add(name="Basis", from_mix=False)
+        for k, (disp, band) in live.items():
+            if k not in series:
+                y = shiver(rng, n, fps, *band) * e
+                if k == "rear_wing":                                # pushed down by the air as well
+                    y = y - 1.4 * K * np.clip(speed / 70, 0, 1.2) ** 2
+                series[k] = y
+            sk = o.shape_key_add(name="life_" + k, from_mix=False)
+            sk.slider_min, sk.slider_max = -10, 10
+            sk.data.foreach_set("co", (co.reshape(-1, 3) + disp @ inv.T).astype(np.float32).ravel())
+            sk.value = 0
+            sk.keyframe_insert("value", frame=frames[0])
+            f = next(c for c in curves(me.shape_keys) if c.data_path == f'key_blocks["{sk.name}"].value')
+            rewrite(f, np.array([frames[i] for i in want]), series[k][want])
+        done += 1
+    return done
+
+
+def riding(cam, root, n):
+    """Stretches (first, last index) of a second or more in which the camera is bolted to the car, and where."""
+    c, _ = channel(cam, "location", n)
+    p, _ = channel(root, "location", n)
+    q, _ = channel(root, "rotation_quaternion", n)
+    if c is None or p is None or q is None:
+        return []
+    q = q / np.linalg.norm(q, axis=1, keepdims=True)
+    loc = qrot(q * CONJ, c - p)
+    still = np.concatenate([[False], (np.linalg.norm(np.diff(loc, axis=0), axis=1) < 0.004) & (np.linalg.norm(loc[1:], axis=1) < 6)])
+    out, a = [], None
+    for i in range(n + 1):
+        if i < n and still[i]:
+            a = i - 1 if a is None else a
+        elif a is not None:
+            if i - a > 25:
+                out.append((a, i - 1, np.median(loc[a:i], 0)))
+            a = None
+    return out
+
+
+def shake_mount(cam, root, objs, speed, fps, frames, runs, inside=0.45):
+    """Cameras bolted to the car: the bracket shivers with the car and jumps on kerbs."""
+    n = len(frames)
+    c, fc = channel(cam, "location", n)
+    r, fr = channel(cam, "rotation_quaternion", n)
+    if c is None or r is None or not runs or K <= 0:
+        return 0
+    rq, _ = channel(root, "rotation_quaternion", n)
+    rng = np.random.default_rng(11)
+    e = np.clip(energy(objs, speed, n), 0, 2.6) * K
+    off = np.stack([shiver(rng, n, fps, 6, 13) * a for a in (0.0007, 0.0006, 0.0014)], 1)
+    ang = np.stack([shiver(rng, n, fps, *b) * math.radians(a) for a, b in ((0.10, (6, 13)), (0.05, (4, 10)), (0.09, (5, 12)))], 1)   # pitch, yaw, roll
+    for a, b, at in runs:
+        k = inside if abs(at[0]) < 0.75 and at[2] > 0 else 1.0      # in the cabin it is calmer
+        ramp = np.minimum(1, np.minimum(np.arange(b - a + 1), np.arange(b - a, -1, -1)) / 2 + 0.5)
+        g = (e[a:b + 1] * k * ramp)[:, None]
+        c[a:b + 1] += qrot(rq[a:b + 1], off[a:b + 1] * g)
+        d = ang[a:b + 1] * g / 2
+        dq = np.concatenate([np.ones((len(d), 1)), d], 1)
+        r[a:b + 1] = qmul(r[a:b + 1], dq / np.linalg.norm(dq, axis=1, keepdims=True))
+    for vals, fs in ((c, fc), (r, fr)):
+        for k, f in enumerate(fs):
+            rewrite(f, np.array(frames), vals[:, k])
+    return len(runs)
+
+
+def speeds(root, n, fps):
+    p, _ = channel(root, "location", n)
+    if p is None:
+        return np.zeros(n)
+    v = np.linalg.norm(np.diff(p, axis=0), axis=1) * fps
+    v = np.concatenate([v, v[-1:]])
+    return np.where(v > 130, 0, v)
+
+
+def dark_tyres(k=0.38):
+    """Racing slicks are nearly black (WEC Spa 2026 footage); the game's texture came out mid grey in the sun."""
+    n = 0
+    for m in bpy.data.materials:
+        if not (m.users and m.use_nodes and re.search(r"TIRE|TYRE", m.name, re.I)) or m.node_tree.nodes.get("lmu_dark_tyre"):
+            continue
+        nt = m.node_tree
+        bs = next((x for x in nt.nodes if x.type == "BSDF_PRINCIPLED"), None)
+        if bs is None:
+            continue
+        c = bs.inputs["Base Color"]
+        if c.is_linked:
+            src = c.links[0].from_socket
+            hs = nt.nodes.new("ShaderNodeHueSaturation")
+            hs.name = "lmu_dark_tyre"
+            hs.inputs["Value"].default_value = k
+            nt.links.new(src, hs.inputs["Color"])
+            nt.links.new(hs.outputs[0], c)
+        else:
+            c.default_value = [v * k for v in c.default_value[:3]] + [1]
+        n += 1
+    return n
+
+
+def race_grime(root, objs, amount=1.0):
+    """What an hour of racing leaves on the paint: brake dust and rubber fanned out behind each
+    wheel, a film along the sills, pick-up streaks. Only on this car's own copy of its paint."""
+    if amount <= 0:
+        return 0
+    hubs = []
+    for o in objs:
+        if o.type == "MESH" and re.search(r"tire_|tyre_", o.name, re.I):
+            pm = parent_matrix(o, root)
+            f = [c for c in curves(o) if c.data_path == "location"]
+            loc = np.array([next((c.keyframe_points[0].co[1] for c in f if c.array_index == i), o.matrix_basis.translation[i]) for i in range(3)])
+            hubs.append(pm[:3, :3] @ loc + pm[:3, 3])
+    if len(hubs) < 4:
+        return 0
+    made, n = {}, 0
+    for o in objs:
+        if o.type != "MESH":
+            continue
+        for sl in o.material_slots:
+            m = sl.material
+            if not m or not m.use_nodes or not re.search(r"CARBODY|_CHASSIS$|_CHASSIS\.\d+$", m.name, re.I):
+                continue
+            if m.name not in made:
+                c = m.copy()
+                nt = c.node_tree
+                N, L = nt.nodes.new, nt.links.new
+                out = next((x for x in nt.nodes if x.type == "OUTPUT_MATERIAL" and x.inputs["Surface"].is_linked), None)
+                if out is None:
+                    continue
+                tc, sep = N("ShaderNodeTexCoord"), N("ShaderNodeSeparateXYZ")
+                tc.object = root                                    # car axes, whatever the mesh's own origin
+                L(tc.outputs["Object"], sep.inputs[0])
+
+                def math_(op, a, b=None, clamp=False):
+                    x = N("ShaderNodeMath")
+                    x.operation, x.use_clamp = op, clamp
+                    for i, v in enumerate((a, b)):
+                        if v is None:
+                            continue
+                        if isinstance(v, (int, float)):
+                            x.inputs[i].default_value = v
+                        else:
+                            L(v, x.inputs[i])
+                    return x.outputs[0]
+                X, Y, Z = sep.outputs[0], sep.outputs[1], sep.outputs[2]
+                total = 0.0
+                for ax in sorted({round(float(h[1]), 1) for h in hubs}):
+                    hy = float(np.mean([h[1] for h in hubs if abs(h[1] - ax) < 0.2]))
+                    hz = float(np.mean([h[2] for h in hubs if abs(h[1] - ax) < 0.2]))
+                    back = math_("SUBTRACT", Y, hy)                  # metres behind the wheel centre
+                    fan = math_("MULTIPLY", math_("GREATER_THAN", back, 0.1), math_("EXPONENT", math_("MULTIPLY", back, -1.6)))
+                    dz = math_("SUBTRACT", Z, hz + 0.08)
+                    high = math_("EXPONENT", math_("MULTIPLY", math_("MULTIPLY", dz, dz), -6.0))
+                    total = math_("ADD", math_("MULTIPLY", fan, high), total)
+                low = N("ShaderNodeMapRange")
+                low.inputs["From Min"].default_value, low.inputs["From Max"].default_value = -0.35, 0.05
+                low.inputs["To Min"].default_value, low.inputs["To Max"].default_value = 0.45, 0.0
+                L(Z, low.inputs["Value"])
+                total = math_("ADD", total, low.outputs[0])
+                st, nz, fine = N("ShaderNodeMapping"), N("ShaderNodeTexNoise"), N("ShaderNodeTexNoise")
+                st.inputs["Scale"].default_value = (9.0, 1.6, 14.0)      # streaks run along the airflow
+                L(tc.outputs["Object"], st.inputs["Vector"])
+                L(st.outputs[0], nz.inputs["Vector"])
+                nz.inputs["Scale"].default_value, nz.inputs["Detail"].default_value = 1.6, 6.0
+                L(tc.outputs["Object"], fine.inputs["Vector"])
+                fine.inputs["Scale"].default_value, fine.inputs["Detail"].default_value = 90.0, 2.0
+                pat = math_("MULTIPLY", math_("POWER", nz.outputs[0], 1.5), math_("ADD", math_("MULTIPLY", fine.outputs[0], 0.8), 0.6))
+                fac = math_("MULTIPLY", math_("MULTIPLY", total, pat), 3.2 * amount, True)
+                fac = math_("MINIMUM", fac, 0.62)
+                dirt, mx = N("ShaderNodeBsdfPrincipled"), N("ShaderNodeMixShader")
+                dirt.inputs["Base Color"].default_value = (0.028, 0.024, 0.021, 1)
+                dirt.inputs["Roughness"].default_value = 0.8
+                L(fac, mx.inputs["Fac"])
+                L(out.inputs["Surface"].links[0].from_socket, mx.inputs[1])
+                L(dirt.outputs[0], mx.inputs[2])
+                L(mx.outputs[0], out.inputs["Surface"])
+                made[m.name] = c
+            sl.link = "OBJECT"
+            sl.material = made[m.name]
+            n += 1
+    return n
+
+
+def seat_car(root, objs, fit, road, frames, ranges, cam=None):
+    """Car models whose wheels sit wrong in the body (the 720S fronts were 4 cm too high and cut
+    through the arches): puts the body at its setup's ride height over the wheels, adds the camber,
+    stands the tyres on the road and lets each wheel follow it. A camera bolted to the car goes along.
+    road(x, y, z) -> height of the road there."""
+    n = len(frames)
+    rp, frp = channel(root, "location", n)
+    rq, frq = channel(root, "rotation_quaternion", n)
+    if rp is None or rq is None:
+        return 0
+    rq /= np.linalg.norm(rq, axis=1, keepdims=True)
+    side = lambda o: next((m[1].upper() for x in chain_names(o, root) if (m := re.match(r"([LR][FR]|[FR][LR])(TIRE|TYRE|SPINDLE)", x, re.I))), None)
+    parts = {}
+    for o in objs:
+        k = side(o) if o.type == "MESH" else None
+        if k:
+            parts.setdefault(k, []).append(o)
+    hubs = {}
+    for k, os_ in parts.items():
+        t = next((o for o in os_ if re.search(r"tire|tyre", o.name, re.I)), None)
+        if not t:
+            continue
+        pm = parent_matrix(t, root)
+        loc, _ = channel(t, "location", n)
+        if loc is None:
+            return 0
+        v = np.empty(len(t.data.vertices) * 3, np.float32)
+        t.data.vertices.foreach_get("co", v)
+        v = v.reshape(-1, 3)
+        thin = int(np.argmin(np.ptp(v, axis=0)))
+        rad = np.hypot(*np.delete(v, thin, 1).T).max()
+        hubs[k] = (loc @ pm[:3, :3].T + pm[:3, 3], float(rad))      # hub in car axes, per frame
+    if len(hubs) != 4:
+        return 0
+    front = lambda k: hubs[k][0][:, 1].mean() < 0
+    drop = {k: fit["ride"][0 if front(k) else 1] - fit["floor"][0 if front(k) else 1] for k in hubs}
+    idx = np.array(sorted({i for a, b in ranges for i in range(max(0, a - frames[0] - 3), min(n, b - frames[0] + 4))}))
+    if not len(idx):
+        return 0
+    gap = {}
+    for k, (c, rad) in hubs.items():
+        w = rp[idx] + qrot(rq[idx], c[idx] - [0, 0, drop[k]])
+        z = np.array([road(*p) for p in w])
+        gap[k] = z + rad - 0.004 - w[:, 2]                          # + = the wheel is in the road; 4 mm of squash
+    up = lambda f: float(np.median(np.concatenate([gap[k] for k in gap if front(k) == f])))
+    zf, zr = np.clip([up(True), up(False)], -0.06, 0.08)
+    yf, yr = (np.mean([hubs[k][0][:, 1].mean() for k in hubs if front(k) == f]) for f in (True, False))
+    th = (zr - zf) / (yr - yf)
+    mid = zf - yf * th
+    tilt = np.array([[math.cos(th / 2), math.sin(th / 2), 0, 0]])
+    nq = qmul(rq, np.repeat(tilt, n, 0))
+    nrm = rp + np.array([0, 0, mid])
+    if cam is not None:
+        runs = riding(cam, root, n)
+        cl, fl = channel(cam, "location", n)
+        cq, fq = channel(cam, "rotation_quaternion", n)
+        if cl is not None and cq is not None:
+            for a, b, _ in runs:
+                s = slice(a, b + 1)
+                d = qmul(nq[s], rq[s] * CONJ)
+                cl[s] = nrm[s] + qrot(d, cl[s] - rp[s])
+                cq[s] = qmul(d, cq[s])
+            for vals, fs in ((cl, fl), (cq, fq)):
+                for j, f in enumerate(fs):
+                    rewrite(f, np.array(frames), vals[:, j])
+    for vals, fs in ((nrm, frp), (nq, frq)):
+        for j, f in enumerate(fs):
+            rewrite(f, np.array(frames), vals[:, j])
+    for k, os_ in parts.items():
+        if k not in hubs:
+            continue
+        c, _ = hubs[k]
+        f, x = front(k), c[:, 0].mean()
+        lift = zf if f else zr
+        travel = np.clip(gap[k] - lift - 0.004, -0.03, 0.003)        # hangs down freely, hardly goes up: the arch is right above it
+        travel = np.convolve(np.pad(travel, 1, "edge"), [0.25, 0.5, 0.25], "valid")
+        dz = np.full(n, -drop[k])
+        dz[idx] += travel
+        ca = math.copysign(math.radians(fit["camber"][0 if f else 1]), 1) * (1 if x > 0 else -1)      # negative camber: tops lean in
+        qc = Quaternion((0, 1, 0), ca)
+        for o in os_:
+            pm = parent_matrix(o, root)
+            pr = np.array(pm[:3, :3]) / np.linalg.norm(pm[:3, :3], axis=0)
+            pq = np.array([MatrixQ(pr)])
+            loc, fl = channel(o, "location", n)
+            q, fq = channel(o, "rotation_quaternion", n)
+            moving = loc is not None and q is not None
+            if not moving:
+                loc, q = np.repeat(np.array([o.matrix_basis.translation]), n, 0), np.repeat(np.array([o.matrix_basis.to_quaternion()]), n, 0)
+            car = loc @ pm[:3, :3].T + pm[:3, 3]
+            qcn = np.repeat(np.array([qc]), n, 0)
+            car = c + qrot(qcn, car - c) + np.stack([np.zeros(n), np.zeros(n), dz], 1)
+            loc = (car - pm[:3, 3]) @ np.linalg.inv(pm[:3, :3]).T
+            pn = np.repeat(pq, n, 0)
+            q = qmul(qmul(qmul(pn * CONJ, qcn), pn), q)
+            if not moving:                                          # calipers: were still, now ride with the wheel
+                o.rotation_mode = "QUATERNION"
+                for path, w in (("location", 3), ("rotation_quaternion", 4)):
+                    o.keyframe_insert(path, frame=frames[0])
+                fl, fq = channel(o, "location", 1)[1], channel(o, "rotation_quaternion", 1)[1]
+            for vals, fs in ((loc, fl), (q, fq)):
+                for j, fc in enumerate(fs):
+                    rewrite(fc, np.array(frames), vals[:, j])
+    print(f"seat: {root.name} wheels down {drop}, body up front {zf * 100:.1f} cm rear {zr * 100:.1f} cm", flush=True)
+    return 1
+
+
+def MatrixQ(m):
+    from mathutils import Matrix
+    return Matrix(m.tolist()).to_quaternion()
+
+
+def chain_names(o, root):
+    while o and o != root:
+        yield re.sub(r"\.\d+$", "", o.name)
+        o = o.parent
+
+
+def parent_matrix(o, root):
+    """Pose of the space an object's own location lives in, in car axes (its still parents)."""
+    m = np.array(o.matrix_parent_inverse) if o.parent else np.eye(4)
+    up = o.parent
+    while up and up != root:
+        m = np.array(up.matrix_parent_inverse @ up.matrix_basis if up.parent else up.matrix_basis) @ m
+        up = up.parent
+    return m
+
+
+def bring_to_life(scene, cars, fps, frames, ranges, near=45.0, flex_near=30.0):
+    """cars: [(root, objects)]. Wheels of cars near the camera, flex and mount shake for the car the camera rides."""
+    n, cam = len(frames), scene.camera
+    if K <= 0:
+        return
+    c, _ = channel(cam, "location", n)
+    rides = []
+    for root, objs in cars:
+        p, _ = channel(root, "location", n)
+        if p is None or c is None:
+            continue
+        v = speeds(root, n, fps)
+        close = np.linalg.norm(p - c, axis=1) < near
+        use = np.zeros(n, bool)
+        for a, b in ranges:
+            use[max(0, a - frames[0]):b - frames[0] + 1] = True
+        idx = np.where(close & use)[0]
+        w = 0
+        if len(idx):
+            cut = np.split(idx, np.where(np.diff(idx) > 20)[0] + 1)
+            w = true_wheel_spin(objs, v, fps, frames, [(int(k[0]) + frames[0], int(k[-1]) + frames[0]) for k in cut])
+        runs = [r for r in riding(cam, root, n) if any(r[0] <= b - frames[0] and r[1] >= a - frames[0] for a, b in ranges)]
+        f = 0
+        seen = np.where((np.linalg.norm(p - c, axis=1) < flex_near) & use)[0]
+        spans = [(int(k[0]) + frames[0], int(k[-1]) + frames[0]) for k in np.split(seen, np.where(np.diff(seen) > 20)[0] + 1)] if len(seen) else []
+        spans += [(a + frames[0], b + frames[0]) for a, b, _ in runs]
+        if spans:
+            f = flex_body(objs, root, v, fps, frames, spans, seed=sum(map(ord, root.name)))
+        if runs:
+            rides.append((root, objs, v, runs))
+        if w or f:
+            print(f"life: {root.name} wheel parts {w}, flexing meshes {f}, camera rides {[(a + frames[0], b + frames[0], [round(float(x), 2) for x in at]) for a, b, at in runs]}", flush=True)
+    for root, objs, v, runs in rides:
+        shake_mount(cam, root, objs, v, fps, frames, runs)
