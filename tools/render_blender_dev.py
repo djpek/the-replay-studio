@@ -3124,7 +3124,26 @@ def add_glare(scene):
                 except Exception:  # noqa: BLE001
                     pass
             ng.links.new(rl.outputs["Image"], gl.inputs["Image"])
-            ng.links.new(gl.outputs["Image"], out.inputs[0])
+            last = gl.outputs["Image"]
+            k = float(os.environ.get("LMU_STARS", "1")) * max(0.0, night - 0.3) / 0.7
+            if k > 0.01:
+                # headlights burst into stars on a stopped-down lens at night (24h of Spa footage: 6-8 thin
+                # rays, longest straight up and down). Only lamps are bright enough, not the lit road.
+                for rays, turn, strength in ((4, 90.0, 0.24), (4, 38.0, 0.12)):
+                    st = ng.nodes.new("CompositorNodeGlare")
+                    st.name = "lmu_star"
+                    for key, v in (("Type", "Streaks"), ("Quality", "High"), ("Threshold", 12.0), ("Smoothness", 0.1), ("Clamp", True), ("Maximum", 60.0),
+                                   ("Strength", strength * k), ("Saturation", 0.6), ("Streaks", rays), ("Streaks Angle", math.radians(turn)),
+                                   ("Iterations", 3), ("Fade", 0.92), ("Color Modulation", 0.12)):
+                        i = st.inputs.get(key)
+                        if i is not None:
+                            try:
+                                i.default_value = v
+                            except Exception:  # noqa: BLE001
+                                pass
+                    ng.links.new(last, st.inputs["Image"])
+                    last = st.outputs["Image"]
+            ng.links.new(last, out.inputs[0])
             scene.compositing_node_group = ng
         else:
             scene.use_nodes = True
