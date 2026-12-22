@@ -855,11 +855,15 @@ def chassis_hits(pos, present, fps, n, level, seed=11, gvert=None):
     m = int(0.12 * SR)
     tt = np.arange(m) / SR
     mag = np.abs(hp)
+    if gvert is None and (mag > 0.05).any():
+        # other cars' heights are stored ~1 cm coarse, which reads as constant
+        # small hits: a real one has to stand out of that
+        mag = np.maximum(mag - max(0.0, 4.5 * float(np.median(mag[mag > 0.05])) - 4.0), 0.0)
     peaks = [i for i in np.flatnonzero(mag > 4.0)
              if mag[i] >= mag[max(0, i - 1)] and mag[i] >= mag[min(len(mag) - 1, i + 1)]]
     print(f"  chassis hits: {len(peaks)} (x{k:.2f})")
     for i in peaks:
-        a = min(3.0, (abs(hp[i]) - 4.0) / 12.0)
+        a = min(3.0, (mag[i] - 4.0) / 12.0)
         if a <= 0.02:
             continue
         f = 45.0 + 30.0 * rng.random()
