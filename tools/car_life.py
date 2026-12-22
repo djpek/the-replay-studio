@@ -548,3 +548,105 @@ def bring_to_life(scene, cars, fps, frames, ranges, near=45.0, flex_near=30.0):
             print(f"life: {root.name} wheel parts {w}, flexing meshes {f}, camera rides {[(a + frames[0], b + frames[0], [round(float(x), 2) for x in at]) for a, b, at in runs]}", flush=True)
     for root, objs, v, runs in rides:
         shake_mount(cam, root, objs, v, fps, frames, runs)
+
+
+HEAD_MAT = re.compile(r"_LIGHTS|LIGHTGLASS|EXT_LIGHTS|HLGLO|LIGHTGLOW|LED_STRIP|_BLGLO", re.I)
+HEAD_FULL = {'nodes["Value"].outputs[0].default_value': 50.0, 'nodes["Math"].inputs[1].default_value': 6.0, 'nodes["Math.001"].inputs[1].default_value': 1.0}
+
+
+def day_headlights(cars, off=0.15, k=1.0):
+    """GT3s race with their headlights on in daylight too (WEC Spa 2026: steady, most cars, a few dim or
+    off). Only switches on what was baked fully off; `off` = the share of cars that keep them off."""
+    n = lamps = 0
+    done = set()
+    for i, (root, objs) in enumerate(cars):
+        h = (i * 2654435761 % 1000) / 1000.0
+        level = 0.0 if h < off else k * (0.55 + 0.45 * ((i * 40503 % 97) / 97.0))
+        if not level:
+            continue
+        lit = False
+        for o in objs:
+            if o.type == "LIGHT" and "HEADLIGHT" in o.name.upper():
+                for c in curves(o.data):
+                    if c.data_path == "energy" and max(p.co[1] for p in c.keyframe_points) <= 0:
+                        rewrite(c, [1.0], [27.6 * level])
+                        lamps += 1
+                        lit = True
+                        break
+                continue
+            for sl in getattr(o, "material_slots", []):
+                m = sl.material
+                if not m or m.name in done or not m.use_nodes or not HEAD_MAT.search(m.name):
+                    continue
+                done.add(m.name)
+                for c in list(curves(m.node_tree)):
+                    full = HEAD_FULL.get(c.data_path)
+                    if full and max(p.co[1] for p in c.keyframe_points) <= 0:
+                        rewrite(c, [1.0], [full if full == 1.0 else full * level])
+                        lit = True
+        n += lit
+    return n, lamps
+
+
+CABIN = re.compile(r"(^|_)INT_|INTERIOR|COCKPIT|(^|_)ALC|DASHB|CAGE", re.I)
+KEEP = re.compile(r"HUD|SCREEN|DISPLAY|LED|LIGHT|GLASS|DECAL|LABEL|BUTTON|LCD|MIRROR|BELT|STICKER|NUMBER|GLO", re.I)
+
+
+def dark_cabin(k=0.55):
+    """Race car cabins are near black (matt paint, bare carbon, Alcantara): surfaces that lost their
+    texture show up mid grey, the rest too bright and shiny against the footage."""
+    plain = tex = 0
+    for m in bpy.data.materials:
+        if not (m.users and m.use_nodes and CABIN.search(m.name)) or KEEP.search(m.name) or m.node_tree.nodes.get("lmu_dark_cabin"):
+            continue
+        nt = m.node_tree
+        bs = next((x for x in nt.nodes if x.type == "BSDF_PRINCIPLED"), None)
+        if bs is None:
+            continue
+        c, r = bs.inputs["Base Color"], bs.inputs["Roughness"]
+        if not c.is_linked:
+            v = list(c.default_value[:3])
+            if max(v) - min(v) < 0.06 and 0.12 < max(v) < 0.9:
+                c.default_value = (0.022, 0.022, 0.023, 1)
+                plain += 1
+        else:
+            hs = nt.nodes.new("ShaderNodeHueSaturation")
+            hs.name = "lmu_dark_cabin"
+            hs.inputs["Value"].default_value = k
+            nt.links.new(c.links[0].from_socket, hs.inputs["Color"])
+            nt.links.new(hs.outputs[0], c)
+            tex += 1
+        # a black Alcantara dash swallows the sky; with the texture's gloss it lit up light grey
+        soft = re.search(r"ALC|NOTILE|FABRIC|CLOTH|SUEDE", m.name, re.I)
+        if soft:
+            for ln in list(r.links):
+                nt.links.remove(ln)
+            r.default_value = 0.95
+        elif not r.is_linked:
+            r.default_value = max(r.default_value, 0.5)
+        sp = bs.inputs.get("Specular IOR Level")
+        if sp and not sp.is_linked:
+            sp.default_value = 0.08 if soft else min(sp.default_value, 0.16)
+        hs = nt.nodes.get("lmu_dark_cabin")
+        if soft and hs:
+            hs.inputs["Value"].default_value = k * 0.5
+    return plain, tex
+
+
+def phone_zoom(scene, spans, k=1.25, widest=7.0):
+    """A phone at its longest zoom can't hold a car as tight as a TV lens: a little wider in these frames."""
+    cam = scene.camera.data
+    n = 0
+    for c in curves(cam):
+        if c.data_path != "lens":
+            continue
+        y = np.empty(len(c.keyframe_points) * 2, np.float32)
+        c.keyframe_points.foreach_get("co", y)
+        most = cam.sensor_width * 9 / 16 / (2 * np.tan(np.radians(widest) / 2))
+        for a, b in spans:
+            i = (y[0::2] >= a) & (y[0::2] <= b)
+            y[1::2][i] = np.minimum(y[1::2][i] / k, most)
+            n += int(i.sum())
+        c.keyframe_points.foreach_set("co", y)
+        c.update()
+    return n

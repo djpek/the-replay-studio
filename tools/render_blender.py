@@ -3141,6 +3141,27 @@ def add_glare(scene):
     except Exception as e:  # noqa: BLE001
         print(f"glare failed: {e}", flush=True)
 
+def real_daylight(scene, shot):
+    """Sunny scenes came out bright, grey and flat next to real footage. Matched to WEC Spa 2026 (TV) and
+    four fan clips: about half a stop darker, a fuller contrast curve, more
+    colour. (Motion blur is the studio slider: 0.2 looks right.) The phone and GoPro looks have their own grading.
+    LMU_REAL_DAY scales it (0 = off)."""
+    k = float(os.environ.get("LMU_REAL_DAY", "1")) * max(0.0, (DAYLIGHT - 0.4) / 0.6) * (1.0 - 0.7 * min(1.0, 2.0 * RAIN_LEVEL))
+    if k <= 0.01 or shot.get("look") in ("iphone", "gopro"):
+        return
+    vs = scene.view_settings
+    vs.exposure -= 0.57 * k
+    if vs.view_transform == "AgX" and k > 0.5:
+        try:
+            vs.look = "AgX - Medium High Contrast"
+        except TypeError:
+            pass
+    for nd in scene.compositing_node_group.nodes if getattr(scene, "compositing_node_group", None) else ():
+        if nd.type == "HUE_SAT":
+            nd.inputs["Saturation"].default_value *= 1.0 + 0.25 * k
+    print(f"daylight matched to real footage (x{k:.2f}): exposure {vs.exposure:.2f}, {vs.look}", flush=True)
+
+
 LOOKS = {
     # exposure: real onboard cameras meter for the cockpit and let outside blow out
     "gopro": {"exposure": 3.6, "distortion": 0.16, "dispersion": 0.012, "saturation": 0.9, "contrast": 5.0,
@@ -7603,6 +7624,7 @@ def build(shot):
                 car_life.seat_car(r_, list(descendants(r_)), fit, lambda x, y, z: road_z(Vector((x, y, z)), z), list(range(1, n_life + 1)), [(1, n_life)], cam)
         grime = float(os.environ.get("LMU_GRIME", "1"))
         print(f"dark tyres {car_life.dark_tyres()}, grimy panels {sum(car_life.race_grime(r_, list(descendants(r_)), grime) for r_, _c in CAR_ROOTS)}", flush=True)
+        print("dark cabins (plain, textured):", car_life.dark_cabin(), flush=True)
         if n_life > 2:
             car_life.bring_to_life(scene, [(r_, [o for o in descendants(r_)]) for r_, _c in CAR_ROOTS], shot["fps"],
                                    list(range(1, n_life + 1)), [(1, n_life)])
@@ -7805,6 +7827,10 @@ def build(shot):
     scene.view_settings.exposure = float(shot.get("exposure", 0.0)) + 1.6 * (1.0 - day) + 0.15 * clouds * day * (1.0 - min(1.0, rain * 3.0)) - 0.35 * min(1.0, rain * 1.5) * day
     add_glare(scene)
     apply_look(scene, shot.get("look", "clean"), shot.get("look_params"))
+    try:
+        real_daylight(scene, shot)
+    except Exception as e:  # noqa: BLE001
+        print(f"real daylight failed: {e}", flush=True)
     if shot["engine"] == "CYCLES":
         r.engine = "CYCLES"
         cyc = scene.cycles
