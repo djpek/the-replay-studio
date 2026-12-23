@@ -736,7 +736,8 @@ def relayer_ground(objs):
                 return mult(col, mr.outputs["Result"])
 
             col = base.outputs["Color"]
-            grass = [find(f"grass{c}_") for c in "abcd"]
+            # GrassA is bare dirt, B-D the grass (Road Atlanta's verges name them GrassAinn ..)
+            grass = [find(f"grass{c}_", f"grass{c}inn_", f"grass{c}infield_") for c in "abcd"]
             if "grass" in bname and all(grass):
                 # four grass layers by the variation mask, then slow variation
                 mxn = find("_mx_", "main_mx")
@@ -7290,12 +7291,21 @@ def build(shot):
             fix_ad_layers(objs)
         except Exception as e:  # noqa: BLE001
             print(f"ad boards failed: {e}", flush=True)
+        road_tints = {}
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import track_fill
+            road_tints = track_fill.fill(objs, CUR_TRACK[0], _texture_index())
+        except Exception as e:  # noqa: BLE001
+            print(f"white materials failed: {e}", flush=True)
         try:
             upgrade_track_textures(objs)
         except Exception as e:  # noqa: BLE001
             print(f"texture upgrade failed: {e}", flush=True)
         try:
             relayer_ground(objs)
+            if road_tints:
+                track_fill.tint(objs, road_tints)
         except Exception as e:  # noqa: BLE001
             import traceback
             traceback.print_exc()
