@@ -740,12 +740,12 @@ def engine_notes(rpm, thr, notes, n, seed=5):
 # The electric motor on the front axle of the hybrids that have one; the game has no sound for it. Measured in real
 # WEC onboards whose picture shows the speed: "hz" = pitch of multiple 1 per km/h; then multiple: dB under everything
 # else heard at that moment. push = on the throttle above the 190 km/h the rules allow it from (a steady whine),
-# charge = braking, pulse = slower than that, where it only comes in short uneven bursts, 8 or 9 a second.
+# charge = braking, pulse and tick = slower than that, where it only comes in short uneven ticks, 8 or 9 a second.
 HYBRID = {
-    "FERRARI_499P": {"hz": 16.3, "push": {0.5: -17, 1: -18, 1.5: -34, 2: -30}, "charge": {0.5: -8, 1: -8, 1.5: -19, 2: -22, 2.5: -34, 3: -25},
-                     "pulse": {0.5: -14, 1: -14, 1.5: -17, 2: -23, 3: -23}},
-    "TOYOTA_GR10": {"hz": 6.25, "push": {1: -24, 2: -30, 3.5: -34}, "charge": {1: -10, 2: -19, 3.5: -23}, "pulse": {1: -20, 2: -25, 3.5: -27}},
-    "PEUGEOT_9X8": {"hz": 6.5, "push": {1: -28}, "charge": {1: -11, 2: -22}, "pulse": {1: -21, 2: -26}},
+    "FERRARI_499P": {"hz": 16.3, "push": {0.5: -13, 1: -14, 1.5: -31, 2: -27}, "charge": {0.5: -5, 1: -5, 1.5: -16, 2: -20, 2.5: -32, 3: -23},
+                     "pulse": {0.5: -4, 1: -1, 1.5: -5, 2: -5, 2.5: -14, 3: -12, 4: -13}, "tick": -9},
+    "TOYOTA_GR10": {"hz": 6.25, "push": {1: -21, 2: -27, 3.5: -31}, "charge": {1: -7, 2: -16, 3.5: -21}, "pulse": {1: -7, 2: -10, 3.5: -13, 5: -18}, "tick": -14},
+    "PEUGEOT_9X8": {"hz": 6.5, "push": {1: -25}, "charge": {1: -8, 2: -19}, "pulse": {1: -8, 2: -11, 3: -17}, "tick": -15},
 }
 
 
@@ -771,13 +771,6 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
     charge = np.clip(slow(((b > 0.08) & (kmh > 45) | (dv < -45) & (t < 0.1) & (kmh > 60)).astype(float), 5.0), 0, 1) * np.clip((kmh - 40) / 40, 0, 1)
     push = np.clip(slow(((t > 0.55) & (kmh > 190)).astype(float), 5.0), 0, 1) * (1 - charge)
     low = np.clip((195 - kmh) / 8, 0, 1) * np.clip((kmh - 45) / 25, 0, 1) * (1 - charge)
-    # bursts: 25-60 ms long, 25-200 ms apart, never twice the same
-    burst, i = np.zeros(m), 0
-    while i < m:
-        d = int(rng.uniform(6, 13))
-        w = np.hanning(d + 2)[1:-1] ** 0.6 * rng.uniform(0.35, 1.0)
-        burst[i:i + d] = np.maximum(burst[i:i + d], w[:max(0, min(d, m - i))])
-        i += max(d, int(rng.gamma(2.6, 9.0)) + 5)
     # the wheel it is geared to is never quite steady, least of all when braking hard or at a low speed
     shake = slow(rng.standard_normal(m), 9.0)
     shake *= 0.0035 / (shake.std() + 1e-9) * (1 + 1.6 * charge)
@@ -793,13 +786,13 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
         return np.interp(u, np.arange(z.shape[1]), z[0]) + 1j * np.interp(u, np.arange(z.shape[1]), z[1])
     still = np.interp(at, np.arange(m), np.sqrt(0.42 - 0.24 * charge))
     out = np.zeros((n, 2))
-    for o in sorted({*h["push"], *h["charge"], *h["pulse"]}):
+    for o in sorted({*h["push"], *h["charge"]}):
         def lev(q, sd, f):                                 # strength with its own slow swell
             if o not in q:
                 return 0.0
             y = slow(rng.standard_normal(m), f)
             return 10 ** (q[o] / 20.0) * np.clip(1 + sd * y / (y.std() + 1e-9), 0.15, 2.2)
-        a = ref * (push * lev(h["push"], 0.35, 3.0) + charge * lev(h["charge"], 0.5, 6.0) + low * burst * lev(h["pulse"], 0.4, 4.0) * 1.5)
+        a = ref * (push * lev(h["push"], 0.35, 3.0) + charge * lev(h["charge"], 0.5, 6.0))
         a = np.interp(at, np.arange(m), a) * math.sqrt(2) * k
         f = np.interp(at, np.arange(m), hz) * o
         a = a / (1 + (f / 6500.0) ** 4)                    # and the camera's mic hears little that high
@@ -807,7 +800,32 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
         z = z * np.exp(1j * (o * ph + rng.uniform(0, 6.28)))
         out[:, 0] += a * z.real
         out[:, 1] += a * (z * np.exp(0.25j)).real
-    print(f"  hybrid whine: {push.mean() * 100:.0f}% pushing, {charge.mean() * 100:.0f}% charging, {low.mean() * 100:.0f}% pulsing")
+    # below the limit: ticks, not notes. Each is over in ~25 ms, starts hard, strikes many multiples at once (and the
+    # gears with them), and slides down a few percent as the torque lets go
+    at_s, ticks, L = 0.0, 0, int(SR * 0.045)
+    tt = np.arange(L) / SR
+    env_t = np.minimum(1.0, tt / 0.0012) * np.exp(-np.maximum(tt - 0.004, 0) / 0.0095) * np.clip((0.045 - tt) / 0.006, 0, 1)
+    click = sosfiltfilt(butter(3, [1800, 8500], "band", fs=SR, output="sos"), rng.standard_normal(SR))
+    click /= click.std()
+    while True:
+        at_s += 0.035 + float(rng.gamma(2.0, 0.030))
+        k0 = int(at_s * SR)
+        if k0 + L >= n:
+            break
+        q = k0 // hop
+        if low[q] < 0.05 or rng.random() > 0.2 + 0.8 * low[q]:
+            continue
+        g = ref[q] * low[q] * rng.uniform(0.4, 1.0) * k * math.sqrt(2)
+        slip = rng.uniform(0.015, 0.05)
+        base = 2 * np.pi * hz[q] * (tt + slip * 0.012 * (1 - np.exp(-tt / 0.012)))
+        y = sum(10 ** (d / 20.0) * np.sin(o * base + rng.uniform(0, 6.28)) for o, d in h["pulse"].items())
+        c0 = int(rng.integers(0, SR - L))
+        y = (y + 10 ** (h["tick"] / 20.0) * click[c0:c0 + L] * np.exp(-tt / 0.006)) * env_t * g
+        pan = rng.uniform(-0.12, 0.12)
+        out[k0:k0 + L, 0] += y * (1 - pan)
+        out[k0:k0 + L, 1] += y * (1 + pan)
+        ticks += 1
+    print(f"  hybrid whine: {ticks} ticks, {push.mean() * 100:.0f}% pushing, {charge.mean() * 100:.0f}% charging, {low.mean() * 100:.0f}% pulsing")
     return out
 
 
