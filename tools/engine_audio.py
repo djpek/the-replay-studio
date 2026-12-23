@@ -1198,6 +1198,23 @@ def ridden_cars(shot):
     return who
 
 
+def phone_level(x, sr):
+    """A trackside camera's automatic level (int16 scale, one stretch between cuts): slowly turns quiet parts up,
+    ducks quickly when a car passes. Next to an onboard the bare trackside sound is 20 dB too quiet to hear."""
+    h = sr // 50
+    m = len(x) // h
+    if m < 5:
+        return x
+    e = np.sqrt(((x[:m * h] / 32768.0) ** 2).reshape(m, -1).mean(1) + 1e-12)
+    g, lev = np.empty(m), e[:100].max()
+    for i in range(m):
+        lev += (e[i] - lev) * (0.25 if e[i] > lev else 0.004)
+        g[i] = min(10.0, 0.13 / max(lev, 1e-4)) ** 0.85
+    y = x / 32768.0 * np.interp(np.arange(len(x)), np.arange(m) * h + h / 2, g).astype(np.float32)[:, None]
+    y = np.where(np.abs(y) > 0.7, np.sign(y) * (0.7 + 0.25 * np.tanh((np.abs(y) - 0.7) / 0.25)), y)
+    return (y * 32768.0).astype(np.float32)
+
+
 def split_sound(shot, shot_path, out_path):
     """A video that is onboard in one part and trackside in another needs both sounds, each in its
     own part. (One pass can only be the cockpit or the outside: the whole video got whichever was
@@ -1225,6 +1242,12 @@ def split_sound(shot, shot_path, out_path):
             if out is None:
                 out = np.zeros_like(x)
             on = (who == i)[np.minimum((np.arange(len(x)) * fps / sr).astype(int), n - 1)].astype(np.float32)
+            if i is None:
+                x = x.copy()
+                e = np.flatnonzero(np.diff(np.concatenate([[0], on > 0, [0]]).astype(int)))
+                for lo, hi in zip(e[::2], e[1::2]):
+                    lo, hi = max(0, lo - sr // 50), min(len(x), hi + sr // 50)
+                    x[lo:hi] = phone_level(x[lo:hi], sr)
             k = int(0.012 * sr)
             on = np.convolve(on, np.ones(k) / k, mode="same")          # 12 ms from one to the other
             m = min(len(x), len(out))
