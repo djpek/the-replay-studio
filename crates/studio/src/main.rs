@@ -2627,7 +2627,8 @@ fn ui(
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Background,
                 egui::Id::new("tags"),
-            ));
+            ))
+            .with_clip_rect(ctx.available_rect()); // over the picture, not over the panels
             let cam_pos = gt.translation();
             for (id, car) in &l.replay.cars {
                 let Some(s) = car.state_at(playback.t) else {
