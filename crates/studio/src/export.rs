@@ -84,6 +84,11 @@ pub struct ExportSettings {
     /// iPhone look: how much hand-held sway (1 = as measured from a real
     /// phone, 0 = tripod-steady). Viewport preview and render alike.
     pub phone_shake: f32,
+    /// Finish the frames like the camera that would really be there: a car's own soft
+    /// camera onboard, a fan's phone at the fence (tools/camera_finish.py). Videos only.
+    pub real_camera: bool,
+    /// how much detail a car's own camera holds, in picture lines
+    pub camera_lines: u32,
     /// the knobs of the custom look (saved in models/lmu/custom_look.json)
     pub custom_look: CustomLook,
     /// Photos keep their own settings, separate from videos.
@@ -377,6 +382,8 @@ impl Default for ExportSettings {
             // scripted renders: LMU_WIND=1.2 turns wind noise on at 120%
             wind_noise: std::env::var("LMU_WIND").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|w| w > 0.0),
             phone_shake: std::env::var("LMU_PHONE_SHAKE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5),
+            real_camera: std::env::var("LMU_REAL_CAMERA").map_or(true, |v| v != "0"),
+            camera_lines: env_num("LMU_CAMERA_LINES").unwrap_or(648),
             wind_level: std::env::var("LMU_WIND").ok().and_then(|v| v.parse::<f32>().ok()).filter(|w| *w > 0.0).unwrap_or(1.0),
             preview_frames: false,
             telemetry_overlay: false,
@@ -551,6 +558,8 @@ struct Shot<'a> {
     car_radius: f32,
     /// iPhone look's hand-held sway strength
     phone_shake: f32,
+    real_camera: bool,
+    camera_lines: u32,
     /// per frame, when keys set their own (blended key to key): lens f-stop
     #[serde(skip_serializing_if = "Vec::is_empty")]
     aperture_frames: Vec<f32>,
@@ -924,6 +933,8 @@ pub fn export_and_render(
         kerb_speed_exp: crate::cams::shake().kerb_speed - 1.0,
         car_radius: settings.car_radius,
         phone_shake: settings.phone_shake,
+        real_camera: settings.real_camera && !photo,
+        camera_lines: settings.camera_lines,
         aperture_frames: if !photo && input.path.has_param(|k| k.aperture) {
             times.iter().map(|&t| input.path.param_at(t, |k| k.aperture, settings.aperture_fstop)).collect()
         } else {

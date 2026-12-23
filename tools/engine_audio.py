@@ -1187,9 +1187,64 @@ def onboard_mic(mix, speed, cockpit=False, car=None, rpm=None, thr=None):
     return out.astype(np.float32)
 
 
+def ridden_cars(shot):
+    """Per frame: the id of the car the camera rides in, or None."""
+    cam = np.array([c[:3] for c in shot["camera"]], float)
+    who = np.full(len(cam), None, dtype=object)
+    for c in shot["cars"]:
+        p = np.array([f[:3] if f is not None else [1e9] * 3 for f in c["frames"][:len(cam)]], float)
+        near = np.linalg.norm(p - cam[:len(p)], axis=1) < 3.0
+        who[:len(p)][near] = c.get("id")
+    return who
+
+
+def split_sound(shot, shot_path, out_path):
+    """A video that is onboard in one part and trackside in another needs both sounds, each in its
+    own part. (One pass can only be the cockpit or the outside: the whole video got whichever was
+    longer.) Runs one pass per microphone and joins them at the cuts. False = nothing to split."""
+    import subprocess
+    import tempfile
+    who = ridden_cars(shot)
+    ids = [i for i in {w for w in who} if i is None or (who == i).sum() > 5]
+    if len(ids) < 2:
+        return False
+    fps, n = shot["fps"], len(who)
+    print("  sound in parts: " + ", ".join(f"{'trackside' if i is None else 'car ' + str(i)} {(who == i).sum() / fps:.1f} s" for i in ids), flush=True)
+    del shot
+    out, sr = None, SR
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(out_path))) as tmp:
+        for i in ids:
+            f = os.path.join(tmp, "p.wav")
+            env = dict(os.environ, LMU_ONE_PASS="1", LMU_ONBOARD="off" if i is None else "on")
+            if i is not None:
+                env["LMU_ONBOARD_CAR"] = str(i)
+            subprocess.run([sys.executable, os.path.abspath(__file__), shot_path, f], env=env, check=True)
+            w = wave.open(f)
+            x = np.frombuffer(w.readframes(w.getnframes()), "<i2").reshape(-1, 2).astype(np.float32)
+            w.close()
+            if out is None:
+                out = np.zeros_like(x)
+            on = (who == i)[np.minimum((np.arange(len(x)) * fps / sr).astype(int), n - 1)].astype(np.float32)
+            k = int(0.012 * sr)
+            on = np.convolve(on, np.ones(k) / k, mode="same")          # 12 ms from one to the other
+            m = min(len(x), len(out))
+            out[:m] += x[:m] * on[:m, None]
+    w = wave.open(out_path, "wb")
+    w.setnchannels(2)
+    w.setsampwidth(2)
+    w.setframerate(sr)
+    w.writeframes(np.clip(out, -32767, 32767).astype("<i2").tobytes())
+    w.close()
+    print(f"engine audio: {len(ids)} parts joined -> {out_path}")
+    return True
+
+
 def main():
     shot_path, out_path = sys.argv[1], sys.argv[2]
     shot = json.load(open(shot_path))
+    if os.environ.get("LMU_ONBOARD", "synced").lower() == "synced" and os.environ.get("LMU_ONE_PASS") != "1" \
+            and os.environ.get("LMU_MIC") != "off" and split_sound(shot, shot_path, out_path):
+        return
     # LMU_AUDIO_FOCUS=shot: the trackside mic follows the shot's own focus car
     if os.environ.get("LMU_AUDIO_FOCUS") == "shot":
         if shot.get("focus_car") is not None:

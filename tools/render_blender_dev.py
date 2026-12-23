@@ -4484,6 +4484,9 @@ def single_interior(objs):
     return left
 
 
+_AXES = {}              # car root -> its forward axis
+
+
 def _car_axes(root, path, frames_n, fps):
     """The car's forward axis in the root's own frame (from its travel at
     speed), so effects can be placed behind / ahead of it."""
@@ -7569,6 +7572,14 @@ def build(shot):
     cl = [cv(c[0:3]) for c in cf]
     cr = continuous_quats([cam_q(c[3:7]) for c in cf])
     lens = [12.0 / math.tan(math.radians(c[7]) / 2.0) for c in cf]
+    if shot.get("real_camera") and shot.get("camera_style") == "fan" and shot.get("look") not in ("iphone", "gopro"):
+        # a phone at its longest zoom can't hold a car as tight as a TV lens (7 degrees at most)
+        n_wide = 0
+        for i, c in enumerate(cl):
+            if not any(i < len(p) and (p[i] - c).length < 3.0 for p in car_paths):
+                lens[i] = min(lens[i] / 1.25, 12.0 / math.tan(math.radians(7.0) / 2.0))
+                n_wide += 1
+        print(f"phone zoom: {n_wide} frames a little wider", flush=True)
     try:
         cl, cr = car_motion_jolts(shot, cl, cr, car_paths)
     except Exception as e:  # noqa: BLE001
@@ -7597,7 +7608,9 @@ def build(shot):
         animate(cam_data, "dof.aperture_fstop", [[iphone_fstop(l) for l in lens]], frames)
         print(f"fan camera: phone aperture f/{iphone_fstop(lens[0]):.0f} at {lens[0]:.0f} mm", flush=True)
         try:
-            add_fan_fence(scene, shot)
+            # off: its wires come out as thick poles, and they stand on the track in the other cameras' shots
+            if os.environ.get("LMU_FAN_FENCE") == "1":
+                add_fan_fence(scene, shot)
         except Exception as e:  # noqa: BLE001
             print(f"catch fence failed: {e}", flush=True)
     elif shot.get("aperture_frames"):
@@ -9304,6 +9317,14 @@ def main():
         # LMU_NO_PERSIST=1: rebuild the GPU scene every frame (frame 2 of a
         # wet Fuji render hung the AMD GPU with persistent data on)
         scene.render.use_persistent_data = os.environ.get("LMU_NO_PERSIST") != "1"
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import car_life
+        held = car_life.hold_over_cuts(scene.camera, shot["frame_count"])
+        if held:
+            print(f"camera cuts after frames {held}: no blur across them", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"camera cuts failed: {e}", flush=True)
     render_safely(animation=True)
 
     # the frames are done: let go of the scene (GBs of geometry and textures)
@@ -9339,12 +9360,24 @@ def main():
         if r.returncode != 0:
             raise RuntimeError("telemetry HUD frames failed: " + r.stderr.strip()[-400:])
     vf, enc = finish_look(shot.get("look", "clean"), shot.get("look_params"))
+    frames_dir = "frames"
+    if shot.get("real_camera"):
+        # the picture of the camera that would really be there: a car's own soft camera, a fan's phone
+        say("STAGE", "real camera picture")
+        tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "camera_finish.py")
+        fin = os.path.join(out, "frames_finished")
+        r = subprocess.run(["python3", tool, shot_path, os.path.join(out, "frames"), fin,
+                            str(shot.get("camera_lines") or 648)])
+        if r.returncode == 0 and len(os.listdir(fin)) >= len([f for f in os.listdir(os.path.join(out, "frames")) if f.startswith("f_")]):
+            frames_dir = "frames_finished"
+        else:
+            print("real camera picture failed: the video uses the frames as rendered", flush=True)
 
     def encode(dst, hud):
         """One video: the camera look first, then (optionally) the HUD on top
         of it, so a GoPro lens warp doesn't bend the telemetry panel."""
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(shot["fps"]),
-               "-i", os.path.join(out, "frames", "f_%05d.png")]
+               "-i", os.path.join(out, frames_dir, "f_%05d.png")]
         if hud:
             cmd += ["-framerate", str(shot["fps"]), "-i", os.path.join(hud_dir, "hud_%05d.png")]
         a_idx = 2 if hud else 1

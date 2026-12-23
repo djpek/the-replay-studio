@@ -83,9 +83,20 @@ def true_wheel_spin(objs, speed, fps, frames, ranges):
         s = 2 * half * side                                        # signed turn about +x, the short way
         dist = speed[:-1] / fps
         slow = (dist > 0.25) & (dist < 0.8)                        # slower than half a turn a frame: nothing to guess
-        if slow.sum() < 10:
-            continue
-        rate = np.median(s[slow] / dist[slow])
+        if slow.sum() >= 10:
+            rate = np.median(s[slow] / dist[slow])
+        else:
+            # never slow in this clip: the turn per metre (1 / tyre radius, 0.30-0.37 m, either way round) that
+            # explains every frame's pose best, whole turns left out
+            go = dist > 0.25
+            if go.sum() < 3:
+                continue
+            grid = np.concatenate([np.arange(2.7, 3.34, 0.01), -np.arange(2.7, 3.34, 0.01)])
+            e = grid[:, None] * dist[go] - s[go]
+            e = np.abs(e - 2 * math.pi * np.round(e / (2 * math.pi))).mean(1)
+            if e.min() > 0.45:
+                continue
+            rate = grid[int(e.argmin())]
         if not 2.0 < abs(rate) < 4.5:                              # 1 / tyre radius
             continue
         true = s + 2 * math.pi * np.round((rate * dist - s) / (2 * math.pi))
@@ -108,6 +119,50 @@ def true_wheel_spin(objs, speed, fps, frames, ranges):
             rewrite(f, np.array(xs), qs[:, k])
         done += 1
     return done
+
+
+def hold_over_cuts(cam, n):
+    """Where the picture cuts to another camera the pose must not glide there inside the open shutter
+    (both cameras showed through each other). Each side keeps its own motion up to the middle of the gap."""
+    p, fp = channel(cam, "location", n)
+    if p is None or n < 3:
+        return []
+    qp = "rotation_quaternion" if cam.rotation_mode == "QUATERNION" else "rotation_euler"
+    q, fq = channel(cam, qp, n)
+    step = np.diff(p, axis=0)
+    d = np.linalg.norm(step, axis=1)
+    cuts = []
+    for i in range(n - 1):
+        near = [d[j] for j in (i - 2, i - 1, i + 1, i + 2) if 0 <= j < n - 1]
+        if d[i] > 3.0 and d[i] > 3 * np.median(near):              # further than any car drives in a frame at this pace
+            cuts.append(i)
+    if not cuts:
+        return []
+
+    def held(v, fs, moves):
+        xs, ys = [], []
+        for i in range(n):
+            xs.append(i + 1)
+            ys.append(v[i])
+            if i in cuts:
+                a = v[i] - v[i - 1] if moves and i > 0 and i - 1 not in cuts else 0 * v[i]
+                b = v[i + 2] - v[i + 1] if moves and i + 2 < n and i + 1 not in cuts else 0 * v[i]
+                xs += [i + 1.495, i + 1.505]
+                ys += [v[i] + 0.495 * a, v[i + 1] - 0.495 * b]
+        ys = np.array(ys)
+        for k, f in enumerate(fs):
+            rewrite(f, np.array(xs), ys[:, k])
+
+    held(p, fp, True)
+    if q is not None:
+        if qp == "rotation_quaternion":
+            q = q * np.cumprod(np.concatenate([[1.0], np.where((q[1:] * q[:-1]).sum(1) < 0, -1.0, 1.0)]))[:, None]
+        held(q, fq, True)
+    for path in ("lens", "dof.focus_distance", "dof.aperture_fstop", "shift_x", "shift_y"):
+        v, fs = channel(cam.data, path, n)
+        if v is not None:
+            held(v, fs, False)
+    return [i + 1 for i in cuts]
 
 
 def energy(objs, speed, n):

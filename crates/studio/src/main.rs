@@ -3329,6 +3329,17 @@ fn path_panel(
                     .on_hover_text("tune every part of the look yourself (saved automatically)");
             });
             ui.end_row();
+            if matches!(settings.look, 0 | 2 | 3) {
+                let tip = "Onboard: the picture of a car's own camera (soft, squeezed, the road never white) like in real WEC and IMSA \
+                           onboards. Trackside fan: a phone at full zoom. TV cameras stay sharp. Done after the frames, which are kept as rendered.";
+                ui.label("Real camera").on_hover_text(tip);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut settings.real_camera, "on").on_hover_text(tip);
+                    ui.add_enabled(settings.real_camera, egui::Slider::new(&mut settings.camera_lines, 360..=1080).step_by(12.0).suffix(" lines"))
+                        .on_hover_text("How much detail the onboard camera holds. 648 looks like WEC, 430 like an IMSA stream, 1080 = as sharp as rendered");
+                });
+                ui.end_row();
+            }
             if settings.look == 4 {
                 ui.label("Phone shake").on_hover_text("hand-held sway of the iPhone look: 0 = steady, 1 = as measured \
                                     from a real iPhone held at a fence. Shows live in the viewport.");
