@@ -111,6 +111,9 @@ def load_wav(car_dir, name):
     return data
 
 
+ENGINE_SIDES = ("coastfront", "coastrear", "powerfront", "powerrear")
+
+
 def engine_loops(node, out, gate=None):
     """Flatten the engine part of a bank into [(sample, vol_specs, pitch_spec)]."""
     if isinstance(node, list):
@@ -135,6 +138,15 @@ def engine_loops(node, out, gate=None):
             g = list(gate or [])
             if isinstance(n, dict) and "volume" in n:
                 g.append(n["volume"])
+            if isinstance(n, dict) and n.get("direction") and (n.get("cone") or n.get("name") in ENGINE_SIDES):
+                # heard from the front or from behind: full inside the first angle, fading to the last
+                # number at the second (whole angles, so half each side)
+                a0, a1, far = n.get("cone") or (180, 270, 0.0)
+                a0, a1 = a0 / 2.0, max(a1, a0 + 1) / 2.0
+                pts = [[0, 1, 0], [a0, 1, 0], [a1, far, 0], [180.1, far, 0]]
+                if abs(n["direction"][0]) > 90:
+                    pts = [[180 - x, y, 0] for x, y, _ in reversed(pts)]
+                g.append({"key": "aspect", "value": pts})
             evs = n.get("events", [])
             if kind == "crossfade" and n.get("bankKey", "").startswith("terrain"):
                 # One branch per surface, in a different order per bank: play the
@@ -162,7 +174,7 @@ def engine_loops(node, out, gate=None):
                         lp.get("pitch"), lp.get("loopSample")))
 
 
-LAYERS = ("engine", "brakes", "skid", "scrub", "suspension", "road", "windNoise")
+LAYERS = ("engine", "MGU", "transmission", "brakes", "skid", "scrub", "suspension", "road", "windNoise")
 
 
 def outside_engine(snd):
@@ -190,7 +202,7 @@ def outside_engine(snd):
     return best, shifts
 
 
-INSIDE_LAYERS = LAYERS + ("transmission",)
+INSIDE_LAYERS = tuple(l for l in LAYERS if l != "MGU")       # (hybrid_whine plays the motor inside)
 # LMU_MUTE_LAYERS=road,brakes: leave some of the game's sound layers out (for tracking down a sound)
 MUTED = set(x.strip() for x in os.environ.get("LMU_MUTE_LAYERS", "").split(",") if x.strip())
 
@@ -737,7 +749,8 @@ def engine_notes(rpm, thr, notes, n, seed=5):
     return out
 
 
-# The electric motor on the front axle of the hybrids that have one; the game has no sound for it. Measured in real
+# The electric motor on the front axle of the hybrids that have one; the straights and the braking are
+# made here, the slow corners are the game's own recording. Measured in real
 # WEC onboards whose picture shows the speed: "hz" = pitch of multiple 1 per km/h; then multiple: dB under everything
 # else heard at that moment. push = on the throttle above the 190 km/h the rules allow it from (a steady whine),
 # charge = braking. chop = slower than that and off the throttle: the game's own recording of the uneven chatter
@@ -1455,10 +1468,12 @@ def main():
         loops = [(sm, list(v) + [{"key": "slipSpeedAvg", "value": [[0, _sg, 0], [1e9, _sg, 0]]}], p_, ls)
                  if ("skid" in sm.lower() or "scrub" in sm.lower()) else (sm, v, p_, ls)
                  for sm, v, p_, ls in loops]
-        # the game keeps separate front / rear (exhaust) engine recordings so it
-        # needn't simulate the car body; with traced sound paths the exhaust ones
-        # are the source and the shadowing is done here. LMU_FRONT_SAMPLES=1 keeps both.
-        if acou is not None and os.environ.get("LMU_FRONT_SAMPLES") != "1":
+        # the game's separate front / rear (exhaust) engine recordings, each heard from its side ("aspect"
+        # below). LMU_FRONT_SAMPLES=0: as before Dec 23, the exhaust ones only, dulled by the car's body in front
+        two_sides = os.environ.get("LMU_FRONT_SAMPLES") != "0"
+        if not two_sides:
+            loops = [(sm, [g for g in (v or []) if not (isinstance(g, dict) and g.get("key") == "aspect")], p_, ls) for sm, v, p_, ls in loops]
+        if acou is not None and not two_sides:
             def _eng(v):
                 return any(isinstance(g, dict) and g.get("key") == "engineRPM" for g in (v or []))
             rear_eng = [l for l in loops if _eng(l[1]) and "front" not in l[0].lower()]
@@ -1509,7 +1524,8 @@ def main():
             thr_f = np.clip((acc + 1.0) / 4.0, 0, 1)
         # Doppler: emitted time = receive time - distance / c
         d_s = cut_interp(ts, tf, dist, cuts)
-        t_emit = np.clip(ts - d_s / SPEED_OF_SOUND, 0, tf[-1])
+        t_way = np.clip(ts - d_s / SPEED_OF_SOUND, 0, tf[-1])
+        t_emit = ts                                # the car's own time (this was the delayed one: far cars came twice as late)
         rpm = np.interp(t_emit, tf, rpm_f)
         # the replay's throttle is coarse (steps of ~1/3) and flickers frame to
         # frame: drive the sound from a filtered throttle like the game's
@@ -1620,7 +1636,17 @@ def main():
             print(f"  slipdbg car {car.get('id')}: slip>2 {100*(slip>2).mean():.0f}% of time, side>4 {100*(side>4).mean():.0f}%")
         if (side_f > 4).any():
             print(f"  car {car.get('id', '?')}: sliding (sideways > 4 m/s) {(side_f > 4).sum()} frames, max {side_f.max():.0f} m/s")
+        # degrees between the car's nose and the way to the listener: 0 = coming at us, 180 = going away
+        to_us = cam - pos
+        to_us = to_us / np.maximum(np.linalg.norm(to_us, axis=1), 1e-3)[:, None]
+        asp = np.degrees(np.arccos(np.clip((to_us * nose).sum(1), -1, 1)))
+        aspect = cut_interp(ts, tf, np.where(present, asp, 90.0), cuts)
+        # the front motor of the hybrids: turned by the wheels, negative torque while it charges
+        chg = np.clip(medfilt(brk_f, 5) / 0.25, 0, 1) * (medfilt(thr_f, 5) < 0.2) * np.clip((spd_f * 3.6 - 85) / 60, 0, 1)
+        chg = np.interp(t_emit, tf, np.convolve(chg, np.ones(3) / 3, mode="same"))
         env = {
+            "aspect": aspect, "MGU_RPM": spd * 3.6 * 7.1,
+            "MGUTorque": np.where(chg > 0.02, -2200.0 * chg, 0.0),
             "engineRPM": rpm, "filteredThrottle": thr, "throttle": thr,
             "velocity": spd, "brake": brk,
             "wheelRPM_Avg": spd / (2 * math.pi * 0.34) * 60.0,
@@ -1716,7 +1742,7 @@ def main():
                 mono = mono + (impact_sound(imp, fps, n, cockpit_bank and _rides, seed=int(car.get("id", 0) or 0))
                                * float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_IMPACT_GAIN", "2.5"))).astype(np.float32)
         # Doppler pitch: resample the mono signal along emitted time
-        src = t_emit * SR
+        src = t_way * SR
         i0 = np.clip(src.astype(np.int64), 0, n - 2)
         fr = (src - i0).astype(np.float32)
         mono = mono[i0] * (1 - fr) + mono[i0 + 1] * fr
@@ -1748,6 +1774,8 @@ def main():
             rc = np.interp(ts, tA, acou["rear_cos"][ci_a])
             front = np.clip((1 - rc) / 2, 0, 1)
             for b, (f_, sh) in enumerate(((500.0, 1.5), (2000.0, 4.0), (6000.0, 7.0))):
+                if two_sides:                      # the front recordings are already what's left of it there
+                    sh = 0.0
                 N = 2 * dl * f_ / SPEED_OF_SOUND
                 att[b] = att[b] + np.minimum(10 * np.log10(3 + 20 * N) - 10 * np.log10(3), 22.0) + sh * front
             occl = np.clip(dl / 6.0, 0, 1).astype(np.float32)        # how hidden: for the diffuse send
@@ -1769,7 +1797,7 @@ def main():
             d_dir = np.sqrt(horiz ** 2 + (hr - hs) ** 2)
             d_ref = np.sqrt(horiz ** 2 + (hr + hs) ** 2)
             extra = cut_interp(ts, tf, np.where(present, d_ref - d_dir, 0.0), cuts)
-            te = np.clip(t_emit - extra / SPEED_OF_SOUND, 0, tf[-1]) * SR
+            te = np.clip(t_way - extra / SPEED_OF_SOUND, 0, tf[-1]) * SR
             j0 = np.clip(te.astype(np.int64), 0, n - 2)
             fj = (te - j0).astype(np.float32)
             gref = onepole(src_mono[j0] * (1 - fj) + src_mono[j0 + 1] * fj, 0.45)   # tarmac / grass take the top off
