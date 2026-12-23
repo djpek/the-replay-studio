@@ -114,6 +114,9 @@ def load_wav(car_dir, name):
 ENGINE_SIDES = ("coastfront", "coastrear", "powerfront", "powerrear")
 
 
+KERB_GAIN = [2.0]      # in the car; from the fence a kerb is a rattle under the engine (outside_engine)
+
+
 def engine_loops(node, out, gate=None):
     """Flatten the engine part of a bank into [(sample, vol_specs, pitch_spec)]."""
     if isinstance(node, list):
@@ -162,7 +165,7 @@ def engine_loops(node, out, gate=None):
                     if nm(e).startswith("rumble"):
                         # the game mixes its rumble samples quietly (under the
                         # in-game engine); on video they were close to silent
-                        kg = float(os.environ.get("LMU_KERB_GAIN", "2.0"))
+                        kg = float(os.environ.get("LMU_KERB_GAIN", KERB_GAIN[0]))
                         engine_loops(e, out, g + [{"key": "kerb", "value": [[0, 0, 0], [1, kg, 0]]}])
                 return
             engine_loops(evs, out, g)
@@ -182,6 +185,7 @@ def outside_engine(snd):
     samples): engine, wind, tyres, road, brakes, suspension. Also returns
     the shift samples."""
     best, best_ext, shifts = [], -1, {}
+    was, KERB_GAIN[0] = KERB_GAIN[0], 0.2
     for ev in snd.get("events", []):
         bank = ev.get("bank", {})
         loops, sh = [], {}
@@ -199,6 +203,7 @@ def outside_engine(snd):
         ext = sum("_ext" in l[0].lower() or "ext_" in l[0].lower() for l in loops)
         if ext > best_ext:
             best, best_ext, shifts = loops, ext, sh
+    KERB_GAIN[0] = was
     return best, shifts
 
 
@@ -1764,13 +1769,18 @@ def main():
             # tyres and air tearing past: the rush of a real pass (11 passes on a watch at Road America: 2-8 kHz is
             # 17-20 dB under the whole, ours was 23-26), and the breath left of a car far away
             _rush = float(os.environ.get("LMU_RUSH", "1.0")) * 0.13 * float(np.sqrt(np.mean(mono ** 2)))
-            _hs = _sf(_bt(1, [1500, 7000], "band", fs=SR, output="sos"), np.random.default_rng(77).normal(size=n))
+            # (low and round, 0.8-2.5 kHz and falling 12 dB an octave: with more top it was a steady rustle of leaves)
+            _hs = _sf(_bt(1, [700, 2200], "band", fs=SR, output="sos"), np.random.default_rng(77).normal(size=n))
+            _hs = _sf(_bt(2, 3200, "low", fs=SR, output="sos"), _hs)
             _vs = np.interp(ts, tf, np.linalg.norm(np.gradient(pos, axis=0), axis=1) * fps)
             mono = mono + (_hs / _hs.std() * _rush * np.clip(_vs / 70.0, 0, 1.4) ** 2.5).astype(np.float32)
         lo_b = _sf(_bt(2, 1200, "low", fs=SR, output="sos"), mono).astype(np.float32)
         rest = mono - lo_b
         mid_b = _sf(_bt(2, 3500, "low", fs=SR, output="sos"), rest).astype(np.float32)
         hi_b = rest - mid_b
+        # the very top goes first in air (~10 dB per 100 m above 7 kHz)
+        _top = hi_b - _sf(_bt(2, 7000, "low", fs=SR, output="sos"), hi_b).astype(np.float32)
+        hi_b = hi_b - _top * (1 - 10 ** (-0.07 * _ad * np.minimum(d_s, 2000) / 20)).astype(np.float32)
         att = [0.004 * _ad * d_s, 0.012 * _ad * d_s, 0.032 * _ad * d_s]          # dB
         ci_a = acou_ids.get(str(car.get("id"))) if acou is not None else None
         occl = np.zeros(n, dtype=np.float32)

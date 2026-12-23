@@ -24,6 +24,26 @@ fn main() {
         }
         return;
     }
+    // `vcrdump <file> --samples <out.bin>`: every car's samples. One JSON line (cars with their vehicle and sample
+    // count), then per car t x y z rx ry rz rpm throttle brake as f32 (LMU coordinates).
+    if let Some(i) = args.iter().position(|a| a == "--samples") {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(args.get(i + 1).expect("--samples <out.bin>")).expect("can't write the output file"));
+        let cars: Vec<_> = r.drivers.iter().filter(|d| r.cars.contains_key(&d.id)).collect();
+        let list: Vec<String> = cars
+            .iter()
+            .map(|d| format!("{{\"id\":{},\"vehicle\":{:?},\"number\":{:?},\"n\":{}}}", d.id, d.vehicle, d.number, r.cars[&d.id].samples.len()))
+            .collect();
+        writeln!(f, "[{}]", list.join(",")).unwrap();
+        for d in &cars {
+            for s in &r.cars[&d.id].samples {
+                for v in [s.t, s.pos[0], s.pos[1], s.pos[2], s.rot[0], s.rot[1], s.rot[2], s.rpm, s.throttle, s.brake] {
+                    f.write_all(&v.to_le_bytes()).unwrap();
+                }
+            }
+        }
+        return;
+    }
     // `vcrdump <file> --positions <out.bin> <hz>`: where every car is, for tools/race_timing.py. One JSON
     // line (times, cars), then x y z as f32 per car and step in the studio's axes (NaN = not there).
     if let Some(i) = args.iter().position(|a| a == "--positions") {
