@@ -740,12 +740,12 @@ def engine_notes(rpm, thr, notes, n, seed=5):
 # The electric motor on the front axle of the hybrids that have one; the game has no sound for it. Measured in real
 # WEC onboards whose picture shows the speed: "hz" = pitch of multiple 1 per km/h; then multiple: dB under everything
 # else heard at that moment. push = on the throttle above the 190 km/h the rules allow it from (a steady whine),
-# charge = braking, pulse and tick = slower than that, where it only comes in short uneven ticks, 8 or 9 a second.
+# charge = braking, pulse = slower than that, where its power is chopped unevenly, 8 to 12 times a second.
 HYBRID = {
-    "FERRARI_499P": {"hz": 16.3, "push": {0.5: -14, 1: -10, 1.5: -30, 2: -21}, "charge": {0.5: -5, 1: -5, 1.5: -16, 2: -20, 2.5: -32, 3: -23},
-                     "pulse": {0.5: -22, 1: -11, 1.5: -13, 2: -12, 2.5: -20, 3: -18, 4: -17}, "tick": -18},
-    "TOYOTA_GR10": {"hz": 6.25, "push": {1: -17, 2: -23, 3.5: -25}, "charge": {1: -7, 2: -16, 3.5: -21}, "pulse": {1: -16, 2: -16, 3.5: -18, 5: -23}, "tick": -22},
-    "PEUGEOT_9X8": {"hz": 6.5, "push": {1: -20}, "charge": {1: -8, 2: -19}, "pulse": {1: -17, 2: -17, 3: -22}, "tick": -23},
+    "FERRARI_499P": {"hz": 16.3, "push": {0.5: -14, 1: -10, 1.5: -30, 2: -19}, "charge": {0.5: -5, 1: -5, 1.5: -16, 2: -20, 2.5: -32, 3: -23},
+                     "pulse": {0.5: -17, 1: -12, 1.5: -18, 2: -17, 3: -26}},
+    "TOYOTA_GR10": {"hz": 6.25, "push": {1: -17, 2: -23, 3.5: -25}, "charge": {1: -7, 2: -16, 3.5: -21}, "pulse": {1: -16, 2: -20, 3.5: -26}},
+    "PEUGEOT_9X8": {"hz": 6.5, "push": {1: -20}, "charge": {1: -8, 2: -19}, "pulse": {1: -17, 2: -22}},
 }
 
 
@@ -772,13 +772,29 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
     # (the replay's brake jumps to 0.67 for single frames, even on the throttle: those are left out)
     b = medfilt(b, 41)
     hard = np.clip(np.maximum(b / 0.25, (-dv - 25) / 45), 0, 1) * (medfilt(t, 41) < 0.2)
-    charge = np.clip(slow(np.where(hard > 0.12, hard, 0.0), 5.0), 0, 1) ** 1.3 * np.clip((kmh - 85) / 60, 0, 1)
-    push = np.clip(slow(((t > 0.55) & (kmh > 190)).astype(float), 5.0), 0, 1) * (1 - charge)
-    low = np.clip((195 - kmh) / 8, 0, 1) * np.clip((kmh - 45) / 25, 0, 1) * (1 - charge)
+    charge = np.clip(slow(np.where(hard > 0.12, hard, 0.0), 14.0), 0, 1) ** 1.3 * np.clip((kmh - 85) / 60, 0, 1)
+    # allowed or not: at the limit it switches on at full strength, and off again with the throttle (15 ms, no fade;
+    # gear changes don't interrupt it, and it doesn't chatter when the speed hovers at the limit)
+    fast = np.zeros(m)
+    for j in range(1, m):
+        fast[j] = 1.0 if kmh[j] > (187 if fast[j - 1] else 190) else 0.0
+    switch = lambda y: np.convolve(y, np.ones(3) / 3, mode="same")
+    power = medfilt(t, 41) > 0.55
+    push = switch(fast * power) * (1 - charge)
+    # accelerating below the limit it is silent (hence the hard on / off at 190); it only chops off the throttle
+    low = switch((1 - fast) * np.where(power, 0.06, 1.0)) * np.clip((kmh - 45) / 25, 0, 1) * (1 - charge)
+    # the jolt when it kicks in, and of each gear change, rings through the shafts: the pitch wobbles for a moment
+    jolt = np.zeros(m)
+    on_at = np.flatnonzero((push[1:] > 0.5) & (push[:-1] <= 0.5)) + 1
+    cut_at = np.flatnonzero((t[1:] < 0.4) & (t[:-1] >= 0.4) & (push[1:] > 0.5)) + 1
+    w = np.arange(60) / 200.0
+    for j, g in [(j, 1.0) for j in on_at] + [(j, 1.4) for j in cut_at]:
+        q = np.sin(2 * np.pi * 17 * w) * np.exp(-w / 0.055) * 0.022 * g
+        jolt[j:j + 60] += q[:max(0, min(60, m - j))]
     # the wheel it is geared to is never quite steady, least of all when braking hard or at a low speed
     shake = slow(rng.standard_normal(m), 9.0)
     shake *= 0.0035 / (shake.std() + 1e-9) * (1 + 1.6 * charge)
-    hz = h["hz"] * kmh * (1 + shake)
+    hz = h["hz"] * kmh * (1 + shake + jolt)
     ph = 2 * np.pi * np.cumsum(np.interp(at, np.arange(m), hz)) / SR
     # gears are rough: a fifth (braking) to two thirds of each tone holds still, the rest is smeared 60 to 300 Hz around it
     def fuzz(width):
@@ -788,48 +804,37 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
         z /= z.std() * math.sqrt(2)
         u = np.arange(n) / q
         return np.interp(u, np.arange(z.shape[1]), z[0]) + 1j * np.interp(u, np.arange(z.shape[1]), z[1])
-    still = np.interp(at, np.arange(m), np.sqrt(0.68 - 0.48 * charge))
+    still = np.interp(at, np.arange(m), np.sqrt(0.68 - 0.48 * charge - 0.2 * low))
+    # below the limit the motor keeps turning and its power is chopped: the same running tone, let through 25-60 ms at a
+    # time with soft edges and never quite gone in between. (Struck afresh each time it sounds like wires snapping.)
+    gate, i, chops = np.full(n // 48 + 2, 0.2), 0, 0         # 1000 a second
+    while i < len(gate):
+        on = int(rng.uniform(25, 60))
+        g1 = np.minimum(1.0, np.minimum(np.arange(1, on + 1) / 8.0, np.arange(on, 0, -1) / 14.0))
+        g1 = 0.2 + (rng.uniform(0.55, 1.0) - 0.2) * (0.5 - 0.5 * np.cos(np.pi * g1))
+        gate[i:i + on] = g1[:max(0, min(on, len(gate) - i))]
+        i += on + 18 + int(rng.gamma(1.8, 16.0))
+        chops += 1
+    gate = np.interp(np.arange(n) / 48.0, np.arange(len(gate)), gate)
     out = np.zeros((n, 2))
-    for o in sorted({*h["push"], *h["charge"]}):
+    for o in sorted({*h["push"], *h["charge"], *h["pulse"]}):
         def lev(q, sd, f):                                 # strength with its own slow swell
             if o not in q:
                 return 0.0
             y = slow(rng.standard_normal(m), f)
             return 10 ** (q[o] / 20.0) * np.clip(1 + sd * y / (y.std() + 1e-9), 0.15, 2.2)
         a = ref * (push * lev(h["push"], 0.35, 3.0) + charge * lev(h["charge"], 0.5, 6.0))
-        a = np.interp(at, np.arange(m), a) * math.sqrt(2) * k
+        a = np.interp(at, np.arange(m), a)
+        if o in h["pulse"]:
+            a = a + np.interp(at, np.arange(m), ref * low * lev(h["pulse"], 0.25, 3.0)) * gate
+        a = a * math.sqrt(2) * k
         f = np.interp(at, np.arange(m), hz) * o
         a = a / (1 + (f / 6500.0) ** 4)                    # and the camera's mic hears little that high
         z = still + np.sqrt(1 - still ** 2) * (0.62 * fuzz(28) + 0.66 * fuzz(80) + 0.42 * fuzz(220))
         z = z * np.exp(1j * (o * ph + rng.uniform(0, 6.28)))
         out[:, 0] += a * z.real
         out[:, 1] += a * (z * np.exp(0.25j)).real
-    # below the limit: ticks, not notes. Each is over in ~25 ms, starts hard, strikes many multiples at once (and the
-    # gears with them), and slides down a few percent as the torque lets go
-    at_s, ticks, L = 0.0, 0, int(SR * 0.045)
-    tt = np.arange(L) / SR
-    env_t = np.minimum(1.0, tt / 0.0012) * np.exp(-np.maximum(tt - 0.004, 0) / 0.0095) * np.clip((0.045 - tt) / 0.006, 0, 1)
-    click = sosfiltfilt(butter(3, [1800, 8500], "band", fs=SR, output="sos"), rng.standard_normal(SR))
-    click /= click.std()
-    while True:
-        at_s += 0.035 + float(rng.gamma(2.0, 0.030))
-        k0 = int(at_s * SR)
-        if k0 + L >= n:
-            break
-        q = k0 // hop
-        if low[q] < 0.05 or rng.random() > 0.2 + 0.8 * low[q]:
-            continue
-        g = ref[q] * low[q] * rng.uniform(0.4, 1.0) * k * math.sqrt(2)
-        slip = rng.uniform(0.015, 0.05)
-        base = 2 * np.pi * hz[q] * (tt + slip * 0.012 * (1 - np.exp(-tt / 0.012)))
-        y = sum(10 ** (d / 20.0) * np.sin(o * base + rng.uniform(0, 6.28)) for o, d in h["pulse"].items())
-        c0 = int(rng.integers(0, SR - L))
-        y = (y + 10 ** (h["tick"] / 20.0) * click[c0:c0 + L] * np.exp(-tt / 0.006)) * env_t * g
-        pan = rng.uniform(-0.12, 0.12)
-        out[k0:k0 + L, 0] += y * (1 - pan)
-        out[k0:k0 + L, 1] += y * (1 + pan)
-        ticks += 1
-    print(f"  hybrid whine: {ticks} ticks, {push.mean() * 100:.0f}% pushing, {charge.mean() * 100:.0f}% charging, {low.mean() * 100:.0f}% pulsing")
+    print(f"  hybrid whine: {chops} chops, {push.mean() * 100:.0f}% pushing, {charge.mean() * 100:.0f}% charging, {low.mean() * 100:.0f}% pulsing")
     return out
 
 
