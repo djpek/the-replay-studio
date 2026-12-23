@@ -742,10 +742,10 @@ def engine_notes(rpm, thr, notes, n, seed=5):
 # else heard at that moment. push = on the throttle above the 190 km/h the rules allow it from (a steady whine),
 # charge = braking, pulse = slower than that, where it only comes in short uneven bursts, 8 or 9 a second.
 HYBRID = {
-    "FERRARI_499P": {"hz": 16.3, "push": {0.5: -17, 1: -15, 2: -20, 3: -35}, "charge": {0.5: -9, 1: -7, 1.5: -20, 2: -19, 2.5: -32, 3: -20, 4: -29},
-                     "pulse": {1: -17, 1.5: -13, 2: -17, 3: -14}},
-    "TOYOTA_GR10": {"hz": 6.25, "push": {1: -24, 3.5: -30}, "charge": {1: -10, 2: -20, 3.5: -20}, "pulse": {1: -22, 3.5: -22}},
-    "PEUGEOT_9X8": {"hz": 6.5, "push": {1: -28}, "charge": {1: -11, 2: -23}, "pulse": {1: -23, 2: -25}},
+    "FERRARI_499P": {"hz": 16.3, "push": {0.5: -17, 1: -18, 1.5: -34, 2: -30}, "charge": {0.5: -8, 1: -8, 1.5: -19, 2: -22, 2.5: -34, 3: -25},
+                     "pulse": {0.5: -14, 1: -14, 1.5: -17, 2: -23, 3: -23}},
+    "TOYOTA_GR10": {"hz": 6.25, "push": {1: -24, 2: -30, 3.5: -34}, "charge": {1: -10, 2: -19, 3.5: -23}, "pulse": {1: -20, 2: -25, 3.5: -27}},
+    "PEUGEOT_9X8": {"hz": 6.5, "push": {1: -28}, "charge": {1: -11, 2: -22}, "pulse": {1: -21, 2: -26}},
 }
 
 
@@ -783,6 +783,15 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
     shake *= 0.0035 / (shake.std() + 1e-9) * (1 + 1.6 * charge)
     hz = h["hz"] * kmh * (1 + shake)
     ph = 2 * np.pi * np.cumsum(np.interp(at, np.arange(m), hz)) / SR
+    # gears are rough: a fifth (braking) to two fifths of each tone holds still, the rest is smeared 60 to 300 Hz around it
+    def fuzz(width):
+        q = SR // 1200
+        z = rng.standard_normal((2, n // q + 3))
+        z = sosfiltfilt(butter(2, width, fs=1200, output="sos"), z, axis=1)
+        z /= z.std() * math.sqrt(2)
+        u = np.arange(n) / q
+        return np.interp(u, np.arange(z.shape[1]), z[0]) + 1j * np.interp(u, np.arange(z.shape[1]), z[1])
+    still = np.interp(at, np.arange(m), np.sqrt(0.42 - 0.24 * charge))
     out = np.zeros((n, 2))
     for o in sorted({*h["push"], *h["charge"], *h["pulse"]}):
         def lev(q, sd, f):                                 # strength with its own slow swell
@@ -793,10 +802,11 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
         a = ref * (push * lev(h["push"], 0.35, 3.0) + charge * lev(h["charge"], 0.5, 6.0) + low * burst * lev(h["pulse"], 0.4, 4.0) * 1.5)
         a = np.interp(at, np.arange(m), a) * math.sqrt(2) * k
         f = np.interp(at, np.arange(m), hz) * o
-        a = a * np.clip((16000 - f) / 2000, 0, 1)
-        p0 = rng.uniform(0, 6.28)
-        out[:, 0] += a * np.sin(o * ph + p0)
-        out[:, 1] += a * np.sin(o * ph + p0 + 0.25)
+        a = a / (1 + (f / 6500.0) ** 4)                    # and the camera's mic hears little that high
+        z = still + np.sqrt(1 - still ** 2) * (0.62 * fuzz(28) + 0.66 * fuzz(80) + 0.42 * fuzz(220))
+        z = z * np.exp(1j * (o * ph + rng.uniform(0, 6.28)))
+        out[:, 0] += a * z.real
+        out[:, 1] += a * (z * np.exp(0.25j)).real
     print(f"  hybrid whine: {push.mean() * 100:.0f}% pushing, {charge.mean() * 100:.0f}% charging, {low.mean() * 100:.0f}% pulsing")
     return out
 
