@@ -1315,16 +1315,20 @@ def ridden_cars(shot):
 
 def phone_level(x, sr):
     """A trackside camera's automatic level (int16 scale, one stretch between cuts): slowly turns quiet parts up,
-    ducks quickly when a car passes. Next to an onboard the bare trackside sound is 20 dB too quiet to hear."""
+    ducks quickly when a car passes. Next to an onboard the bare trackside sound is 20 dB too quiet to hear.
+    It has already heard cars before the clip starts, so it doesn't lift the first one while that is still far off:
+    on real phone / watch recordings (Road America) a car grows by 15-22 dB over its last 2.5 s."""
     h = sr // 50
     m = len(x) // h
     if m < 5:
         return x
     e = np.sqrt(((x[:m * h] / 32768.0) ** 2).reshape(m, -1).mean(1) + 1e-12)
-    g, lev = np.empty(m), e[:100].max()
+    ref = max(float(np.percentile(e, 97)), 1e-4)
+    g, lev = np.empty(m), ref
     for i in range(m):
-        lev += (e[i] - lev) * (0.25 if e[i] > lev else 0.004)
-        g[i] = min(10.0, 0.13 / max(lev, 1e-4)) ** 0.85
+        lev += (e[i] - lev) * (0.25 if e[i] > lev else 0.0015)
+        g[i] = min(2.5, (ref / max(lev, 1e-5)) ** 0.35)
+    g *= min(10.0, 0.16 / ref)                       # the same lift for the whole stretch
     y = x / 32768.0 * np.interp(np.arange(len(x)), np.arange(m) * h + h / 2, g).astype(np.float32)[:, None]
     y = np.where(np.abs(y) > 0.7, np.sign(y) * (0.7 + 0.25 * np.tanh((np.abs(y) - 0.7) / 0.25)), y)
     return (y * 32768.0).astype(np.float32)
@@ -1756,11 +1760,18 @@ def main():
         from scipy.signal import butter as _bt, sosfilt as _sf
         _ad = float(os.environ.get("LMU_AIR_DAMP", "1.0"))
         d_s = cut_interp(ts, tf, np.where(present, dist, 1e4), cuts)
+        if not _rides and not in_cabin:
+            # tyres and air tearing past: the rush of a real pass (11 passes on a watch at Road America: 2-8 kHz is
+            # 17-20 dB under the whole, ours was 23-26), and the breath left of a car far away
+            _rush = float(os.environ.get("LMU_RUSH", "1.0")) * 0.13 * float(np.sqrt(np.mean(mono ** 2)))
+            _hs = _sf(_bt(1, [1500, 7000], "band", fs=SR, output="sos"), np.random.default_rng(77).normal(size=n))
+            _vs = np.interp(ts, tf, np.linalg.norm(np.gradient(pos, axis=0), axis=1) * fps)
+            mono = mono + (_hs / _hs.std() * _rush * np.clip(_vs / 70.0, 0, 1.4) ** 2.5).astype(np.float32)
         lo_b = _sf(_bt(2, 1200, "low", fs=SR, output="sos"), mono).astype(np.float32)
         rest = mono - lo_b
         mid_b = _sf(_bt(2, 3500, "low", fs=SR, output="sos"), rest).astype(np.float32)
         hi_b = rest - mid_b
-        att = [0.004 * _ad * d_s, 0.012 * _ad * d_s, 0.05 * _ad * d_s]          # dB
+        att = [0.004 * _ad * d_s, 0.012 * _ad * d_s, 0.032 * _ad * d_s]          # dB
         ci_a = acou_ids.get(str(car.get("id"))) if acou is not None else None
         occl = np.zeros(n, dtype=np.float32)
         if ci_a is not None and not _rides:
