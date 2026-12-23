@@ -7794,7 +7794,14 @@ def build(shot):
     # the track .blend brings its own preview lamps (<track>_Sun, a big
     # <track>_Fill area light): part of the tuned daytime look, but they lit
     # night scenes like day. Scale them with daylight / overcast.
+    # Off by default: a second sun and a huge fill light on top of the replay's own sun and
+    # sky gave double shadows and flat, washed-out days. LMU_TRACK_LAMPS=1 brings them back.
+    preview = os.environ.get("LMU_TRACK_LAMPS", "0") != "1"
     for o in track_objs:
+        if preview and o.type == "LIGHT" and re.search(r"_(Sun|Fill)(\.\d+)?$", o.name):
+            print(f"track file's own lamp off: {o.name} ({o.data.type})", flush=True)
+            o.hide_render = True
+            continue
         if o.type == "LIGHT" and o.data.type in ("SUN", "AREA"):
             if o.data.type == "SUN":
                 f = day * (1.0 - (0.6 + 0.35 * min(1.0, rain * 2.0)) * ov)
