@@ -708,7 +708,7 @@ def car_mic(vehicle):
     try:
         eq = json.load(open(os.path.join(d, "mic_eq.json")))
         car = json.load(open(os.path.join(d, "index.json")))["vehicles"][str(vehicle).upper()]["car"].upper()
-        return next((v for k, v in eq.items() if k in car), None)
+        return next((dict(v, key=k) for k, v in eq.items() if k in car), None)
     except (OSError, KeyError, ValueError):
         return None
 
@@ -734,6 +734,70 @@ def engine_notes(rpm, thr, notes, n, seed=5):
         p0, d = rng.uniform(0, 6.28), rng.uniform(-0.5, 0.5)
         out[:, 0] += a * np.sin(o * ph + p0 + jit)
         out[:, 1] += a * np.sin(o * ph + p0 + jit + d)        # nearly the same on both sides
+    return out
+
+
+# The electric motor on the front axle of the hybrids that have one; the game has no sound for it. Measured in real
+# WEC onboards whose picture shows the speed: "hz" = pitch of multiple 1 per km/h; then multiple: dB under everything
+# else heard at that moment. push = on the throttle above the 190 km/h the rules allow it from (a steady whine),
+# charge = braking, pulse = slower than that, where it only comes in short uneven bursts, 8 or 9 a second.
+HYBRID = {
+    "FERRARI_499P": {"hz": 16.3, "push": {0.5: -17, 1: -15, 2: -20, 3: -35}, "charge": {0.5: -9, 1: -7, 1.5: -20, 2: -19, 2.5: -32, 3: -20, 4: -29},
+                     "pulse": {1: -17, 1.5: -13, 2: -17, 3: -14}},
+    "TOYOTA_GR10": {"hz": 6.25, "push": {1: -24, 3.5: -30}, "charge": {1: -10, 2: -20, 3.5: -20}, "pulse": {1: -22, 3.5: -22}},
+    "PEUGEOT_9X8": {"hz": 6.5, "push": {1: -28}, "charge": {1: -11, 2: -23}, "pulse": {1: -23, 2: -25}},
+}
+
+
+def hybrid_whine(x, speed, brake, thr, car, seed=9):
+    """The front motor's whine for the cockpit sound x (samples x 2). LMU_HYBRID scales it (0 = off)."""
+    from scipy.signal import butter, sosfiltfilt
+    h = HYBRID.get((car or {}).get("key"))
+    k = float(os.environ.get("LMU_HYBRID", "1"))
+    if not h or k <= 0:
+        return None
+    n = len(x)
+    hop = SR // 200                                        # the slow things are worked out 200 times a second
+    m = n // hop + 2
+    at = np.arange(n) / hop
+    pick = np.minimum(np.arange(m) * hop, n - 1)
+    slow = lambda y, hz: sosfiltfilt(butter(2, hz, fs=200, output="sos"), y)
+    rng = np.random.default_rng(seed)
+    kmh = np.maximum(speed[pick] * 3.6, 0)
+    e = np.sqrt(np.interp(np.arange(m) * hop, np.arange(0, n, hop) + hop / 2, np.add.reduceat((x ** 2).mean(1), np.arange(0, n, hop)) / hop))
+    ref = np.sqrt(np.maximum(slow(e ** 2, 1.2), 1e-10))
+    dv = np.gradient(slow(kmh, 3.0)) * 200                 # km/h per second
+    b, t = brake[pick], thr[pick]
+    charge = np.clip(slow(((b > 0.08) & (kmh > 45) | (dv < -45) & (t < 0.1) & (kmh > 60)).astype(float), 5.0), 0, 1) * np.clip((kmh - 40) / 40, 0, 1)
+    push = np.clip(slow(((t > 0.55) & (kmh > 190)).astype(float), 5.0), 0, 1) * (1 - charge)
+    low = np.clip((195 - kmh) / 8, 0, 1) * np.clip((kmh - 45) / 25, 0, 1) * (1 - charge)
+    # bursts: 25-60 ms long, 25-200 ms apart, never twice the same
+    burst, i = np.zeros(m), 0
+    while i < m:
+        d = int(rng.uniform(6, 13))
+        w = np.hanning(d + 2)[1:-1] ** 0.6 * rng.uniform(0.35, 1.0)
+        burst[i:i + d] = np.maximum(burst[i:i + d], w[:max(0, min(d, m - i))])
+        i += max(d, int(rng.gamma(2.6, 9.0)) + 5)
+    # the wheel it is geared to is never quite steady, least of all when braking hard or at a low speed
+    shake = slow(rng.standard_normal(m), 9.0)
+    shake *= 0.0035 / (shake.std() + 1e-9) * (1 + 1.6 * charge)
+    hz = h["hz"] * kmh * (1 + shake)
+    ph = 2 * np.pi * np.cumsum(np.interp(at, np.arange(m), hz)) / SR
+    out = np.zeros((n, 2))
+    for o in sorted({*h["push"], *h["charge"], *h["pulse"]}):
+        def lev(q, sd, f):                                 # strength with its own slow swell
+            if o not in q:
+                return 0.0
+            y = slow(rng.standard_normal(m), f)
+            return 10 ** (q[o] / 20.0) * np.clip(1 + sd * y / (y.std() + 1e-9), 0.15, 2.2)
+        a = ref * (push * lev(h["push"], 0.35, 3.0) + charge * lev(h["charge"], 0.5, 6.0) + low * burst * lev(h["pulse"], 0.4, 4.0) * 1.5)
+        a = np.interp(at, np.arange(m), a) * math.sqrt(2) * k
+        f = np.interp(at, np.arange(m), hz) * o
+        a = a * np.clip((16000 - f) / 2000, 0, 1)
+        p0 = rng.uniform(0, 6.28)
+        out[:, 0] += a * np.sin(o * ph + p0)
+        out[:, 1] += a * np.sin(o * ph + p0 + 0.25)
+    print(f"  hybrid whine: {push.mean() * 100:.0f}% pushing, {charge.mean() * 100:.0f}% charging, {low.mean() * 100:.0f}% pulsing")
     return out
 
 
@@ -1153,7 +1217,7 @@ def cabin_rattles(speed, kerb, level, n, seed=7):
     return L, R
 
 
-def onboard_mic(mix, speed, cockpit=False, car=None, rpm=None, thr=None):
+def onboard_mic(mix, speed, cockpit=False, car=None, rpm=None, thr=None, brake=None):
     """Colour the stereo mix like an onboard camera microphone. `speed` (m/s
     per output sample) drives the body / road rumble."""
     from scipy.signal import lfilter
@@ -1173,6 +1237,9 @@ def onboard_mic(mix, speed, cockpit=False, car=None, rpm=None, thr=None):
         out = out + engine_notes(rpm, thr, car["notes"], len(out)) * float(np.sqrt(np.mean(out ** 2)))
     if cockpit and car:                                   # this car's own onboard, not the 720S
         out = band_eq(out, car["hz"], car["db"])
+        hy = hybrid_whine(out, speed, brake, thr, car) if brake is not None and thr is not None else None
+        if hy is not None:
+            out = out + hy
     if cockpit and BANGS and os.environ.get("LMU_BANGS", "1") != "0":
         g = float(os.environ.get("LMU_BANGS", "1"))
         out = bangs(out, [(a, k * g, b) for a, k, b in BANGS])
@@ -1538,7 +1605,7 @@ def main():
         }
         side_l = side_r = None
         if cockpit_bank and _rides:
-            my_rpm = (rpm.copy(), thr * cut)
+            my_rpm = (rpm.copy(), thr * cut, brk.copy())
             # the game's separate left / right inside-wind recordings keep their sides
             nm = lambda l: os.path.basename(l[0].replace("\\", "/")).lower()
             ll = [l for l in loops if re.search(r"_l_in|_left", nm(l))]
@@ -1761,7 +1828,7 @@ def main():
         if os.environ.get("LMU_DUMP_MIX") and my_rpm:         # for tools/mic_fit.py
             np.savez(os.environ["LMU_DUMP_MIX"], mix=mix.astype(np.float32), spd=spd_mic, rpm=my_rpm[0], thr=my_rpm[1])
         mix = onboard_mic(mix, spd_mic, cockpit=cockpit_bank, car=my_mic,
-                          rpm=my_rpm[0] if my_rpm else None, thr=my_rpm[1] if my_rpm else None)
+                          rpm=my_rpm[0] if my_rpm else None, thr=my_rpm[1] if my_rpm else None, brake=my_rpm[2] if my_rpm else None)
         print("  onboard mic colouring" + (" (this car's own)" if my_mic else ""))
     level = float(shot.get("wind_noise", 0.0) or 0.0)
     if os.environ.get("LMU_WIND_LEVEL"):           # Sound tab: scales the shot's wind
