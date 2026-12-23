@@ -5880,11 +5880,11 @@ def _fx_material(kind):
     if kind == "spark":
         em = nt.nodes.new("ShaderNodeEmission")
         bb = nt.nodes.new("ShaderNodeBlackbody")
-        bb.inputs[0].default_value = 2300.0             # hot steel / titanium skid, white-hot core
+        bb.inputs[0].default_value = 2100.0             # hot steel / titanium skid, white-hot core
         nt.links.new(bb.outputs[0], em.inputs["Color"])
         mul = nt.nodes.new("ShaderNodeMath")
         mul.operation = "MULTIPLY"
-        mul.inputs[1].default_value = float(os.environ.get("LMU_SPARK_GLOW", "110"))
+        mul.inputs[1].default_value = float(os.environ.get("LMU_SPARK_GLOW", "42"))
         nt.links.new(info.outputs["Alpha"], mul.inputs[0])   # per-burst fade
         # bright head fading along the streak (what the shutter smears)
         tcs = nt.nodes.new("ShaderNodeTexCoord")
@@ -5971,6 +5971,65 @@ def _burst(kind, f0, tracks, fps, width):
     fade = [1.0 if i < L * 0.35 else max(0.0, 1.0 - (i - L * 0.35) / (L * 0.65)) for i in range(L + 1)]
     animate(ob, "color", [[1.0] * (L + 1), [1.0] * (L + 1), [1.0] * (L + 1), fade],
             np.arange(f0, f0 + L + 1, dtype=np.float32))
+    ob.visible_shadow = False
+    return ob
+
+
+def _spark_trails(f0, trails, lives, leads, fps, width, ride=None):
+    """Sparks as thin curved ribbons (two crossed ones, tapering to the tail) along the line each really flew.
+    trails: per launch frame (frames, sparks, points, 3) from car_air.fly, head first. ride(k): where the car is k frames in;
+    the ribbons ride along with it during the exposure (their own movement is already drawn in them: without this a
+    camera that follows the car dragged every spark into a sheet of flame)."""
+    n = trails[0].shape[2]
+    N = sum(t.shape[1] for t in trails)
+    L = max(l + int(v.max()) for l, v in zip(leads, lives))
+    rng = np.random.default_rng(f0)
+    size = np.concatenate([rng.uniform(0.6, 1.5, t.shape[1]) for t in trails])
+    taper = np.linspace(1.0, 0.25, n)
+
+    def verts(k):
+        X, live = np.zeros((N, n, 3)), np.zeros(N)
+        a = 0
+        for t, v, l in zip(trails, lives, leads):
+            b = a + t.shape[1]
+            f = min(max(k - l, 0), t.shape[0] - 1)
+            X[a:b] = t[f]
+            age = (k - l) / np.maximum(1, v)
+            live[a:b] = np.where((k >= l) & (k - l < v), np.clip(1.25 - age, 0, 1) ** 0.6, 0)     # they burn away
+            a = b
+        d = np.gradient(X, axis=1)
+        d /= np.maximum(np.linalg.norm(d, axis=2, keepdims=True), 1e-9)
+        s = np.cross(d, [0.0, 0.0, 1.0])
+        s /= np.maximum(np.linalg.norm(s, axis=2, keepdims=True), 1e-9)
+        u = np.cross(s, d)
+        w = (width / 2) * taper[None, :, None] * size[:, None, None] * live[:, None, None]
+        X = X - ride(k)
+        return np.stack([X - s * w, X + s * w, X - u * w, X + u * w], 2).reshape(-1, 3)
+
+    faces, us = [], []
+    for i in range(N):
+        for j in range(n - 1):
+            o = (i * n + j) * 4
+            for c in (0, 2):
+                faces.append((o + c, o + c + 1, o + c + 5, o + c + 4))
+                h, t = 1 - j / (n - 1), 1 - (j + 1) / (n - 1)
+                us += [h, h, t, t]
+    me = bpy.data.meshes.new(f"fx_spark_{f0}")
+    me.from_pydata(verts(0).tolist(), [], faces)
+    uv = me.uv_layers.new(name="UVMap")
+    uv.data.foreach_set("uv", np.stack([us, np.full(len(us), 0.5)], 1).astype(np.float32).ravel())
+    me.materials.append(_fx_material("spark"))
+    ob = bpy.data.objects.new(f"fx_spark_{f0}", me)
+    animate(ob, "location", [list(q) for q in np.array([ride(k) for k in range(-1, L + 2)]).T], np.arange(f0 - 1, f0 + L + 2, dtype=np.float32))
+    bpy.context.scene.collection.objects.link(ob)
+    ob.shape_key_add(name="Basis")
+    for k in range(L):
+        kb = ob.shape_key_add(name=f"f{k}", from_mix=False)
+        kb.data.foreach_set("co", verts(k).astype(np.float32).ravel())
+        animate(me.shape_keys, f'key_blocks["f{k}"].value', [[0.0, 1.0, 0.0]], np.array([f0 + k - 1, f0 + k, f0 + k + 1], dtype=np.float32), interp="CONSTANT")
+    animate(ob, "hide_render", [[1.0, 0.0, 1.0]], np.array([f0 - 1, f0, f0 + L], dtype=np.float32), interp="CONSTANT")
+    fade = [1.0 if i < L * 0.35 else max(0.0, 1.0 - (i - L * 0.35) / (L * 0.65)) for i in range(L + 1)]
+    animate(ob, "color", [[1.0] * (L + 1)] * 3 + [fade], np.arange(f0, f0 + L + 1, dtype=np.float32))
     ob.visible_shadow = False
     return ob
 
@@ -6097,7 +6156,7 @@ def _tyre_smoke_material():
     return m
 
 
-def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6):
+def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6, bits=None, air=None):
     """Dust as one smoke volume instead of separate puffs: every puff track
     is split into a handful of small particles that drift apart, and each
     frame they're splatted as soft gaussians into a density grid (mass kept,
@@ -6135,67 +6194,82 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6)
             sig = R * float(rng.uniform(0.22, 0.45))
             mass = fade * (R[0] / R) ** dilute / float(subs) * float(rng.uniform(0.5, 1.5))
             parts.append((born, Ck, sig, mass))
+    for born, C, Z, fade in bits or ():       # from car_air.carry: every bit already flew its own way
+        parts.append((born, C, Z, fade * (Z[0] / Z) ** dilute * float(rng.uniform(0.5, 1.5)) / 7.0))
     if not parts:
         return None
-    allc = np.concatenate([p[1] for p in parts])
-    smax = max(float(p[2].max()) for p in parts)
+    allc = np.concatenate([p[1] for p in parts]).astype(np.float32)
+    alls = np.concatenate([np.asarray(p[2], np.float32) for p in parts])
+    allm = np.concatenate([np.asarray(p[3], np.float32) for p in parts])
+    allk = np.concatenate([np.arange(p[0], p[0] + len(p[1])) for p in parts])
+    n_fr = int(allk.max()) + 1
+    ok = np.flatnonzero(allm > 1e-4)
+    if not len(ok):
+        return None
+    ok = ok[np.argsort(allk[ok], kind="stable")]
+    allc, alls, allm = allc[ok], alls[ok], allm[ok]
+    cut = np.searchsorted(allk[ok], np.arange(n_fr + 1))
     # room for the whole puff (the kernel reaches 2.6 sigma): a puff cut off by the
     # grid's side shows as a flat-faced box of smoke
+    smax = float(alls.max())
     lo = allc.min(0) - 3.0 * smax
     hi = allc.max(0) + 3.0 * smax
     ext = hi - lo
     vs = max(0.1, float((ext[0] * ext[1] * ext[2] / 2.5e6) ** (1 / 3)))
     dims = np.maximum(1, np.ceil(ext / vs).astype(int))
-    n_fr = max(p[0] + len(p[1]) for p in parts)
     d = os.path.join(_smoke_dir(), f"c{_SMOKE_N[0]:03d}")
     _SMOKE_N[0] += 1
     os.makedirs(d, exist_ok=True)
-    kern = {}
     if car_box:
         gx = (lo[0] + (np.arange(dims[0]) + 0.5) * vs).astype(np.float32)[:, None, None]
         gy = (lo[1] + (np.arange(dims[1]) + 0.5) * vs).astype(np.float32)[None, :, None]
         gz = (lo[2] + (np.arange(dims[2]) + 0.5) * vs).astype(np.float32)[None, None, :]
+
     def one_frame(k):
         # the box the smoke fills in this frame (a young cloud is a corner of the
         # whole grid): only that is cleared, filled and written
-        now = []
-        for born, Ck, sig, mass in parts:
-            j = k - born
-            if 0 <= j < len(Ck) and mass[j] > 1e-4:
-                now.append((((Ck[j] - lo) / vs).astype(int), int(math.ceil(2.6 * sig[j] / vs))))
+        w = slice(cut[k], cut[k + 1])
+        q, sv, mm = (allc[w] - lo) / vs - 0.5, np.maximum(0.5, alls[w] / vs), allm[w]
         b0, b1 = np.zeros(3, int), np.ones(3, int)
-        if now:
-            b0 = np.clip(np.min([c - r for c, r in now], 0), 0, dims - 1)
-            b1 = np.clip(np.max([c + r + 1 for c, r in now], 0), b0 + 1, dims)
+        if len(q):
+            r_ = np.ceil(2.6 * sv)[:, None] + 1
+            b0 = np.clip(np.floor((q - r_).min(0)).astype(int), 0, dims - 1)
+            b1 = np.clip(np.ceil((q + r_).max(0)).astype(int) + 2, b0 + 1, dims)
         grid = np.zeros(tuple(b1 - b0), dtype=np.float32)
-        for born, Ck, sig, mass in parts:
-            j = k - born
-            if j < 0 or j >= len(Ck) or mass[j] <= 1e-4:
-                continue
-            sv = sig[j] / vs
-            rad = int(math.ceil(2.6 * sv))
-            key = (rad, round(float(sv), 1))
-            g_ = kern.get(key)
-            if g_ is None:
-                ax = np.arange(-rad, rad + 1, dtype=np.float32)
-                s_ = max(0.5, key[1])       # (the key's size, so the order frames are done in doesn't matter)
-                # a gaussian that falls to exactly zero at the kernel's edge: a plain cut-off
-                # one left a faint cube round every puff, and big puffs added up to visible boxes
-                g1 = np.maximum(0.0, np.exp(-0.5 * (ax / s_) ** 2) - math.exp(-0.5 * ((rad + 0.5) / s_) ** 2))
-                g_ = g1[:, None, None] * g1[None, :, None] * g1[None, None, :]
-                kern[key] = g_
-            c = ((Ck[j] - lo) / vs).astype(int)
-            a0 = c - rad
-            a1 = c + rad + 1
-            s0 = np.maximum(0, -a0)
-            s1 = (2 * rad + 1) - np.maximum(0, a1 - dims)
-            a0 = np.maximum(a0, 0)
-            a1 = np.minimum(a1, dims)
-            if (a1 <= a0).any():
-                continue
-            a0 = a0 - b0
-            a1 = a1 - b0
-            grid[a0[0]:a1[0], a0[1]:a1[1], a0[2]:a1[2]] += mass[j] * g_[s0[0]:s1[0], s0[1]:s1[1], s0[2]:s1[2]]
+        # puffs of about one size together: put down as points, then blurred once to that size
+        size = np.round(np.log(sv / 0.5) / math.log(1.18)).astype(int)
+        for z in np.unique(size) if len(q) else ():
+            m_ = size == z
+            s_ = 0.5 * 1.18 ** z
+            rad = int(math.ceil(2.6 * s_))
+            c0 = np.floor(q[m_].min(0)).astype(int) - rad
+            n_ = np.floor(q[m_].max(0)).astype(int) + rad + 2 - c0
+            f_ = q[m_] - c0
+            i_ = np.floor(f_).astype(int)
+            f_ = f_ - i_
+            box = np.zeros(int(n_.prod()), np.float32)
+            for c_ in range(8):
+                e = np.array([c_ >> 2, c_ >> 1 & 1, c_ & 1])
+                j = i_ + e
+                wt = np.prod(np.where(e, f_, 1 - f_), 1) * mm[m_]
+                box += np.bincount((j[:, 0] * n_[1] + j[:, 1]) * n_[2] + j[:, 2], wt, len(box)).astype(np.float32)
+            box = box.reshape(n_)
+            # a gaussian that falls to exactly zero at the kernel's edge: a plain cut-off
+            # one left a faint cube round every puff, and big puffs added up to visible boxes
+            ax = np.arange(-rad, rad + 1)
+            g1 = np.maximum(0.0, np.exp(-0.5 * (ax / s_) ** 2) - math.exp(-0.5 * ((rad + 0.5) / s_) ** 2))
+            for ax_ in range(3):
+                src_ = np.moveaxis(box, ax_, 0)
+                out = np.zeros_like(box)
+                dst = np.moveaxis(out, ax_, 0)
+                N_ = len(src_)
+                for o_, g_ in zip(ax, g1):
+                    if abs(o_) < N_ and g_ > 0:
+                        dst[max(0, o_):N_ + min(0, o_)] += np.float32(g_) * src_[max(0, -o_):N_ - max(0, o_)]
+                box = out
+            a0, a1 = np.maximum(c0, b0), np.minimum(c0 + n_, b1)
+            if (a1 > a0).all():
+                grid[tuple(slice(*x) for x in zip(a0 - b0, a1 - b0))] += box[tuple(slice(*x) for x in zip(a0 - c0, a1 - c0))]
         if car_box and k < len(car_box):
             # clear the car's own space (soft edges), so the dust goes round it
             (cc, cf) = car_box[k]
@@ -6206,6 +6280,8 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6)
             inside = (np.clip((2.5 - lf) / 0.4, 0, 1) * np.clip((1.1 - ls) / 0.3, 0, 1)
                       * np.clip((1.35 - h) / 0.3, 0, 1))
             grid *= (1.0 - inside).astype(np.float32)
+        if air is not None:
+            air.bodies(lo, vs, b0, grid, f0 - 1 + k)
         fg = vdb.FloatGrid()
         fg.copyFromArray(grid, ijk=tuple(int(v) for v in b0), tolerance=2e-3)
         fg.name = "density"
@@ -6228,102 +6304,6 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6)
     return ob
 
 
-_WAKE = [None]   # wind tunnel result (FluidX3D, 720S GT3, moving road): mean air + gustiness round a car
-
-
-def _wake():
-    """The car's wake from the wind tunnel: mean air velocity relative to the
-    car and its rms gustiness on a 35 mm grid (tunnel frame: x across, y back
-    along the car - front at -y, air moving +y at 45 m/s - z up from the road).
-    LMU_WAKE = folder with field.json / u_mean.npy / u_rms.npy, or 0 for off."""
-    if _WAKE[0] is None:
-        _WAKE[0] = False
-        wt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "windtunnel")
-        # the run with radiator air (intake sink + bonnet vent jet) when it's there
-        d = os.environ.get("LMU_WAKE", os.path.join(wt, "fx3d_vents") if os.path.exists(os.path.join(wt, "fx3d_vents", "field.json"))
-                           else os.path.join(wt, "fx3d_data"))
-        try:
-            if d != "0":
-                j = json.load(open(os.path.join(d, "field.json")))
-                u = np.load(os.path.join(d, "u_mean.npy")).astype(np.float16)
-                r = np.load(os.path.join(d, "u_rms.npy")).astype(np.float16)
-                _WAKE[0] = (np.array(j["origin_m"], dtype=np.float64), float(j["spacing_m"]), u, r, float(j["speed_m_s"]))
-                print(f"wake: wind tunnel field {u.shape[2]}x{u.shape[1]}x{u.shape[0]} from {d}", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"wake: none ({e})", flush=True)
-    return _WAKE[0]
-
-
-def _car_pose(car, t):
-    """(centre, velocity, fwd, side) of a car t s after launch: from its real
-    path when the car tuple carries one ((P, V, i0, fps) as 5th item), else
-    a straight line at the launch velocity."""
-    if len(car) > 4 and car[4] is not None:
-        P, V, i0, fps = car[4]
-        k = min(len(P) - 1, max(0, int(round(i0 + t * fps))))
-        cv = Vector(tuple(V[k]))
-        h = Vector((cv.x, cv.y, 0.0))
-        cf = h.normalized() if h.length > 0.5 else car[2]
-        return Vector(tuple(P[k])), cv, cf, Vector((cf.y, -cf.x, 0.0))
-    c0, cv, cf, cs = car[:4]
-    return c0 + cv * t, cv, cf, cs
-
-
-def air_at(p, car, t):
-    """Air velocity (world, m/s) and gustiness (rms m/s) at p, t s after
-    launch, from the wind tunnel wake of a car going car's speed (scaled from
-    the 45 m/s run). Still air (and no gusts) outside the tunnel box."""
-    w = _wake()
-    if not w or car is None:
-        return None, 0.0
-    o, h, u, r, U = w
-    cc, cv, cf, cs = _car_pose(car, t)
-    d = p - cc
-    tx, ty, tz = d.dot(cs), -d.dot(cf), p.z - cc.z
-    i, j, k = int((tx - o[0]) / h + 0.5), int((ty - o[1]) / h + 0.5), int((tz - o[2]) / h + 0.5)
-    if i < 0 or j < 0 or k < 0 or k >= u.shape[0] or j >= u.shape[1] or i >= u.shape[2]:
-        return Vector((0.0, 0.0, 0.0)), 0.0
-    hv = Vector((cv.x, cv.y, 0.0))
-    s = hv.length / U
-    a = u[k, j, i].astype(np.float64)
-    if a[0] == 0.0 and a[1] == 0.0 and a[2] == 0.0:      # inside the car's body
-        return hv.copy(), 0.0
-    # fade to still air over the last metre to the box's sides, top and ends
-    m = min(i, u.shape[2] - 1 - i, j, u.shape[1] - 1 - j, u.shape[0] - 1 - k) * h
-    f = min(1.0, m / 1.0)
-    return (cs * (a[0] * s) - cf * (a[1] * s) + Vector((0.0, 0.0, a[2] * s)) + hv) * f, float(r[k, j, i]) * s * f
-
-
-def dust_trail(rng, c0, v_car, side, fps, car=None):
-    """Path of one dust puff kicked up at c0 by a car going v_car: it's
-    thrown back and out a little, slows fast in the air, spreads and grows,
-    and stays low (the bottom of the puff rides on the ground). With car
-    (pose, see _car_pose) it's carried by the car's wind-tunnel wake: dragged
-    along behind it, lifted by the up-wash, swirled by the gusts."""
-    dt = 1.0 / fps
-    ground = c0.z - 0.3
-    v = v_car * float(rng.uniform(0.05, 0.3)) + side * float(rng.normal(0, 1.6)) \
-        + Vector((0, 0, float(rng.uniform(0.2, 1.0))))
-    life = int(fps * float(rng.uniform(1.4, 3.0)))
-    r0, r1 = float(rng.uniform(0.15, 0.35)), float(rng.uniform(1.4, 3.0))
-    p = c0.copy()
-    tr = []
-    ph = rng.uniform(0, 6.283, 3)
-    for kf in range(life):
-        air, gust = air_at(p, car, kf * dt)
-        if air is not None:
-            # a puff is big and soft: it follows the air (gusts wobble its path)
-            ta = kf * dt
-            wob = Vector((math.sin(7.0 * ta + ph[0]), math.sin(5.3 * ta + ph[1]), 0.5 * math.sin(6.1 * ta + ph[2])))
-            a = air + wob * (0.35 * gust)
-            v = a + (v - a) * math.exp(-dt / 0.35) + Vector((0, 0, 0.15)) * dt
-        else:
-            v = v * math.exp(-dt / 0.35) + Vector((0, 0, 0.15)) * dt
-        p = p + v * dt
-        r_ = r0 + (r1 - r0) * (1 - math.exp(-kf / (0.5 * fps)))
-        p.z = max(p.z, ground + 0.4 * r_)
-        tr.append((p.copy(), r_))
-    return tr
 
 
 _ROAD_Z = {}
@@ -6388,41 +6368,6 @@ def road_z(p, car_z):
         z = best
     _ROAD_Z[key] = z
     return z
-
-
-def tyre_smoke_trail(rng, c0, v_car, side, fps, car=None, drift=None):
-    """Path of one puff of tyre smoke (Dec 14, from real spin footage): it
-    leaves the tyre slowly (a small share of the car's speed) and stops
-    within a fraction of a second, so the smoke is laid along the track where
-    the car slid rather than chasing it; it rolls out low and flat, grows
-    for a few seconds, drifts on the breeze and lingers ~4-5 s. The car's
-    wake still tugs at it while the car is close."""
-    dt = 1.0 / fps
-    ground = c0.z - 0.12
-    v = v_car * float(rng.uniform(0.05, 0.15)) + side * float(rng.normal(0, 0.9)) \
-        + Vector((0, 0, float(rng.uniform(0.05, 0.3))))
-    life = int(fps * float(rng.uniform(3.5, 5.5)))
-    r0, r1 = float(rng.uniform(0.25, 0.4)), float(rng.uniform(2.0, 3.5))
-    drift = drift if drift is not None else Vector((0, 0, 0))
-    p = c0.copy()
-    tr = []
-    ph = rng.uniform(0, 6.283, 3)
-    for kf in range(life):
-        ta = kf * dt
-        air, gust = air_at(p, car, ta)
-        wob = Vector((math.sin(1.7 * ta + ph[0]), math.sin(1.3 * ta + ph[1]), 0.0)) * 0.25
-        tgt = drift + wob
-        if air is not None:
-            tgt = tgt + (air - tgt) * 0.5
-        v = tgt + (v - tgt) * math.exp(-dt / 0.25) + Vector((0, 0, 0.04)) * dt
-        p = p + v * dt
-        r_ = r0 + (r1 - r0) * (1 - math.exp(-kf / (1.2 * fps)))
-        # sits low: most of the puff is sunk into the road, so what shows is a
-        # flat rolling layer, rising only slowly as it spreads
-        p.z = max(p.z, ground + 0.22 * r_)
-        p.z = min(p.z, ground + 0.22 * r_ + 0.06 * kf * dt)
-        tr.append((p.copy(), r_))
-    return tr
 
 
 def wheel_locks(car, fps, n):
@@ -6530,7 +6475,6 @@ def _skid_marks(marks, n):
 
 
 FX_EVENTS = []      # (kind, frame, car index) - logged for finding test windows
-SKIDS = (1.25, 0.0, -1.15)   # skid block positions along the car (m from centre)
 
 
 def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
@@ -6542,6 +6486,10 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     shake.json 'sparks' / 'debris' (LMU_SPARKS / LMU_DEBRIS) scale them."""
     _SMOKE_OUT[0] = shot.get("out_dir")
     set_road_parts(track_objs)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import car_air
+    air = car_air.CarAir([c_ for _r, c_ in CAR_ROOTS], shot["fps"], len(cam_locs))
+    print("air: " + ", ".join(sorted({c_["f"]["name"] for c_ in air.cars if c_})), flush=True)
     ks, kd = shake_setting("sparks", 1.0), shake_setting("debris", 1.0)
     if ks <= 0 and kd <= 0 and shake_setting("dust", 1.0) <= 0:
         return
@@ -6554,60 +6502,11 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     n_sp = n_db = 0
     g = Vector((0.0, 0.0, -9.81))
 
-    def fly(p, v, life, ground, bounce, v_ref=None, blur=1.0 / 120.0, min_len=0.015, tau=0.3, grav=1.0, burn=False,
-            turb=0.0, car=None, floor=True):
-        """Ballistic particle with drag and a bounce; each frame a short streak
-        of its motion relative to the car (the camera follows the car, so
-        that's the blur a ~1/120 s shutter shows). With car, the drag pulls it
-        towards the air of that car's wind-tunnel wake (not still air), and
-        the swirl follows the wake's gustiness; floor keeps it under the
-        car's floor until it's clear of the body."""
-        v_ref = v_ref if v_ref is not None else Vector((0.0, 0.0, 0.0))
-        tr = []
-        # wake turbulence: a swirl force that keeps turning, so light bits
-        # loop and curl in the air behind the car (turb = m/s^2)
-        ph = [float(rng.uniform(0, 6.283)) for _ in range(3)]
-        om = [float(rng.uniform(10.0, 26.0)) * (1 if rng.random() < 0.5 else -1) for _ in range(3)]
-        t_ = 0.0
-        for _ in range(life):
-            dead = False
-            for _s in range(2):                 # half-frame steps
-                t_ += 0.5 * dt
-                sw = Vector((math.sin(om[0] * t_ + ph[0]), math.sin(om[1] * t_ + ph[1]), 0.6 * math.sin(om[2] * t_ + ph[2])))
-                air, gust = air_at(p, car, t_) if car is not None else (None, 0.0)
-                if air is not None:
-                    # the wake carries it; gusty air (shear layers, the swirl
-                    # behind the car) throws it about, calm air doesn't
-                    tw = turb * min(2.0, max(0.15, gust / 6.0))
-                    v = air + (v - air) * math.exp(-0.5 * dt / tau) + g * (0.5 * dt * grav) + sw * (tw * 0.5 * dt)
-                else:
-                    v = v * math.exp(-0.5 * dt / tau) + g * (0.5 * dt * grav) + sw * (turb * 0.5 * dt)
-                p = p + v * (0.5 * dt)
-                if car is not None and floor:
-                    # car = (centre at launch, its velocity, fwd, side): under
-                    # the car a particle can't rise above the floor - it only
-                    # flies up once it's out at the back or the sides
-                    c0, cv, cf, cs = _car_pose(car, t_)
-                    d = p - c0
-                    # (a GT3 floor is ~4-6 cm up; the diffuser rises behind the
-                    # rear axle, so they're free only once clear of the tail)
-                    if -2.7 < d.dot(cf) < 2.4 and abs(d.dot(cs)) < 1.0 and p.z > ground + 0.03:
-                        p.z = ground + 0.03
-                        v.z = min(v.z, 0.0)
-                if p.z < ground:
-                    if burn:                    # a spark that lands goes out
-                        dead = True
-                        break
-                    p.z = ground
-                    v = Vector((v.x * 0.6, v.y * 0.6, -v.z * bounce))
-            if dead:
-                break
-            rel = v - v_ref
-            tail = p - rel * blur
-            if (p - tail).length < min_len:
-                tail = p - (rel.normalized() if rel.length > 1e-6 else Vector((0, 0, 1))) * min_len
-            tr.append((p.copy(), tail))
-        return tr
+    def flick(c, k, o, v, life, v_ref, blur, min_len, lead=0, **kw):
+        """Bits thrown from frame index k -> streaks for _burst (car_air.fly: any car's air moves them)."""
+        life = np.maximum(2, np.asarray(life, int))
+        P_, U_ = car_air.fly(air, c, k, np.array(o, float), np.array(v, float), life, rng, **kw)
+        return car_air.streaks(P_, U_, np.array(v_ref, float), life, blur, min_len, lambda q: Vector(q), lead)
 
     for c, path in enumerate(car_paths):
         P = np.array([tuple(v) for v in path[:n]], dtype=np.float64)
@@ -6659,7 +6558,20 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                 last = b_
                 fwd = Vector((vel[i, 0], vel[i, 1], 0.0)).normalized()
                 side = Vector((fwd.y, -fwd.x, 0.0))
-                nose = along[i] < -8.0
+                # which end hit: front and rear axle heights each on their own (braking also puts the nose down)
+                ends = ["front", "middle", "rear"]
+                ca_ = air.cars[c]
+                if ca_ is None:
+                    i = b_ + 1
+                    continue
+                wb = ca_["f"]["wheelbase"] / 2
+                zf = ca_["O"][:, 2] - wb * ca_["M"][:, 2, 1]
+                zr = ca_["O"][:, 2] + wb * ca_["M"][:, 2, 1]
+                j0, j1 = max(1, a_ - 1), min(len(P) - 1, b_ + 2)
+                pf, pr = (max(0.0, float(np.max(np.diff(z_, 2)[j0 - 1:j1 - 1], initial=0.0))) for z_ in (zf, zr))
+                tilt_ = (pf - pr) / max(1e-9, pf + pr) + (0.7 if along[i] < -8.0 else -0.15)
+                share = np.exp(np.array([2.2 * tilt_, 0.0, -2.2 * tilt_]))
+                share /= share.sum()
                 # a tyre on a kerb lifts that side: the other side of the floor scrapes
                 kside = 0.0
                 if grid:
@@ -6669,26 +6581,33 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                 tracks = []
                 peak = float(hp[a_:b_ + 1].max())
                 for k in range(a_, b_ + 1):
-                    v_car = Vector(tuple(vel[k]))
-                    ground = float(P[k, 2]) + 0.01
+                    # how hard it is pressed down times how fast it scrapes: that's the heat the sparks come from
                     amount = max(0.0, (hp[k] - thr * 0.5) / max(1e-3, peak - thr * 0.5))
-                    for _ in range(int((10 + 28 * min(2.5, (peak - thr * 0.7) / 8.0)) * amount * max(1.0, ks))):
-                        # metal only: the titanium skid blocks set into the plank
-                        # (front / middle / rear on the centreline); the nose skid
-                        # under braking, otherwise the middle or rear one
-                        skid = SKIDS[0] if nose else SKIDS[1 + int(rng.random() < 0.5)]
-                        along_car = skid + float(rng.normal(0, 0.06))
-                        across = float(np.clip(rng.normal(kside * 0.15, 0.05), -0.25, 0.25))
-                        o = Vector(tuple(P[k])) + fwd * along_car + side * across + Vector((0, 0, 0.03))
-                        # off the skid block: back along the road, a little up and out
-                        v = v_car * float(rng.uniform(0.6, 0.9)) - fwd * float(rng.uniform(0.0, 3.0)) \
-                            + side * float(rng.normal(across * 1.5, 2.0)) + Vector((0.0, 0.0, float(rng.uniform(1.0, 4.5))))
-                        life = int(fps * float(rng.uniform(0.12, 0.3)))
-                        tracks.append([None] * (k - a_) + fly(o, v, max(2, life), ground, 0.35, v_car, 1.0 / 100.0, 0.02,
-                                                              tau=0.18, grav=0.6, burn=True, turb=110.0,
-                                                              car=(Vector(tuple(P[k])), v_car, fwd, side, (P, vel, k, fps))))
+                    fast_ = float(np.clip(speed[k] / 60.0, 0.3, 1.7))
+                    cnt = int((30 + 62 * min(2.5, (peak - thr * 0.7) / 8.0)) * amount * max(1.0, ks) * fast_ ** 1.8)
+                    if cnt < 1:
+                        continue
+                    o_, v_ = [], []
+                    # (tunnel +x is the car's left or right alike; kside is along `side`)
+                    lean = kside * (1.0 if Vector(tuple(ca_["M"][k][:, 0])).dot(side) > 0 else -1.0)
+                    for e_, m_ in zip(ends, rng.multinomial(cnt, share)):
+                        if m_:
+                            q_, vc_ = car_air.scrape(air, c, k + 0.0, int(m_), e_, lean, rng)
+                            o_.append(q_)
+                    o_ = np.concatenate(o_)
+                    # born all through the frame, not in one row per frame
+                    vk = np.array(ca_["V"][k])
+                    o_ = o_ - vk * (rng.random((cnt, 1)) * dt)
+                    sd_, up_ = np.array(ca_["M"][k][:, 0]), np.array(ca_["M"][k][:, 2])
+                    # (filmed: they keep most of the car's speed and hang behind it as a swarm; most go up, some splash out low)
+                    low_ = rng.random((cnt, 1)) < 0.35
+                    v_ = vk * rng.uniform(0.84, 1.0, (cnt, 1)) + sd_ * rng.normal(0, np.where(low_, 2.2, 0.7), (cnt, 1)) \
+                        + up_ * (rng.gamma(2.6, 1.25, (cnt, 1)) * np.where(low_, 0.3, 1.0) * fast_ ** 0.6)
+                    life = np.maximum(2, (fps * rng.gamma(3.0, 0.13, cnt) * fast_ ** 0.5 * (0.7 + 0.5 * amount)).astype(int))
+                    tracks.append((car_air.fly(air, c, k, o_, v_, life, rng, tau=0.5, grav=1.0, swirl=2.4, scatter=1.6, trail=1.0 / 75.0, v_ref=vk, curl=3.4), life, k - a_))
                 if tracks:
-                    _burst("spark", a_ + 1, tracks, fps, 0.004)
+                    _spark_trails(a_ + 1, [q_[0] for q_ in tracks], [q_[1] for q_ in tracks], [q_[2] for q_ in tracks], fps, 0.0042,
+                                  ride=lambda k_: np.array(air.pose(ca_, a_ + k_)[0]))
                     FX_EVENTS.append(("spark", a_ + 1, c))
                     n_sp += 1
                 i = b_ + 1
@@ -6720,14 +6639,14 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                 o0 = Vector(tuple(P[i])) + side * r + fwd * f
                 v_car = Vector(tuple(vel[i]))
                 ground = float(P[i, 2])
-                tracks = []
                 amount = kd * min(1.5, speed[i] / 40.0)
-                for _ in range(int(14 + 26 * amount)):
-                    o = o0 + side * float(rng.uniform(-0.25, 0.35)) * (1 if r > 0 else -1) + Vector((0, 0, 0.03))
-                    v = v_car * float(rng.uniform(0.3, 0.6)) + side * float(rng.normal(0.0, 1.5)) * (1 if r > 0 else -1) \
-                        + Vector((0.0, 0.0, float(rng.uniform(0.8, 3.5))))
-                    tracks.append(fly(o, v, int(fps * float(rng.uniform(0.3, 0.6))), ground, 0.2, v_car,
-                                      car=(Vector(tuple(P[i])), v_car, fwd, side, (P, vel, i, fps)), floor=False))
+                cnt = int(14 + 26 * amount)
+                sg, fv, sv = (1 if r > 0 else -1), np.array(v_car), np.array(side)
+                o_ = np.array(o0) + sv * (rng.uniform(-0.25, 0.35, (cnt, 1)) * sg) + [0, 0, 0.03]
+                o_[:, 2] = air.road(c, o_, i) + 0.03
+                v_ = fv * rng.uniform(0.3, 0.6, (cnt, 1)) + sv * (rng.normal(0.0, 1.5, (cnt, 1)) * sg) \
+                    + np.array([0, 0, 1.0]) * rng.uniform(0.8, 3.5, (cnt, 1))
+                tracks = flick(c, i, o_, v_, fps * rng.uniform(0.3, 0.6, cnt), fv, 1.0 / 120.0, 0.015, tau=0.45, bounce=0.2, skip=0.6)
                 _burst("debris", i + 1, tracks, fps, 0.018)
                 FX_EVENTS.append(("debris", i + 1, c))
                 n_db += 1
@@ -6764,22 +6683,22 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                         g_start = i
                     fwd = Vector((vel[i, 0], vel[i, 1], 0.0)) / (speed[i] + 1e-6)
                     side = Vector((fwd.y, -fwd.x, 0.0))
+                    v3 = vel[i]
                     for r, f in on:
-                        for _ in range(int(1 + 2 * kdu * min(1.5, speed[i] / 25.0))):
-                            c0 = Vector(tuple(P[i])) + side * (r * 1.2) + fwd * (f - 0.4) \
-                                + Vector((0, 0, 0.3))
-                            group.append([None] * (i - g_start)
-                                         + dust_trail(rng, c0, Vector(tuple(vel[i])), side * (1 if r > 0 else -1), fps,
-                                                        car=(Vector(tuple(P[i])), Vector(tuple(vel[i])), fwd, side, (P, vel, i, fps))))
+                        cnt = 14 * int(1 + 2 * kdu * min(1.5, speed[i] / 25.0))
+                        sg = 1 if r > 0 else -1
+                        u_ = rng.random(cnt)
+                        o_ = P[i] + np.array(side) * (r + 0.1 * sg + rng.normal(0, 0.12, (cnt, 1))) + np.array(fwd) * (f - 0.35 + rng.normal(0, 0.15, (cnt, 1))) \
+                            + v3 * (u_[:, None] / fps)
+                        o_[:, 2] = air.road(c, o_, i) + rng.uniform(0.03, 0.25, cnt)
+                        v_ = v3 * rng.uniform(0.1, 0.55, (cnt, 1)) + np.array(side) * (sg * rng.normal(0.5, 1.4, (cnt, 1))) \
+                            + np.array([0, 0, 1.0]) * rng.gamma(2.0, 0.9, (cnt, 1))
+                        group.append((i + u_, o_, v_, rng.uniform(0.07, 0.14, cnt), (fps * rng.uniform(2.6, 5.5, cnt)).astype(int)))
                 end = (not on) or i == len(P) - 1 or (g_start is not None and i - g_start > fps)
                 if group and end:
-                    # where the car is during the cloud: the smoke never fills its body
-                    cbox = [(Vector(tuple(P[min(len(P) - 1, g_start + k)])),
-                             Vector((vel[min(len(P) - 1, g_start + k), 0], vel[min(len(P) - 1, g_start + k), 1], 0.0)).normalized())
-                            for k in range(int(fps * 4))]
                     FX_EVENTS.append(("dust", g_start + 1, c))
-                    if os.environ.get("LMU_DUST_SMOKE", "1") == "0" or _smoke_cloud(g_start + 1, group, n_du, cbox) is None:
-                        _puffs(g_start + 1, group)
+                    bits = car_air.carry(air, c, *(np.concatenate([g_[q] for g_ in group]) for q in range(5)), seed=n_du)
+                    _smoke_cloud(g_start + 1, [], n_du, bits=[(b_ - g_start, *x_) for b_, *x_ in bits], air=air)
                     n_du += 1
                     if n_du > 40:
                         break
@@ -6812,13 +6731,12 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     mv = marbles_at(w.x, w.y)
                     if mv < 0.2 or rng.random() > 0.35 * mv * kr:
                         continue
-                    for _ in range(int(rng.integers(2, 7))):
-                        v = Vector(tuple(vel[i])) * float(rng.uniform(0.3, 0.75)) \
-                            + side * float(rng.normal(0.0, 1.8)) + Vector((0.0, 0.0, float(rng.uniform(1.0, 4.0))))
-                        o = w + Vector((0, 0, 0.03))
-                        tracks.append(fly(o, v, int(fps * float(rng.uniform(0.6, 1.4))), float(P[i, 2]) + 0.005,
-                                          0.15, Vector(tuple(vel[i])), 1.0 / 300.0, 0.012, tau=0.25, grav=0.55, turb=45.0,
-                                          car=(Vector(tuple(P[i])), Vector(tuple(vel[i])), fwd, side, (P, vel, i, fps))))
+                    cnt = int(rng.integers(2, 7))
+                    o_ = np.array(w) + rng.normal(0, 0.08, (cnt, 3)) * [1, 1, 0]
+                    o_[:, 2] = air.road(c, o_, i) + 0.03
+                    v_ = vel[i] * rng.uniform(0.3, 0.75, (cnt, 1)) + np.array(side) * rng.normal(0.0, 1.8, (cnt, 1)) \
+                        + np.array([0, 0, 1.0]) * rng.uniform(1.0, 4.0, (cnt, 1))
+                    tracks += flick(c, i, o_, v_, fps * rng.uniform(0.6, 1.4, cnt), vel[i], 1.0 / 300.0, 0.012, tau=0.12, grav=0.55, bounce=0.15, skip=0.7)
                 if tracks:
                     _burst("rubber", i + 1, tracks, fps, 0.014)
                     FX_EVENTS.append(("rubber", i + 1, c))
@@ -6868,15 +6786,13 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     wpt = Vector(tuple(P[k])) + fwd * 1.35 - side * (0.95 * inside)
                     wpt.z = road_z(wpt, float(P[k, 2]))
                     pts.append((wpt, k))
-                    for _ in range(int(1 + 2 * kl)):
-                        c0 = wpt + Vector((0, 0, 0.15))
-                        tr = dust_trail(rng, c0, Vector(tuple(vel[k])) * 0.5, -side * inside, fps,
-                                        car=(Vector(tuple(P[k])), Vector(tuple(vel[k])), fwd, side, (P, vel, k, fps)))
-                        group.append([None] * (k - a_) + [(p_, r_ * 0.55) for p_, r_ in tr[:int(fps * 1.2)]])
-                cbox = [(Vector(tuple(P[min(len(P) - 1, a_ + k)])),
-                         Vector((vel[min(len(P) - 1, a_ + k), 0], vel[min(len(P) - 1, a_ + k), 1], 0.0)).normalized())
-                        for k in range(int(fps * 2))]
-                _smoke_cloud(a_ + 1, group, 500 + n_lk, cbox, _tyre_smoke_material())
+                    cnt = 5 * int(1 + 2 * kl)
+                    u_ = rng.random(cnt)
+                    o_ = np.array(wpt) + vel[k] * (u_[:, None] / fps) + rng.normal(0, 0.08, (cnt, 3)) + [0, 0, 0.12]
+                    v_ = vel[k] * rng.uniform(0.05, 0.3, (cnt, 1)) - np.array(side) * (inside * rng.uniform(0, 2.0, (cnt, 1))) + [0, 0, 0.4]
+                    group.append((k + u_, o_, v_, rng.uniform(0.06, 0.12, cnt), (fps * rng.uniform(0.8, 1.6, cnt)).astype(int)))
+                bits = car_air.carry(air, c, *(np.concatenate([g_[q] for g_ in group]) for q in range(5)), seed=n_lk, flat=True, grow=0.35)
+                _smoke_cloud(a_ + 1, [], 500 + n_lk, None, _tyre_smoke_material(), bits=[(b_k - a_, *x_) for b_k, *x_ in bits], air=air)
                 marks.append(pts)
                 FX_EVENTS.append(("lockup", a_ + 1, c))
                 n_lk += 1
@@ -6891,6 +6807,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
         (photo history), so a cloud started k frames into it starts at
         k - shift in the scene. Returns the number of smoke clouds."""
         n_sl = 0
+        air_ = air if roots is CAR_ROOTS else car_air.CarAir([c_ for _r, c_ in roots], fps, n_)
         for c, (_root, car) in enumerate(roots):
             # position and heading both from this car's own replay frames (so they always match)
             fr = car.get("frames") or []
@@ -6952,23 +6869,22 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                         tracks[wi][-1].append((wpt, k - shift))
                         if (k + wi) % 2 == 0:
                             amt = min(1.0, (lat[k] - 3.0) / 12.0)
-                            for _ in range(1 + int(2 * amt * kl)):
-                                c0 = wpt + Vector((0, 0, 0.12))
-                                tr = tyre_smoke_trail(rng, c0, v_k, ns * (1 if r > 0 else -1), fps,
-                                                      car=(Vector(tuple(P[k])), v_k, vf, vs, (P, vel, k, fps)),
-                                                      drift=breeze)
-                                sc_ = 0.6 + 0.4 * amt
-                                group.append([None] * (k - g_start) + [(p_, r_ * sc_) for p_, r_ in tr])
+                            cnt = 5 * (1 + int(2 * amt * kl))
+                            u_ = rng.random(cnt)
+                            o_ = np.array(wpt) + vel[k] * (u_[:, None] * 2 / fps) + rng.normal(0, 0.1, (cnt, 3)) + [0, 0, 0.12]
+                            v_ = vel[k] * rng.uniform(0.05, 0.18, (cnt, 1)) + np.array(ns) * rng.normal(0, 0.9, (cnt, 1)) + [0, 0, 0.2]
+                            group.append((k + 2 * u_, o_, v_, rng.uniform(0.08, 0.14, cnt) * (0.6 + 0.4 * amt),
+                                          (fps * rng.uniform(3.5, 5.5, cnt)).astype(int)))
                 else:
                     for wi in range(4):
                         if tracks[wi] and tracks[wi][-1]:
                             tracks[wi].append([])
                 end = (not slide[k]) or k == len(P) - 1 or (g_start is not None and k - g_start >= fps)
                 if group and end:
-                    cbox = [(Vector(tuple(P[min(len(P) - 1, g_start + j)])),
-                             Vector((nh[min(len(P) - 1, g_start + j), 0], nh[min(len(P) - 1, g_start + j), 1], 0.0)))
-                            for j in range(int(fps * 4))]
-                    _smoke_cloud(g_start + 1 - shift, group, 700 + n_sl, cbox, _tyre_smoke_material(), subs=5, dilute=1.8)
+                    bits = car_air.carry(air_, c, *(np.concatenate([g_[q] for g_ in group]) for q in range(5)), seed=n_sl,
+                                         breeze=tuple(breeze), flat=True, grow=0.45)
+                    _smoke_cloud(g_start + 1 - shift, [], 700 + n_sl, None, _tyre_smoke_material(), dilute=1.8,
+                                 bits=[(b_k - g_start, *x_) for b_k, *x_ in bits], air=None if shift else air_)
                     FX_EVENTS.append(("slide", g_start + 1 - shift, c))
                     n_sl += 1
                     group, g_start = [], None
@@ -6988,7 +6904,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
             # the trail it laid before the moment is there in the picture
             nh = max(len(c_["history"]) for _, c_ in _hist)
             sh = nh - int(shot["still_frame"])
-            hroots = [(r_, {"id": c_.get("id"), "frames": c_["history"]}) for r_, c_ in _hist]
+            hroots = [(r_, {"id": c_.get("id"), "frames": c_["history"], "model": c_.get("model"), "model_transform": c_.get("model_transform")}) for r_, c_ in _hist]
             n_sl = _slide_fx(hroots, nh, 30, [cam_locs[0]] * nh, shift=sh)
             print(f"photo: smoke from {nh / 30:.0f} s of lead-up", flush=True)
         else:
