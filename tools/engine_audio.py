@@ -91,7 +91,7 @@ def load_wav(car_dir, name):
     hit = None
     for f in glob.glob(os.path.join(car_dir, "Extracted", "**", "*.wav"), recursive=True) + \
             glob.glob(os.path.join(car_dir, "Extracted", "**", "*.WAV"), recursive=True):
-        if os.path.basename(f).lower() == base:
+        if os.path.basename(f).lower() == base or base.startswith("_") and os.path.basename(f).lower().endswith(base):
             hit = f
             break
     hit = hit or core_sound(base)
@@ -740,12 +740,13 @@ def engine_notes(rpm, thr, notes, n, seed=5):
 # The electric motor on the front axle of the hybrids that have one; the game has no sound for it. Measured in real
 # WEC onboards whose picture shows the speed: "hz" = pitch of multiple 1 per km/h; then multiple: dB under everything
 # else heard at that moment. push = on the throttle above the 190 km/h the rules allow it from (a steady whine),
-# charge = braking, pulse = slower than that, where its power is chopped unevenly, 8 to 12 times a second.
+# charge = braking. chop = slower than that and off the throttle: the game's own recording of the uneven chatter
+# (file, the km/h it was recorded at, dB under everything else).
 HYBRID = {
     "FERRARI_499P": {"hz": 16.3, "push": {0.5: -14, 1: -10, 1.5: -30, 2: -19}, "charge": {0.5: -5, 1: -5, 1.5: -16, 2: -20, 2.5: -32, 3: -23},
-                     "pulse": {0.5: -17, 1: -12, 1.5: -18, 2: -17, 3: -26}},
-    "TOYOTA_GR10": {"hz": 6.25, "push": {1: -17, 2: -23, 3.5: -25}, "charge": {1: -7, 2: -16, 3.5: -21}, "pulse": {1: -16, 2: -20, 3.5: -26}},
-    "PEUGEOT_9X8": {"hz": 6.5, "push": {1: -20}, "charge": {1: -8, 2: -19}, "pulse": {1: -17, 2: -22}},
+                     "chop": ("_in_trans_180_on.wav", 163.0, -7.0)},
+    "TOYOTA_GR10": {"hz": 6.25, "push": {1: -17, 2: -23, 3.5: -25}, "charge": {1: -7, 2: -16, 3.5: -21}, "chop": ("_in_trans_100_on.wav", 90.0, -12.0)},
+    "PEUGEOT_9X8": {"hz": 6.5, "push": {1: -20}, "charge": {1: -8, 2: -19}, "chop": ("_in_trans_100_on.wav", 90.0, -12.0)},
 }
 
 
@@ -804,20 +805,9 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
         z /= z.std() * math.sqrt(2)
         u = np.arange(n) / q
         return np.interp(u, np.arange(z.shape[1]), z[0]) + 1j * np.interp(u, np.arange(z.shape[1]), z[1])
-    still = np.interp(at, np.arange(m), np.sqrt(0.68 - 0.48 * charge - 0.2 * low))
-    # below the limit the motor keeps turning and its power is chopped: the same running tone, let through 25-60 ms at a
-    # time with soft edges and never quite gone in between. (Struck afresh each time it sounds like wires snapping.)
-    gate, i, chops = np.full(n // 48 + 2, 0.2), 0, 0         # 1000 a second
-    while i < len(gate):
-        on = int(rng.uniform(25, 60))
-        g1 = np.minimum(1.0, np.minimum(np.arange(1, on + 1) / 8.0, np.arange(on, 0, -1) / 14.0))
-        g1 = 0.2 + (rng.uniform(0.55, 1.0) - 0.2) * (0.5 - 0.5 * np.cos(np.pi * g1))
-        gate[i:i + on] = g1[:max(0, min(on, len(gate) - i))]
-        i += on + 18 + int(rng.gamma(1.8, 16.0))
-        chops += 1
-    gate = np.interp(np.arange(n) / 48.0, np.arange(len(gate)), gate)
+    still = np.interp(at, np.arange(m), np.sqrt(0.68 - 0.48 * charge))
     out = np.zeros((n, 2))
-    for o in sorted({*h["push"], *h["charge"], *h["pulse"]}):
+    for o in sorted({*h["push"], *h["charge"]}):
         def lev(q, sd, f):                                 # strength with its own slow swell
             if o not in q:
                 return 0.0
@@ -825,8 +815,6 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
             return 10 ** (q[o] / 20.0) * np.clip(1 + sd * y / (y.std() + 1e-9), 0.15, 2.2)
         a = ref * (push * lev(h["push"], 0.35, 3.0) + charge * lev(h["charge"], 0.5, 6.0))
         a = np.interp(at, np.arange(m), a)
-        if o in h["pulse"]:
-            a = a + np.interp(at, np.arange(m), ref * low * lev(h["pulse"], 0.25, 3.0)) * gate
         a = a * math.sqrt(2) * k
         f = np.interp(at, np.arange(m), hz) * o
         a = a / (1 + (f / 6500.0) ** 4)                    # and the camera's mic hears little that high
@@ -834,7 +822,17 @@ def hybrid_whine(x, speed, brake, thr, car, seed=9):
         z = z * np.exp(1j * (o * ph + rng.uniform(0, 6.28)))
         out[:, 0] += a * z.real
         out[:, 1] += a * (z * np.exp(0.25j)).real
-    print(f"  hybrid whine: {chops} chops, {push.mean() * 100:.0f}% pushing, {charge.mean() * 100:.0f}% charging, {low.mean() * 100:.0f}% pulsing")
+    w = load_wav(car["dir"], h["chop"][0]) if car.get("dir") else None
+    if w is not None:
+        y, sr = w
+        y = sosfiltfilt(butter(2, 500, "high", fs=sr, output="sos"), y)
+        y = y / np.sqrt(np.mean(y ** 2))
+        pos = np.cumsum(np.interp(at, np.arange(m), hz / h["hz"]) / h["chop"][1]) * (sr / SR)
+        a = np.interp(at, np.arange(m), ref * slow(low, 8.0).clip(0, 1)) * 10 ** (h["chop"][2] / 20.0) * k
+        L = len(y)
+        z = np.interp(np.mod(pos, L - 1), np.arange(L), y)
+        out += (z * a)[:, None]
+    print(f"  hybrid whine: game's chatter {'found' if w is not None else 'MISSING'}, {push.mean() * 100:.0f}% pushing, {charge.mean() * 100:.0f}% charging, {low.mean() * 100:.0f}% pulsing")
     return out
 
 
@@ -1481,6 +1479,8 @@ def main():
                 loops = [l for l in loops if not re.search(r"chassis_noise|rumble|rmbl", l[0].lower())]
             cockpit_bank = True
             my_mic = car_mic(car.get("vehicle"))
+            if my_mic:
+                my_mic["dir"] = car_dir
             whine = float(os.environ.get("LMU_CAR_WHINE") or (my_mic or {}).get("whine", 1.0))
             if whine != 1.0:                                  # gearbox whine of this car, against its real onboard
                 loops = [(sm, list(v) + [{"key": "velocity", "value": [[0, whine, 0], [1e9, whine, 0]]}], p_, ls)
