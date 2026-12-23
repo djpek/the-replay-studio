@@ -4563,7 +4563,33 @@ def _flame_material():
     mul = N("ShaderNodeMath")
     mul.operation = "MULTIPLY"
     mul.name = "lmu_flame_k"
-    L(fade.outputs[0], mul.inputs[0])
+    # soft, ragged edges: thin where the surface turns away, torn by noise
+    lw = N("ShaderNodeLayerWeight")
+    lw.inputs["Blend"].default_value = 0.5
+    edge = N("ShaderNodeMath")
+    edge.operation = "SUBTRACT"
+    edge.inputs[0].default_value = 1.0
+    L(lw.outputs["Facing"], edge.inputs[1])
+    soft = N("ShaderNodeMath")
+    soft.operation = "POWER"
+    soft.inputs[1].default_value = 2.2
+    L(edge.outputs[0], soft.inputs[0])
+    nz = N("ShaderNodeTexNoise")
+    nz.inputs["Scale"].default_value = 5.0
+    nz.inputs["Detail"].default_value = 3.0
+    L(tc.outputs["Generated"], nz.inputs["Vector"])
+    torn = N("ShaderNodeMapRange")
+    torn.inputs["From Min"].default_value, torn.inputs["From Max"].default_value = 0.38, 0.62
+    L(nz.outputs["Fac"], torn.inputs["Value"])
+    m1 = N("ShaderNodeMath")
+    m1.operation = "MULTIPLY"
+    L(fade.outputs[0], m1.inputs[0])
+    L(soft.outputs[0], m1.inputs[1])
+    m2 = N("ShaderNodeMath")
+    m2.operation = "MULTIPLY"
+    L(m1.outputs[0], m2.inputs[0])
+    L(torn.outputs["Result"], m2.inputs[1])
+    L(m2.outputs[0], mul.inputs[0])
     mul.inputs[1].default_value = 1.0
     L(mul.outputs[0], em.inputs["Strength"])
     tr = N("ShaderNodeBsdfTransparent")
@@ -4601,7 +4627,37 @@ def flame_events(rpm, thr, spd, brake, fps, rng):
     return ev
 
 
-def exhaust_flames(scene, objs, root, car, path, n, fps, frames):
+def game_backfire(objs, root):
+    """The game's own backfire meshes (the Camaro) are only shown there for the moment of a pop; left alone they stand
+    beside the car as grey blocks. Hides them; returns the pipe ends they mark: (place, way out) in the root's frame."""
+    ends = []
+    for o in objs:
+        if o.type != "MESH" or not ("backfire" in o.name.lower() or any(
+                s.material and "backfire" in s.material.name.lower() for s in o.material_slots)):
+            continue
+        o.hide_render = o.hide_viewport = True
+        M, x = o.matrix_local.copy(), o.parent          # up the chain: world matrices may not be up to date yet
+        while x is not None and x != root:
+            M, x = x.matrix_local @ M, x.parent
+        pts = [M @ v.co for v in o.data.vertices]
+        if not pts:
+            continue
+        ax = max(range(2), key=lambda k: max(p[k] for p in pts) - min(p[k] for p in pts))    # across the car
+        mid = (max(p[ax] for p in pts) + min(p[ax] for p in pts)) / 2
+        for s in (1.0, -1.0):
+            half = [p for p in pts if (p[ax] - mid) * s > 0.3]
+            if half:
+                near = min((p[ax] - mid) * s for p in half)
+                tip = [p for p in half if (p[ax] - mid) * s < near + 0.05]
+                out = Vector((0, 0, 0))
+                out[ax] = s
+                ends.append((sum(tip, Vector()) / len(tip), out))
+    if ends:
+        print(f"game backfire mesh hidden, {len(ends)} pipe(s)", flush=True)
+    return ends
+
+
+def exhaust_flames(scene, objs, root, car, path, n, fps, frames, pipes=()):
     """Small, short exhaust pops (not a flamethrower): a cone at each pipe end
     that flickers for ~0.05-0.1 s on the events above."""
     k = float(os.environ.get("LMU_FLAMES", "1.0"))
@@ -4609,10 +4665,10 @@ def exhaust_flames(scene, objs, root, car, path, n, fps, frames):
         return 0
     tips = _exhaust_tips(objs, root)
     fw = _car_axes(root, path, n, fps)
-    if not tips or fw is None:
+    if not (tips or pipes) or fw is None:
         return 0
     # the rear-most exhaust points: one or two pipe ends
-    back = [p for p in tips if (p.dot(fw)) < min(q.dot(fw) for q in tips) + 0.06]
+    back = [] if pipes else [p for p in tips if (p.dot(fw)) < min(q.dot(fw) for q in tips) + 0.06]
     side = fw.cross(Vector((0, 0, 1)))
     ends = []
     for p in sorted(back, key=lambda q: q.dot(side)):
@@ -4635,25 +4691,29 @@ def exhaust_flames(scene, objs, root, car, path, n, fps, frames):
                 fl = float(rng.uniform(0.5, 1.0))          # flicker
                 strength[f + j] = max(strength[f + j], a * fl * (1.0 - j / dur) * 25.0 * k)
                 length[f + j] = max(length[f + j], a * float(rng.uniform(0.12, 0.3)))
+    if pipes:                                   # a big V8 with open side pipes
+        length, strength = length * 2.0, strength * 1.5
     mat = _flame_material()
-    for e, _c in ends[:2]:
-        bpy.ops.mesh.primitive_cone_add(vertices=12, radius1=0.035, radius2=0.006, depth=1.0)
+    for e, way in pipes or [(e, -fw) for e, _c in ends[:2]]:
+        bpy.ops.mesh.primitive_cone_add(vertices=24, radius1=0.035, radius2=0.006, depth=1.0)
         ob = bpy.context.active_object
+        for poly in ob.data.polygons:
+            poly.use_smooth = True
         ob.name = f"fx_flame_{car.get('id')}"
         for v in ob.data.vertices:          # cone base at the pipe, tip 1 unit out along +Z
             v.co.z += 0.5
         ob.data.materials.append(mat.copy())
         ob.parent = root
-        ob.location = e - fw * 0.01
+        ob.location = e + way * 0.01
         ob.rotation_mode = "QUATERNION"
-        ob.rotation_quaternion = (-fw).to_track_quat("Z", "Y")
+        ob.rotation_quaternion = way.to_track_quat("Z", "Y")
         if hasattr(ob, "visible_shadow"):
             ob.visible_shadow = False
         nt = ob.data.materials[0].node_tree
         animate(nt, 'nodes["lmu_flame_k"].inputs[1].default_value', [list(strength)], frames, "CONSTANT")
         animate(ob, "scale", [list(np.maximum(0.3, length * 4)), list(np.maximum(0.3, length * 4)), list(length)], frames, "CONSTANT")
         animate(ob, "hide_render", [list((strength <= 0).astype(float))], frames, "CONSTANT")
-    print(f"exhaust pops: car {car.get('id')} {len(ev)} pops at {len(ends[:2])} pipe(s)", flush=True)
+    print(f"exhaust pops: car {car.get('id')} {len(ev)} pops at {len(pipes or ends[:2])} pipe(s)", flush=True)
     return len(ev)
 
 
@@ -7536,9 +7596,14 @@ def build(shot):
                 apply_dash(copied, car, shot["out_dir"], n)
             bake_car_lights(copied, light_series(car, n, shot["fps"]), frames)
             copied = [o for o in cars_coll.objects if o.parent and descends(o, root)]     # cockpit lamps were removed
+            pipes = []
+            try:
+                pipes = game_backfire(copied, root)
+            except Exception as e:  # noqa: BLE001
+                print(f"game backfire failed: {e}", flush=True)
             try:
                 brake_disc_glow(copied, car, n, shot["fps"], frames)
-                exhaust_flames(scene, copied, root, car, locs, n, shot["fps"], frames)
+                exhaust_flames(scene, copied, root, car, locs, n, shot["fps"], frames, pipes)
                 cam_near = shot.get("camera") or []
                 if cam_near and min((Vector(cv(cam_near[i][0:3])) - locs[i]).length
                                     for i in range(0, min(len(locs), len(cam_near)), 5)) < 60.0:
@@ -9282,6 +9347,11 @@ def main():
                 say("STAGE", "quick preview")
                 previewing[0] = True
                 bpy.ops.render.render(write_still=True)
+                if DAYLIGHT > 0.5:
+                    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                    import meter
+                    if meter.tame(scene, []):
+                        bpy.data.images["Render Result"].save_render(scene.render.filepath, scene=scene)
                 previewing[0] = False
                 scene.render.resolution_percentage, scene.cycles.samples = pct, smp
                 say("STAGE", "rendering")
@@ -9325,6 +9395,16 @@ def main():
             print(f"camera cuts after frames {held}: no blur across them", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"camera cuts failed: {e}", flush=True)
+    if DAYLIGHT > 0.5:
+        try:
+            import meter
+            previewing[0] = True
+            m = shot["frame_count"]
+            meter.tame(scene, sorted({max(1, m // 6), max(1, m // 2), max(1, m * 5 // 6)}))
+        except Exception as e:  # noqa: BLE001
+            print(f"metering failed: {e}", flush=True)
+        finally:
+            previewing[0] = False
     render_safely(animation=True)
 
     # the frames are done: let go of the scene (GBs of geometry and textures)

@@ -12,6 +12,16 @@ use std::collections::HashMap;
 
 use crate::track::{rot_to_bevy, to_bevy};
 
+/// The game shows its backfire mesh (the Camaro has one) only for the moment of a pop; here it stood beside the car
+/// as a grey block.
+pub fn hide_backfire(mut new: Query<(&Name, &mut Visibility), Added<Name>>) {
+    for (name, mut vis) in &mut new {
+        if name.as_str().to_ascii_lowercase().contains("backfire") {
+            *vis = Visibility::Hidden;
+        }
+    }
+}
+
 /// Marks a car drawn with a real model (rig gets set up once the scene spawns).
 #[derive(Component)]
 pub struct HasModel;

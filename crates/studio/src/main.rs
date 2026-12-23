@@ -254,6 +254,7 @@ fn main() {
         .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
         .add_systems(Update, hands::animate_hands.after(animate_parts))
         .add_systems(Update, head::animate_heads.after(animate_parts))
+        .add_systems(Update, anim::hide_backfire)
         .add_systems(Startup, mirrors::setup_mirrors)
         .add_systems(PostUpdate, mirrors::update_mirrors.before(bevy::transform::TransformSystem::TransformPropagate))
         .add_systems(PostUpdate, moves_view.after(bevy::transform::TransformSystem::TransformPropagate).before(phone_shake_view))
