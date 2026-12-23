@@ -960,6 +960,38 @@ def bangs(mix, hits):
     return mix + add
 
 
+def camera_cuts(cam):
+    """Frames where the camera jumps to another place (a cut, not a fast move)."""
+    d = np.linalg.norm(np.diff(cam, axis=0), axis=1)
+    out = []
+    for i in np.flatnonzero(d > 6.0):
+        near = [d[j] for j in (i - 2, i - 1, i + 1, i + 2) if 0 <= j < len(d) and d[j] <= 6.0]
+        if not near or d[i] > 2.5 * max(near):
+            out.append(int(i) + 1)
+    return out
+
+
+def cut_interp(ts, tf, v, cuts):
+    """np.interp, but at a camera cut the value steps instead of sliding over one frame. Sliding made the
+    microphone "fly" to the next spot in 33 ms: a shriek from the Doppler shift at every cut."""
+    if not cuts:
+        return np.interp(ts, tf, v)
+    out = np.empty(len(ts))
+    ed = [0] + list(cuts) + [len(tf)]
+    for a, b in zip(ed, ed[1:]):
+        i0 = 0 if a == 0 else int(np.searchsorted(ts, tf[a]))
+        i1 = len(ts) if b == len(tf) else int(np.searchsorted(ts, tf[b]))
+        if b - a < 2:
+            out[i0:i1] = v[a]
+            continue
+        x = np.interp(ts[i0:i1], tf[a:b], v[a:b])
+        if b < len(tf):                                     # carry on at the same rate up to the cut
+            late = ts[i0:i1] > tf[b - 1]
+            x[late] = v[b - 1] + (v[b - 1] - v[b - 2]) / (tf[b - 1] - tf[b - 2]) * (ts[i0:i1][late] - tf[b - 1])
+        out[i0:i1] = x
+    return out
+
+
 HITS = []          # (sample, strength) of the last chassis_hits call, for chassis_rattle
 
 
@@ -1209,6 +1241,9 @@ def main():
         np.mean([f is not None and math.dist(f[:3], c_[:3]) < 3.0 for f, c_ in list(zip(c["frames"], shot["camera"]))[::15]]) > 0.5
         for c in shot["cars"]))
     my_mic = my_rpm = None
+    cuts = camera_cuts(cam)
+    if cuts:
+        print(f"  camera cuts at {', '.join(f'{tf[c]:.1f}' for c in cuts)} s")
     for car in shot["cars"]:
         if os.environ.get("LMU_SOLO_CAR") and str(car.get("id")) != os.environ["LMU_SOLO_CAR"]:
             continue                                   # debugging: one car only
@@ -1291,7 +1326,7 @@ def main():
             acc = np.gradient(spd_f) * fps
             thr_f = np.clip((acc + 1.0) / 4.0, 0, 1)
         # Doppler: emitted time = receive time - distance / c
-        d_s = np.interp(ts, tf, dist)
+        d_s = cut_interp(ts, tf, dist, cuts)
         t_emit = np.clip(ts - d_s / SPEED_OF_SOUND, 0, tf[-1])
         rpm = np.interp(t_emit, tf, rpm_f)
         # the replay's throttle is coarse (steps of ~1/3) and flickers frame to
@@ -1512,7 +1547,7 @@ def main():
         # Everything the car makes (engine, tyres, squeal, kerbs) goes through it.
         from scipy.signal import butter as _bt, sosfilt as _sf
         _ad = float(os.environ.get("LMU_AIR_DAMP", "1.0"))
-        d_s = np.interp(ts, tf, np.where(present, dist, 1e4))
+        d_s = cut_interp(ts, tf, np.where(present, dist, 1e4), cuts)
         lo_b = _sf(_bt(2, 1200, "low", fs=SR, output="sos"), mono).astype(np.float32)
         rest = mono - lo_b
         mid_b = _sf(_bt(2, 3500, "low", fs=SR, output="sos"), rest).astype(np.float32)
@@ -1551,7 +1586,7 @@ def main():
             horiz = np.sqrt(np.maximum(dist ** 2 - hv ** 2, 0.0))
             d_dir = np.sqrt(horiz ** 2 + (hr - hs) ** 2)
             d_ref = np.sqrt(horiz ** 2 + (hr + hs) ** 2)
-            extra = np.interp(ts, tf, np.where(present, d_ref - d_dir, 0.0))
+            extra = cut_interp(ts, tf, np.where(present, d_ref - d_dir, 0.0), cuts)
             te = np.clip(t_emit - extra / SPEED_OF_SOUND, 0, tf[-1]) * SR
             j0 = np.clip(te.astype(np.int64), 0, n - 2)
             fj = (te - j0).astype(np.float32)
@@ -1563,9 +1598,9 @@ def main():
         _dist = dist
         if os.environ.get("LMU_AUDIO_FOCUS") == str(car.get("id")):
             _dist = np.minimum(dist, float(os.environ.get("LMU_AUDIO_FOCUS_M", "40")))
-        gain = np.interp(ts, tf, np.where(present, 1.0 / np.maximum(_dist, 4.0) * 4.0, 0.0)).astype(np.float32)
+        gain = np.maximum(cut_interp(ts, tf, np.where(present, 1.0 / np.maximum(_dist, 4.0) * 4.0, 0.0), cuts), 0).astype(np.float32)
         side = np.einsum("ij,ij->i", (pos - cam) / np.maximum(dist, 1e-3)[:, None], right)
-        pan = np.interp(ts, tf, np.clip(side, -1, 1))
+        pan = np.clip(cut_interp(ts, tf, np.clip(side, -1, 1), cuts), -1, 1)
         if _forced:
             pan[:] = 0.0
         if side_l is not None:
@@ -1611,7 +1646,7 @@ def main():
                     if gk_f.max() < 1e-3:
                         continue
                     Lk = np.linalg.norm(pos - Pk, axis=1) + np.linalg.norm(cam - Pk, axis=1)
-                    Lk_s = np.interp(ts, tf, np.where(present, Lk, 1e4))
+                    Lk_s = cut_interp(ts, tf, np.where(present, Lk, 1e4), cuts)
                     gk = np.interp(ts, tA, gk_f) * echo_k * 4.0 / np.maximum(Lk_s, 4.0)
                     te = np.clip(ts - Lk_s / SPEED_OF_SOUND, 0, tf[-1]) * SR
                     j0 = np.clip(te.astype(np.int64), 0, n - 2)
@@ -1666,6 +1701,15 @@ def main():
     if PROFILE != "phone" and not onboard:
         mix = mic_profile(mix, PROFILE)
         print(f"  {PROFILE} microphone")
+    if cuts and not cockpit_bank:
+        g = np.ones(len(mix), dtype=np.float32)
+        w_ = int(0.012 * SR)
+        ramp = np.r_[np.linspace(1, 0, w_), np.linspace(0, 1, w_)] ** 0.7
+        for c in cuts:
+            k = int(tf[c] * SR) - w_
+            if 0 <= k and k + 2 * w_ <= len(g):
+                g[k:k + 2 * w_] = np.minimum(g[k:k + 2 * w_], ramp)
+        mix = mix * g[:, None]
     # loudness: scale by a near-peak level (not the single loudest sample: one
     # kerb hit or crash used to pull the whole video ~8 dB down) and round off
     # the few peaks above it with a soft limiter
