@@ -5738,7 +5738,7 @@ def alcantara(objs, out_dir):
             tint = N("ShaderNodeMixRGB")
             tint.blend_type = "MULTIPLY"
             tint.inputs[0].default_value = 1.0
-            tint.inputs[1].default_value = (0.13, 0.122, 0.126, 1.0)
+            tint.inputs[1].default_value = (0.06, 0.056, 0.058, 1.0)
             L(nap[0], tint.inputs[2])
             L(tint.outputs[0], dark.inputs[2])
             L(wear.outputs[0], dark.inputs[1])
@@ -5756,7 +5756,7 @@ def alcantara(objs, out_dir):
                 bs.inputs["Specular IOR Level"].default_value = 0.0
             if "Sheen Weight" in bs.inputs:                   # the soft light short fibres catch: nearly all you see of black cloth
                 k_ = N("ShaderNodeMath")
-                k_.operation, k_.inputs[1].default_value = "MULTIPLY", 0.024
+                k_.operation, k_.inputs[1].default_value = "MULTIPLY", 0.011
                 L(nap[0], k_.inputs[0])
                 L(k_.outputs[0], bs.inputs["Sheen Weight"])
                 bs.inputs["Sheen Roughness"].default_value = 0.6
