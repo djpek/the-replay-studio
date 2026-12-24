@@ -5634,7 +5634,35 @@ def side_panels(objs, panel, n, frames):
 _PLAIN_ALC = re.compile(r"^(720|C8GT3|ARM_V_GT3|bmwm4gt3)_Alc_alb", re.I)
 
 
-def alcantara(objs):
+def alcantara_picture(out):
+    """The marks on the cloth, new for every render. The seed stays with the render: going on after a stop, or once more
+    with less memory, it's the same dash. LMU_ALCANTARA_SEED=number picks one."""
+    import random
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import alcantara_marks
+    import OpenImageIO as oiio
+    note, pic = os.path.join(out, "alcantara_seed.txt"), os.path.join(out, "alcantara_marks.png")
+    seed = os.environ.get("LMU_ALCANTARA_SEED")
+    if seed is None and os.path.exists(note):
+        seed = open(note).read()
+    try:
+        seed = int(seed)
+    except (TypeError, ValueError):
+        seed = random.SystemRandom().randrange(1, 10 ** 6)
+    a = alcantara_marks.marks(seed)
+    b = oiio.ImageBuf(oiio.ImageSpec(a.shape[1], a.shape[0], 1, oiio.UINT8))
+    b.set_pixels(oiio.ROI(), a[..., None].copy())
+    if not b.write(pic):
+        raise OSError(b.geterror())
+    open(note, "w").write(str(seed))
+    print(f"alcantara marks: seed {seed}", flush=True)
+    return pic, seed
+
+
+_ALC = {}
+
+
+def alcantara(objs, out_dir):
     """The dash top of the McLaren, Corvette, Vantage, BMW: the game puts one smooth, scratched picture over the whole of it,
     a metre wide, which from the driver's eye is a blurred grey sheet. The same studio's Ferrari 296 has a real close-up of
     the cloth: that, at its true size (a 25 cm piece, repeated), with the old picture's wear left faintly on top."""
@@ -5670,12 +5698,16 @@ def alcantara(objs):
             # whatever ran against the cloth has laid its nap: fingers, a wiping cloth, a cable, the last one over the ones
             # before (tools/alcantara_marks.py draws them). Between them it lies even, with only the grain of the fibres
             hands = N("ShaderNodeTexImage")
-            hands.image = bpy.data.images.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "alcantara_marks.png"), check_existing=True)
+            if out_dir not in _ALC:
+                _ALC[out_dir] = alcantara_picture(out_dir)
+            hands.image = bpy.data.images.load(_ALC[out_dir][0], check_existing=True)
+            turn = __import__("random").Random(f"{_ALC[out_dir][1]} {m.name}")    # another piece of it on each kind of car
             hands.image.colorspace_settings.name = "Non-Color"
             hands.projection, hands.projection_blend = "BOX", 0.15
             place = N("ShaderNodeMapping")
             place.inputs["Scale"].default_value = (1.15, 1.15, 1.15)      # its 1.2 m a little smaller: a dash is no table
-            place.inputs["Location"].default_value = (0.37, 0.21, 0.13)
+            place.inputs["Location"].default_value = (turn.random(), turn.random(), turn.random())
+            place.inputs["Rotation"].default_value = (0.0, 0.0, turn.uniform(-0.35, 0.35))
             place.name = "lmu_hands"
             L(tc.outputs["Object"], place.inputs["Vector"])
             L(place.outputs[0], hands.inputs["Vector"])
@@ -7984,7 +8016,7 @@ def build(shot):
             solid_rims(copied)
             try:
                 standin_materials(copied)
-                alcantara(copied)
+                alcantara(copied, shot["out_dir"])
                 button_glow(copied)
                 led_glow(copied)
                 smooth_glass(copied)
