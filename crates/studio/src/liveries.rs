@@ -359,7 +359,7 @@ pub fn liveries_ui(
                             ui.label(format!("#{} {}", d.number, d.name));
                             let car = lmu.vehicles.get(&d.vehicle.to_uppercase()).map(|v| v.car.clone());
                             ui.label(egui::RichText::new(car.clone().unwrap_or(d.vehicle.clone())).weak());
-                            let cur = liv.assign.get(&d.name).cloned().unwrap_or_default();
+                            let cur = lmu.picked_livery(&liv.assign, &d.vehicle, &d.name).cloned().unwrap_or_default();
                             let shown = lmu.livery_key(&d.vehicle, &d.name, &d.vehicle_uid);
                             let mut pick = cur.clone();
                             egui::ComboBox::from_id_salt(("liv", d.id))
@@ -392,10 +392,17 @@ pub fn liveries_ui(
                                     }
                                 }).response.on_hover_text("Which livery this driver's car wears in the viewport and renders (Automatic = the one from the replay)");
                             if pick != cur {
+                                if liv.assign.get(&d.name) == Some(&cur) {
+                                    liv.assign.remove(&d.name); // saved the old way
+                                }
+                                let id = match &car {
+                                    Some(c) => format!("{}|{c}", d.name),
+                                    None => d.name.clone(),
+                                };
                                 if pick.is_empty() {
-                                    liv.assign.remove(&d.name);
+                                    liv.assign.remove(&id);
                                 } else {
-                                    liv.assign.insert(d.name.clone(), pick);
+                                    liv.assign.insert(id, pick);
                                 }
                                 changed = true;
                             }

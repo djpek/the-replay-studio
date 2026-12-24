@@ -873,6 +873,34 @@ impl LmuAssets {
             .filter(|v| models_dir().join(Self::car_lite(v)).exists())
     }
 
+    /// Which car model a livery key was painted for.
+    fn livery_car(&self, key: &str) -> Option<String> {
+        let veh = match key.strip_prefix("CUSTOM_") {
+            Some(uid) => {
+                let t = std::fs::read_to_string(models_dir().join(format!("lmu/custom/{uid}/meta.json"))).ok()?;
+                let m: serde_json::Value = serde_json::from_str(&t).ok()?;
+                m["veh"].as_str()?.to_uppercase()
+            }
+            None => key.to_uppercase(),
+        };
+        self.vehicles.get(&veh).map(|v| v.car.clone())
+    }
+
+    /// The livery picked for this driver in this car. Picks are saved as "driver|car"; older ones have the driver
+    /// alone and only count for the car they were painted for (a Camaro's paint ended up on a McLaren).
+    pub fn picked_livery<'a>(
+        &self,
+        picks: &'a std::collections::HashMap<String, String>,
+        vehicle: &str,
+        driver: &str,
+    ) -> Option<&'a String> {
+        let car = &self.vehicles.get(&vehicle.to_uppercase())?.car;
+        picks
+            .get(&format!("{driver}|{car}"))
+            .or_else(|| picks.get(driver).filter(|k| self.livery_car(k).as_ref() == Some(car)))
+            .filter(|k| !k.is_empty())
+    }
+
     /// Livery to show for a replay vehicle. Player-livery cars (397_..) have
     /// no paint in the game files: give them one of the same car's team
     /// liveries, picked by driver name (stable, and varied across the grid).
@@ -880,7 +908,7 @@ impl LmuAssets {
     /// paint (extracted from the game's livery cache, keyed by the replay's
     /// livery id).
     pub fn livery_key(&self, vehicle: &str, driver: &str, uid: &str) -> String {
-        if let Some(k) = self.custom_assign.get(driver).filter(|k| !k.is_empty()) {
+        if let Some(k) = self.picked_livery(&self.custom_assign, vehicle, driver) {
             if models_dir().join(format!("lmu/liveries/{k}/livery.json")).exists() {
                 return k.clone();
             }
