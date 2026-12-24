@@ -738,6 +738,8 @@ pub struct LmuAssets {
     pub cams: std::collections::HashMap<String, cams::CarCams>,
     /// car model -> lowest tyre point below the model origin (models/lmu/wheel_bottom.json)
     pub wheel_bottom: std::collections::HashMap<String, f32>,
+    /// car model -> how it stands on its springs and steers (models/lmu/susp.json)
+    pub susp: std::collections::HashMap<String, anim::Susp>,
     /// driver name -> livery key picked in the Liveries window (models/lmu/custom/assign.json)
     pub custom_assign: std::collections::HashMap<String, String>,
     /// the player's in-game cockpit FOV and seat position
@@ -822,6 +824,10 @@ impl LmuAssets {
                     vehicles: i.vehicles,
                     scenes: default(),
                     ride,
+                    susp: std::fs::read_to_string(models_dir().join("lmu/susp.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok())
+                        .unwrap_or_default(),
                     wheel_bottom: std::fs::read_to_string(models_dir().join("lmu/wheel_bottom.json"))
                         .ok()
                         .and_then(|t| serde_json::from_str(&t).ok())
@@ -930,6 +936,10 @@ impl LmuAssets {
         // Tyres modelled more than ~3 cm below the origin (static squash)
         // sank into the road: lift those cars by the difference.
         let ride = self.ride.get(&v.car).copied().unwrap_or(0.35);
+        if let Some(road) = self.susp.get(&v.car).and_then(|s| s.road()) {
+            // (the tyres' lowest points while driving go on the road)
+            return Transform::from_xyz(0.0, -ride - road, 0.0);
+        }
         let lift = self.wheel_bottom.get(&v.car).map_or(0.0, |b| (-(b + 0.03)).clamp(0.0, 0.12));
         Transform::from_xyz(0.0, -ride + lift, 0.0)
     }
@@ -1727,6 +1737,7 @@ fn spawn_cars(
             .vehicle(vehicle)
             .cloned()
             .map(|v| (lmu.scene(assets, &v), lmu.model_tf(&v)));
+        let susp = lmu.vehicle(vehicle).and_then(|v| lmu.susp.get(&v.car)).copied().unwrap_or_default();
         let driver_name = replay.driver(*id).map(|d| d.name.as_str()).unwrap_or("");
         let uid = replay.driver(*id).map(|d| d.vehicle_uid.as_str()).unwrap_or("");
         let mut livery = game
@@ -1754,6 +1765,7 @@ fn spawn_cars(
                     CarVis(*id),
                     SceneEntity,
                     anim::HasModel,
+                    susp,
                 ))
                 .with_children(|p| {
                     p.spawn((SceneRoot(scene), model_tf));

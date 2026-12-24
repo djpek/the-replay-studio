@@ -47,9 +47,21 @@ pub struct Sample {
     pub rpm: f32,
     /// Throttle 0..1 (payload byte 5, 0..250).
     pub throttle: f32,
-    /// Brake 0..1 (payload byte 36, 0..~200).
+    /// Brake pedal 0..1 (payload byte 36, lower six bits).
     pub brake: f32,
+    /// How far each wheel is pushed up into the body, in 1/2048 m (left front, right front, left rear, right rear;
+    /// + = squeezed in). Zero is somewhere above where the wheel stands: a parked car has about -20 to -80.
+    pub susp: [i16; 4],
+    /// How fast each wheel turns, in 1/16 rad/s (0 = locked).
+    pub wheel: [i16; 4],
+    /// The steering wheel, -1..1 of its lock, + = right. 18 bits, with every kick of the force feedback in it.
+    pub steer: f32,
+    /// Driver aids at work (payload byte 36, top two bits): 1 = ABS, 2 = traction control cutting the engine.
+    pub aids: u8,
 }
+
+/// One `susp` step in metres.
+pub const SUSP_M: f32 = 1.0 / 2048.0;
 
 impl Sample {
     pub fn in_pit_lane(&self) -> bool {
@@ -107,6 +119,11 @@ impl CarTrack {
         out.rpm = a.rpm + (b.rpm - a.rpm) * f;
         out.throttle = a.throttle + (b.throttle - a.throttle) * f;
         out.brake = a.brake + (b.brake - a.brake) * f;
+        out.steer = a.steer + (b.steer - a.steer) * f;
+        for k in 0..4 {
+            out.susp[k] = (a.susp[k] as f32 + (b.susp[k] as f32 - a.susp[k] as f32) * f).round() as i16;
+            out.wheel[k] = (a.wheel[k] as f32 + (b.wheel[k] as f32 - a.wheel[k] as f32) * f).round() as i16;
+        }
         out.t = t;
         Some(out)
     }
@@ -551,7 +568,17 @@ fn parse_frame(r: &mut Reader, t: f32, n: u16, tab: &mut Tables) -> Result<(), V
                         if raw > 1000.0 { raw / 2.89 } else { 0.0 }
                     },
                     throttle: (payload[5] as f32 / 250.0).min(1.0),
-                    brake: (payload[36] as f32 / 192.0).min(1.0),
+                    // the lower six bits; bit 6 is set through hard braking (ABS), bit 7 in 20-100 ms bursts while the
+                    // throttle is cut without a gear change (traction control)
+                    aids: payload[36] >> 6,
+                    brake: (payload[36] & 63) as f32 / 63.0,
+                    // 18 bits over bytes 3, 4 and the lowest two of 5 (throttle has the other six)
+                    steer: ((payload[3] as i32 | (payload[4] as i32) << 8 | (payload[5] as i32 & 3) << 16) - 131072) as f32 / 131072.0,
+                    // one u32 a wheel at 16, 20, 24, 28: 18 bits of turning speed (less 8192), 14 bits of travel, both signed
+                    susp: std::array::from_fn(|k| (u(16 + 4 * k) as i32 >> 18) as i16),
+                    wheel: std::array::from_fn(|k| {
+                        ((((u(16 + 4 * k) << 14) as i32) >> 14) + 8192).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                    }),
                 });
         }
     }

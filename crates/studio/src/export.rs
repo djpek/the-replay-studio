@@ -482,8 +482,14 @@ struct ShotCar {
     nodes: Vec<String>,
     sharp_rims: Vec<String>,
     blur_rims: Vec<String>,
-    /// Per frame: braking 0..1 (from deceleration), for brake lights / disc glow.
+    /// Per frame: the brake pedal 0..1, for brake lights / disc glow.
     brake: Vec<f32>,
+    /// Per frame, left front, right front, left rear, right rear: how far each wheel sits above its modelled place (m) ...
+    wheel_up: Vec<[f32; 4]>,
+    /// ... and how fast it turns (rad/s)
+    wheel_speed: Vec<[f32; 4]>,
+    /// Bursts of the driver aids: [seconds into the shot, seconds long, 1 = ABS / 2 = traction control]
+    aids: Vec<[f32; 3]>,
     /// Per frame: [rpm (0 = unknown), throttle 0..1, speed m/s] for engine audio.
     engine: Vec<[f32; 3]>,
     /// Per frame: null when the car isn't on track, else
@@ -714,6 +720,11 @@ pub fn export_and_render(
         if input.path.keys.len() < 2 || t1 - t0 < 0.05 {
             return Err("add at least two keyframes at different times".into());
         }
+        // LMU_EXPORT_SPAN="260.3,267": only this part of the video (replay seconds)
+        let span: Vec<f32> = std::env::var("LMU_EXPORT_SPAN")
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        let (t0, t1) = if span.len() == 2 && span[1] > span[0] { (span[0], span[1]) } else { (t0, t1) };
         let n = ((t1 - t0) * settings.fps as f32).ceil() as usize + 1;
         let times: Vec<f32> = (0..n)
             .map(|i| t0 + i as f32 / settings.fps as f32)
@@ -769,6 +780,9 @@ pub fn export_and_render(
         let brake: Vec<f32> = times
             .iter()
             .map(|&t| {
+                if car.state_at(t).is_some_and(|s| s.wheel != [0; 4]) {
+                    return car.state_at(t).map_or(0.0, |s| s.brake);
+                }
                 let sp = |t: f32| {
                     let (a, b) = (car.state_at(t - 0.05), car.state_at(t + 0.05));
                     match (a, b) {
@@ -824,6 +838,34 @@ pub fn export_and_render(
                 .unwrap_or_default(),
             blur_rims: rig.map(|r| r.blur_names.clone()).unwrap_or_default(),
             brake,
+            wheel_up: match rig {
+                Some(r) => times.iter().map(|&t| car.state_at(t).map_or([0.0; 4], |s| crate::anim::wheels_up(&r.susp, &s))).collect(),
+                None => Vec::new(),
+            },
+            aids: {
+                let (t0, t1) = (times[0], times[n - 1]);
+                let s = &car.samples;
+                let (a, b) = (s.partition_point(|x| x.t < t0), s.partition_point(|x| x.t <= t1));
+                let mut out: Vec<[f32; 3]> = Vec::new();
+                for kind in [1u8, 2] {
+                    let mut on: Option<f32> = None;
+                    for x in &s[a..b] {
+                        match (x.aids & kind != 0, on) {
+                            (true, None) => on = Some(x.t),
+                            (false, Some(from)) => {
+                                out.push([from - t0, x.t - from, kind as f32]);
+                                on = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(from) = on {
+                        out.push([from - t0, (t1 - from).max(0.02), kind as f32]);
+                    }
+                }
+                out
+            },
+            wheel_speed: times.iter().map(|&t| car.state_at(t).map_or([0.0; 4], |s| s.wheel.map(|w| w as f32 / 16.0))).collect(),
             engine,
             frames,
             history: match input.still {
@@ -886,7 +928,7 @@ pub fn export_and_render(
                     hub: w.car_pos.to_array(),
                     axis: w.axis.normalize_or(Vec3::Z).to_array(),
                     rim: 0.16,
-                    steer: times.iter().map(|&t| crate::anim::steer_wheel_angle(car, input.odo, t)).collect(),
+                    steer: times.iter().map(|&t| crate::anim::steer_wheel_angle(&r.susp, car, t)).collect(),
                 })
             }),
             head: if rig.is_some_and(|r| !r.helmet.is_empty()) {

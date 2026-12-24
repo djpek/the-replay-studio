@@ -193,6 +193,26 @@ def kinds(shot):
     return out
 
 
+def auto_exposure(files, k, fps):
+    """What a car's own camera does with its iris: into the shade it opens up, back in the sun it closes, always about half
+    a second late. Files of one ride -> gain per frame, from the middle of the picture."""
+    def look(f):
+        a = np.asarray(Image.open(f).convert("L").resize((64, 36), Image.BILINEAR), np.float32)[6:27, 8:56]
+        return float(np.exp(np.log(a.clip(4, 250)).mean()))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as ex:
+        L = np.log(np.array(list(ex.map(look, files))))
+    usual = np.median(L)
+    late, seen = np.empty(len(L)), L[:max(1, int(fps * 0.3))].mean()
+    for i, x in enumerate(L):
+        seen += (x - seen) * min(1.0, 1.0 / fps / (0.28 if x > seen else 0.5))     # closes faster than it opens
+        late[i] = seen
+    return np.exp(np.clip(-(late - usual) * k, -0.45, 0.45))
+
+
+_GAIN = {}
+
+
 def one(job):
     src, dst, kind, lines, day, i, size, car = job
     if kind is None and Image.open(src).size == size:
@@ -208,6 +228,8 @@ def one(job):
         a = np.asarray(Image.fromarray(a.astype(np.uint8)).resize(size, Image.LANCZOS), np.float32)
         a = a + 0.35 * (a - blur(a, 1.0))
     if kind == "car":
+        if i in _GAIN:
+            a = a * _GAIN[i]
         if car in _SHAKE:
             a = _SHAKE[car].warp(a, i - 1)
         Image.fromarray(small_sensor(cabin_camera(a, day), lines, i)).save(dst + ".small.png", compress_level=1)
@@ -230,6 +252,18 @@ def main():
         f = f"f_{i:05d}.png"
         if os.path.exists(os.path.join(src, f)):
             jobs.append((os.path.join(src, f), os.path.join(dst, f), kind, lines, day, i, size, int(ride[i - 1])))
+    iris = float(os.environ.get("LMU_IRIS", "0.45"))
+    rides_ = []
+    for j in jobs if iris > 0 else ():
+        if j[2] == "car":
+            if not rides_ or rides_[-1][-1][5] != j[5] - 1 or rides_[-1][-1][7] != j[7]:
+                rides_.append([])
+            rides_[-1].append(j)
+    for r in rides_:
+        if len(r) > fps:
+            g = auto_exposure([j[0] for j in r], iris, fps)
+            _GAIN.update({j[5]: float(x) for j, x in zip(r, g)})
+            print(f"camera iris: {g.min():.2f} to {g.max():.2f}", flush=True)
     with ProcessPoolExecutor(max(2, min(8, (os.cpu_count() or 4) // 2))) as ex:
         list(ex.map(one, jobs, chunksize=4))
         # each stretch in a car goes over the link in one piece

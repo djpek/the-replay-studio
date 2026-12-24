@@ -26,6 +26,59 @@ pub fn hide_backfire(mut new: Query<(&Name, &mut Visibility), Added<Name>>) {
 #[derive(Component)]
 pub struct HasModel;
 
+/// How a car model stands on its springs and steers (models/lmu/susp.json, tools/susp_table.py).
+#[derive(Component, Clone, Copy, Debug, serde::Deserialize)]
+#[serde(default)]
+pub struct Susp {
+    /// the replay's travel numbers of a car standing still, front and rear
+    pub still: [f32; 2],
+    /// ... and at a typical moment of a lap
+    pub run: [f32; 2],
+    /// metres the model's wheels move up to stand at the car's ride height
+    pub rest: [f32; 2],
+    /// the modelled tyres' lowest points
+    pub bottom: Option<[f32; 2]>,
+    /// half the steering wheel's range and the front wheels' angle there, degrees
+    pub lock: [f32; 2],
+}
+
+impl Default for Susp {
+    fn default() -> Self {
+        Self { still: [-38.0, -66.0], run: [-24.0, -40.0], rest: [0.0; 2], bottom: None, lock: [250.0, 17.5] }
+    }
+}
+
+impl Susp {
+    /// How far a wheel sits above where it was modelled (metres), for the replay's travel number.
+    pub fn wheel_up(&self, front: bool, travel: f32) -> f32 {
+        let k = if front { 0 } else { 1 };
+        let run = self.rest[k] + (self.run[k] - self.still[k]) * vcr::SUSP_M;
+        let d = (travel - self.run[k]) * vcr::SUSP_M;
+        // the game lets a hard hit push the wheel through the arch: from 2 cm on it gives less and less
+        let d = if d > 0.0 { 0.024 * (d / 0.024).tanh() } else { d.max(-0.10) };
+        run + d
+    }
+
+    /// Typical height of the tyres' lowest points in the model while driving.
+    pub fn road(&self) -> Option<f32> {
+        let b = self.bottom?;
+        Some((0..2).map(|k| b[k] + self.wheel_up(k == 0, self.run[k])).sum::<f32>() / 2.0)
+    }
+}
+
+/// Which of the replay's four wheels a place in the car belongs to (left = +X, nose = +Z).
+pub fn corner(p: Vec3) -> usize {
+    (if p.z > 0.0 { 0 } else { 2 }) + (if p.x > 0.0 { 0 } else { 1 })
+}
+
+/// Height of each wheel over its modelled place (left front, right front, left rear, right rear; metres).
+pub fn wheels_up(susp: &Susp, s: &vcr::Sample) -> [f32; 4] {
+    if s.susp == [0; 4] {
+        return std::array::from_fn(|k| susp.wheel_up(k < 2, susp.run[k / 2])); // no data
+    }
+    std::array::from_fn(|k| susp.wheel_up(k < 2, s.susp[k] as f32))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Part {
     /// Rolls and (front only) steers.
@@ -54,29 +107,6 @@ pub struct RigNode {
     pub axis: Vec3,
     /// Rotation centre in car space (for suspension travel).
     pub car_pos: Vec3,
-}
-
-/// Quick body movement on the springs: the replay attitude minus its
-/// average over the surrounding ~0.6 s (slow changes are the road's slope
-/// and camber, which the wheels follow too).
-pub fn body_bounce(car: &vcr::CarTrack, t: f32) -> Quat {
-    let Some(s) = car.state_at(t) else { return Quat::IDENTITY };
-    let (mut p, mut r, mut n) = (0.0, 0.0, 0.0);
-    for i in -6..=6 {
-        if let Some(x) = car.state_at(t + i as f32 * 0.05) {
-            let w = 1.0 - (i as f32).abs() / 7.0;
-            p += x.rot[0] * w;
-            r += x.rot[2] * w;
-            n += w;
-        }
-    }
-    if n == 0.0 {
-        return Quat::IDENTITY;
-    }
-    let dp = (s.rot[0] - p / n).clamp(-0.05, 0.05);
-    let dr = (s.rot[2] - r / n).clamp(-0.05, 0.05);
-    // same axes as rot_to_bevy: pitch about -X, roll about Z
-    Quat::from_rotation_x(-dp) * Quat::from_rotation_z(dr)
 }
 
 /// Direction of least spread of a set of points (a wheel's axle).
@@ -109,6 +139,8 @@ fn thin_axis(pts: &[Vec3], prefer: Vec3) -> Option<Vec3> {
 
 #[derive(Component, Default)]
 pub struct Rig {
+    /// how this car model stands and steers
+    pub susp: Susp,
     pub nodes: Vec<RigNode>,
     pub sharp_rims: Vec<Entity>,
     pub blur_rims: Vec<Entity>,
@@ -124,21 +156,17 @@ pub struct Rig {
     pub driver_names: Vec<String>,
 }
 
-/// Steering-wheel angle (radians about its column) at time `t`, from the
-/// car's turn rate, the same as the steering wheel part uses.
-pub fn steer_wheel_angle(car: &vcr::CarTrack, odo: &Odometers, t: f32) -> f32 {
-    let (v, yaw_rate) = motion(car, odo, t);
-    let steer = if v.abs() > 2.0 {
-        (WHEELBASE * yaw_rate / v).atan().clamp(-0.45, 0.45)
-    } else {
-        0.0
-    };
-    -steer * STEER_RATIO
+/// Steering-wheel angle (radians about its column) at time `t`: the driver's own, out of the replay.
+pub fn steer_wheel_angle(susp: &Susp, car: &vcr::CarTrack, t: f32) -> f32 {
+    car.state_at(t).map_or(0.0, |s| s.steer * susp.lock[0].to_radians())
 }
 
 /// Distance driven by each car at each sample (metres), for wheel rotation.
 #[derive(Default)]
-pub struct Odometers(pub HashMap<u8, Vec<f32>>);
+pub struct Odometers(pub HashMap<u8, Vec<f32>>, HashMap<u8, Vec<[u16; 4]>>);
+
+/// One turn in the wheel phases below.
+const PHASE: f64 = 65536.0;
 
 impl Odometers {
     pub fn build(replay: &vcr::Replay) -> Self {
@@ -155,9 +183,44 @@ impl Odometers {
                 }
                 odo.push(d);
             }
-            (**id, odo)
+            // how far round each wheel has turned, from the replay's own wheel speeds
+            let mut turned = Vec::with_capacity(car.samples.len());
+            let mut a = [0f64; 4];
+            for (i, s) in car.samples.iter().enumerate() {
+                if i > 0 {
+                    let p = &car.samples[i - 1];
+                    let dt = (s.t - p.t).clamp(0.0, 1.0) as f64;
+                    for k in 0..4 {
+                        a[k] += (p.wheel[k] as f64 + s.wheel[k] as f64) / 32.0 * dt / std::f64::consts::TAU;
+                        a[k] = a[k].rem_euclid(1.0);
+                    }
+                }
+                turned.push(a.map(|x| (x * PHASE) as u16));
+            }
+            (**id, odo, turned)
         });
-        Self(odos.into_iter().collect())
+        let (mut m, mut w) = (HashMap::new(), HashMap::new());
+        for (id, odo, turned) in odos {
+            m.insert(id, odo);
+            w.insert(id, turned);
+        }
+        Self(m, w)
+    }
+
+    /// How far round each wheel stands (radians) at time `t`.
+    pub fn wheels(&self, car: &vcr::CarTrack, t: f32) -> [f32; 4] {
+        let s = &car.samples;
+        let Some(w) = self.1.get(&car.id).filter(|w| w.len() == s.len() && !w.is_empty()) else {
+            return [0.0; 4];
+        };
+        let i = s.partition_point(|x| x.t <= t).clamp(1, s.len()) - 1;
+        let dt = (t - s[i].t).clamp(0.0, 1.0);
+        let next = s.get(i + 1).unwrap_or(&s[i]);
+        let f = if next.t > s[i].t { dt / (next.t - s[i].t) } else { 0.0 };
+        std::array::from_fn(|k| {
+            let (a, b) = (s[i].wheel[k] as f32 / 16.0, next.wheel[k] as f32 / 16.0);
+            w[i][k] as f32 / PHASE as f32 * std::f32::consts::TAU + (a + (b - a) * f * 0.5) * dt
+        })
     }
 
     pub fn at(&self, car: &vcr::CarTrack, t: f32) -> f32 {
@@ -185,15 +248,12 @@ impl Odometers {
     }
 }
 
-const WHEEL_RADIUS: f32 = 0.36;
-const WHEELBASE: f32 = 3.1;
-const STEER_RATIO: f32 = 9.0;
 const BLUR_SPEED: f32 = 18.0; // m/s
 
 /// Find the named parts once a model's scene has spawned under a car.
 pub fn rig_models(
     mut commands: Commands,
-    cars: Query<(Entity, &Transform), (With<HasModel>, Without<Rig>)>,
+    cars: Query<(Entity, &Transform, Option<&Susp>), (With<HasModel>, Without<Rig>)>,
     children: Query<&Children>,
     names: Query<&Name>,
     transforms: Query<&Transform>,
@@ -203,7 +263,7 @@ pub fn rig_models(
     extras: Query<&bevy::gltf::GltfExtras>,
     mut waited: Local<HashMap<Entity, u32>>,
 ) {
-    for (car, car_tf) in &cars {
+    for (car, car_tf, susp) in &cars {
         // wait until every mesh of the car has loaded: rigging a half-loaded
         // car missed most wheel parts and the steering wheel
         let pending = children
@@ -216,7 +276,7 @@ pub fn rig_models(
         if pending && *w < 600 {
             continue;
         }
-        let mut rig = Rig::default();
+        let mut rig = Rig { susp: susp.copied().unwrap_or_default(), ..default() };
         // Pass 1: classify nodes by name. Sim-style exports use WHEEL_LF etc;
         // other exports use "Tyre LF", "3DWheel Front L", "Rim Part72" ...
         let mut cands: Vec<(Entity, String, Option<Part>, Option<bool>)> = Vec::new();
@@ -623,36 +683,31 @@ pub fn motion(car: &vcr::CarTrack, odo: &Odometers, t: f32) -> (f32, f32) {
 /// Local transform of every rig node at time `t`, plus whether the rims
 /// should show their motion-blurred version.
 pub fn pose(rig: &Rig, car: &vcr::CarTrack, odo: &Odometers, t: f32) -> (Vec<Transform>, bool) {
-    let (v, yaw_rate) = motion(car, odo, t);
-    let bounce = if std::env::var("LMU_NO_SUSPENSION").is_ok() { Quat::IDENTITY } else { body_bounce(car, t) };
-    let roll = odo.at(car, t) / WHEEL_RADIUS;
-    let steer = if v.abs() > 2.0 {
-        (WHEELBASE * yaw_rate / v).atan().clamp(-0.45, 0.45)
-    } else {
-        0.0
-    };
+    let (v, _) = motion(car, odo, t);
+    let (hand, up) = car.state_at(t).map_or((0.0, [0.0; 4]), |s| (s.steer, wheels_up(&rig.susp, &s)));
+    let turned = odo.wheels(car, t);
+    let steer = -hand * rig.susp.lock[1].to_radians(); // + = left
     let tfs = rig
         .nodes
         .iter()
         .map(|n| {
             // Rotation wanted in car space (nose +Z, left +X, up +Y).
+            let k = corner(n.car_pos);
+            let roll = turned[k];
             let car_rot = match n.part {
                 Part::Wheel { front: true } => {
                     Quat::from_rotation_y(steer) * Quat::from_axis_angle(n.axis, roll)
                 }
                 Part::Wheel { front: false } => Quat::from_axis_angle(n.axis, roll),
                 Part::Upright => Quat::from_rotation_y(steer),
-                Part::SteeringWheel => Quat::from_axis_angle(n.axis, -steer * STEER_RATIO),
+                Part::SteeringWheel => Quat::from_axis_angle(n.axis, hand * rig.susp.lock[0].to_radians()),
             };
             let local = n.rel.inverse() * car_rot * n.rel;
-            // Suspension: the body moves on its springs but the wheels stay on
-            // the road, so push each wheel back by how far the body's quick
-            // pitch / roll moved that corner (limited to the travel a car has).
+            // Suspension: every wheel's own travel, as the game recorded it.
             let mut lift = Vec3::ZERO;
-            if let Part::Wheel { .. } = n.part {
-                let moved = bounce * n.car_pos - n.car_pos;
+            if !matches!(n.part, Part::SteeringWheel) {
                 let parent = n.rel * n.base.rotation.inverse();
-                lift = parent.inverse() * Vec3::new(0.0, (-moved.y).clamp(-0.05, 0.05), 0.0);
+                lift = parent.inverse() * Vec3::new(0.0, up[k], 0.0);
             }
             let m = Mat4::from_translation(lift)
                 * n.base.compute_matrix()

@@ -61,7 +61,12 @@ def qrot(q, v):
 CONJ = np.array([1.0, -1, -1, -1])
 
 
-def true_wheel_spin(objs, speed, fps, frames, ranges):
+def wheel_side(x, y):
+    """0-3: left front, right front, left rear, right rear, for a place in the car (nose -y, left +x)"""
+    return (0 if y < 0 else 2) + (0 if x > 0 else 1)
+
+
+def true_wheel_spin(objs, speed, fps, frames, ranges, turn=None, root=None):
     """The replay has one wheel pose per frame. Above ~100 km/h a wheel turns more than half
     a turn in that time, and blending pose to pose goes the short way: backwards, and slowly,
     so wheels looked frozen. Adds poses in between that go the way the car is driving."""
@@ -82,8 +87,18 @@ def true_wheel_spin(objs, speed, fps, frames, ranges):
         side = np.where(d[:, 1] >= 0, 1.0, -1.0)
         s = 2 * half * side                                        # signed turn about +x, the short way
         dist = speed[:-1] / fps
+        if turn is not None:
+            # the replay's own wheel speeds: whole turns per frame are known, also of a locked or spinning wheel
+            at = np.array(o.matrix_world if root is None else parent_matrix(o, root) @ np.array(o.matrix_basis))[:3, 3]
+            if abs(at[0]) < 0.3:                                   # (its middle, for parts whose origin sits in the car's)
+                at = at + np.array(o.bound_box).mean(0)
+            w = turn[:, wheel_side(at[0], at[1])][:n - 1]
+            miss = lambda k: np.median(np.abs((k * w - s + math.pi) % (2 * math.pi) - math.pi))
+            real = w if miss(1) < miss(-1) else -w
         slow = (dist > 0.25) & (dist < 0.8)                        # slower than half a turn a frame: nothing to guess
-        if slow.sum() >= 10:
+        if turn is not None:
+            pass
+        elif slow.sum() >= 10:
             rate = np.median(s[slow] / dist[slow])
         else:
             # never slow in this clip: the turn per metre (1 / tyre radius, 0.30-0.37 m, either way round) that
@@ -97,9 +112,9 @@ def true_wheel_spin(objs, speed, fps, frames, ranges):
             if e.min() > 0.45:
                 continue
             rate = grid[int(e.argmin())]
-        if not 2.0 < abs(rate) < 4.5:                              # 1 / tyre radius
+        if turn is None and not 2.0 < abs(rate) < 4.5:             # 1 / tyre radius
             continue
-        true = s + 2 * math.pi * np.round((rate * dist - s) / (2 * math.pi))
+        true = s + 2 * math.pi * np.round(((real if turn is not None else rate * dist) - s) / (2 * math.pi))
         ax = d[:, 1:] / np.maximum(np.linalg.norm(d[:, 1:], axis=1, keepdims=True), 1e-9) * side[:, None]
         xs, qs = [], []
         for i in range(n):
@@ -481,11 +496,13 @@ def race_grime(root, objs, amount=1.0):
     return n
 
 
-def seat_car(root, objs, fit, road, frames, ranges, cam=None):
+def seat_car(root, objs, fit, road, frames, ranges, cam=None, wheel_up=None):
     """Car models whose wheels sit wrong in the body (the 720S fronts were 4 cm too high and cut
     through the arches): puts the body at its setup's ride height over the wheels, adds the camber,
     stands the tyres on the road and lets each wheel follow it. A camera bolted to the car goes along.
-    road(x, y, z) -> height of the road there."""
+    road(x, y, z) -> height of the road there.
+    wheel_up: per frame how far each wheel sits above where it was modelled, from the replay. The wheels already have
+    it, brake calipers and hubs that never moved get it here, and the car only gets set down on the road as a whole."""
     n = len(frames)
     rp, frp = channel(root, "location", n)
     rq, frq = channel(root, "rotation_quaternion", n)
@@ -498,7 +515,7 @@ def seat_car(root, objs, fit, road, frames, ranges, cam=None):
         k = side(o) if o.type == "MESH" else None
         if k:
             parts.setdefault(k, []).append(o)
-    hubs = {}
+    hubs, baked = {}, {}
     for k, os_ in parts.items():
         t = next((o for o in os_ if re.search(r"tire|tyre", o.name, re.I)), None)
         if not t:
@@ -513,17 +530,32 @@ def seat_car(root, objs, fit, road, frames, ranges, cam=None):
         thin = int(np.argmin(np.ptp(v, axis=0)))
         rad = np.hypot(*np.delete(v, thin, 1).T).max()
         hubs[k] = (loc @ pm[:3, :3].T + pm[:3, 3], float(rad))      # hub in car axes, per frame
+        # camber the model has already: the lean of the tyre's axle
+        q0, _ = channel(t, "rotation_quaternion", n)
+        tm = np.array(pm)[:3, :3] @ (np.array(Quaternion(q0[0]).to_matrix()) if q0 is not None else np.array(t.matrix_basis.to_3x3()))
+        ax = tm @ np.linalg.eigh(np.cov(v.T))[1][:, 0]
+        ax *= math.copysign(1.0, ax[0])
+        baked[k] = math.asin(max(-1, min(1, ax[2] / np.linalg.norm(ax)))) * (1 if hubs[k][0][:, 0].mean() > 0 else -1)
     if len(hubs) != 4:
         return 0
     front = lambda k: hubs[k][0][:, 1].mean() < 0
-    drop = {k: fit["ride"][0 if front(k) else 1] - fit["floor"][0 if front(k) else 1] for k in hubs}
+    real = wheel_up is not None
+    drop = {k: 0.0 if real else fit["ride"][0 if front(k) else 1] - fit["floor"][0 if front(k) else 1] for k in hubs}
+    up4 = np.array(wheel_up, float)[:n] if real else None
     idx = np.array(sorted({i for a, b in ranges for i in range(max(0, a - frames[0] - 3), min(n, b - frames[0] + 4))}))
     if not len(idx):
         return 0
     gap = {}
+    camp, _ = channel(cam, "location", n) if cam is not None else (None, None)
     for k, (c, rad) in hubs.items():
         w = rp[idx] + qrot(rq[idx], c[idx] - [0, 0, drop[k]])
-        z = np.array([road(*p) for p in w])
+        # every frame near the camera, now and then further away
+        ask = np.zeros(len(idx), bool)
+        ask[::max(1, len(idx) // 200)] = ask[-1] = True
+        if cam is not None and camp is not None:
+            ask |= np.linalg.norm(w - camp[idx], axis=1) < 45.0
+        z = np.array([road(*p) for p in w[ask]])
+        z = w[:, 2] + np.interp(idx, idx[ask], z - w[ask][:, 2])
         gap[k] = z + rad - 0.004 - w[:, 2]                          # + = the wheel is in the road; 4 mm of squash
     up = lambda f: float(np.median(np.concatenate([gap[k] for k in gap if front(k) == f])))
     zf, zr = np.clip([up(True), up(False)], -0.06, 0.08)
@@ -556,10 +588,13 @@ def seat_car(root, objs, fit, road, frames, ranges, cam=None):
         f, x = front(k), c[:, 0].mean()
         lift = zf if f else zr
         travel = np.clip(gap[k] - lift - 0.004, -0.03, 0.003)        # hangs down freely, hardly goes up: the arch is right above it
+        if real:
+            travel = np.clip(gap[k] - lift, -0.012, 0.004)            # (what the road mesh and the tyre's squash leave over)
         travel = np.convolve(np.pad(travel, 1, "edge"), [0.25, 0.5, 0.25], "valid")
         dz = np.full(n, -drop[k])
         dz[idx] += travel
-        ca = math.copysign(math.radians(fit["camber"][0 if f else 1]), 1) * (1 if x > 0 else -1)      # negative camber: tops lean in
+        lean = math.radians(fit["camber"][0 if f else 1]) - baked.get(k, 0.0)                         # (some models have it built in)
+        ca = abs(lean) * (1 if x > 0 else -1) if lean < 0 else 0.0                                    # negative camber: tops lean in
         qc = Quaternion((0, 1, 0), ca)
         for o in os_:
             pm = parent_matrix(o, root)
@@ -570,9 +605,13 @@ def seat_car(root, objs, fit, road, frames, ranges, cam=None):
             moving = loc is not None and q is not None
             if not moving:
                 loc, q = np.repeat(np.array([o.matrix_basis.translation]), n, 0), np.repeat(np.array([o.matrix_basis.to_quaternion()]), n, 0)
+                if real:
+                    dzo = dz + up4[:, wheel_side(x, c[:, 1].mean())]
+            if moving or not real:
+                dzo = dz
             car = loc @ pm[:3, :3].T + pm[:3, 3]
             qcn = np.repeat(np.array([qc]), n, 0)
-            car = c + qrot(qcn, car - c) + np.stack([np.zeros(n), np.zeros(n), dz], 1)
+            car = c + qrot(qcn, car - c) + np.stack([np.zeros(n), np.zeros(n), dzo], 1)
             loc = (car - pm[:3, 3]) @ np.linalg.inv(pm[:3, :3]).T
             pn = np.repeat(pq, n, 0)
             q = qmul(qmul(qmul(pn * CONJ, qcn), pn), q)
@@ -584,6 +623,9 @@ def seat_car(root, objs, fit, road, frames, ranges, cam=None):
             for vals, fs in ((loc, fl), (q, fq)):
                 for j, fc in enumerate(fs):
                     rewrite(fc, np.array(frames), vals[:, j])
+    if real:
+        d = {k: np.round(np.percentile(gap[k] * 1000, [5, 50, 95])).astype(int).tolist() for k in gap}
+        print(f"seat: {root.name} road to tyre mm {d}, camber built in {({k: round(math.degrees(b), 1) for k, b in baked.items()})}", flush=True)
     print(f"seat: {root.name} wheels down {drop}, body up front {zf * 100:.1f} cm rear {zr * 100:.1f} cm", flush=True)
     return 1
 
@@ -609,7 +651,7 @@ def parent_matrix(o, root):
     return m
 
 
-def bring_to_life(scene, cars, fps, frames, ranges, near=45.0, flex_near=12.0):
+def bring_to_life(scene, cars, fps, frames, ranges, near=45.0, flex_near=12.0, turns=None):
     """(Bodies flex by a millimetre or two: only within 12 m of the camera, as every shape that changes is sorted for the
     ray tracing again in every frame.) cars: [(root, objects)]. Wheels of cars near the camera, flex and mount shake for the car the camera rides."""
     n, cam = len(frames), scene.camera
@@ -617,7 +659,7 @@ def bring_to_life(scene, cars, fps, frames, ranges, near=45.0, flex_near=12.0):
         return
     c, _ = channel(cam, "location", n)
     rides = []
-    for root, objs in cars:
+    for ci, (root, objs) in enumerate(cars):
         p, _ = channel(root, "location", n)
         if p is None or c is None:
             continue
@@ -630,7 +672,8 @@ def bring_to_life(scene, cars, fps, frames, ranges, near=45.0, flex_near=12.0):
         w = 0
         if len(idx):
             cut = np.split(idx, np.where(np.diff(idx) > 20)[0] + 1)
-            w = true_wheel_spin(objs, v, fps, frames, [(int(k[0]) + frames[0], int(k[-1]) + frames[0]) for k in cut])
+            w = true_wheel_spin(objs, v, fps, frames, [(int(k[0]) + frames[0], int(k[-1]) + frames[0]) for k in cut],
+                                turns[ci] if turns else None, root)
         runs = [r for r in riding(cam, root, n) if any(r[0] <= b - frames[0] and r[1] >= a - frames[0] for a, b in ranges)]
         f = 0
         seen = np.where((np.linalg.norm(p - c, axis=1) < flex_near) & use)[0]

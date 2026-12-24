@@ -1632,6 +1632,18 @@ def main():
             hit = np.where(m)[0]
             if len(hit):
                 down_at.append(int(hit[0]))
+        # traction control at work: the replay says when. The engine drops cylinders for a few hundredths of a second at a
+        # time: the stutter out of slow corners. LMU_TC scales it (0 = off).
+        tc = np.zeros(n)
+        k_tc = float(os.environ.get("LMU_TC", "1"))
+        for s0, ln, kind in car.get("aids") or []:
+            if int(kind) == 2 and k_tc > 0:
+                tc[(t_emit >= tf[0] + s0) & (t_emit < tf[0] + s0 + max(ln, 0.03))] = 1.0
+        if tc.any():
+            tc = np.convolve(tc, np.ones(160) / 160, mode="same")                  # ~3 ms edges
+            miss = 0.5 + 0.5 * np.sign(np.sin(2 * np.pi * np.cumsum(np.maximum(rpm, 1500) / 60 * 0.5) / SR))   # every other turn
+            cut *= (1.0 - np.clip(0.55 * k_tc, 0, 1) * tc * (0.45 + 0.55 * miss)).astype(np.float32)
+            print(f"  car {car.get('id', '?')}: traction control cutting {100 * (tc > 0.5).mean():.1f}% of the time")
         if ups or downs:
             print(f"  car {car.get('id', '?')}: {len(ups)} upshifts, {len(downs)} downshifts sharpened")
         # sideways speed of the car body (nose from its rotation; Bevy nose = q * +Z):
@@ -1699,7 +1711,7 @@ def main():
             "brakeTempAvg": np.full(n, 380.0),
             "kerb": kerb_f_emit,
             "dirtAvg": np.zeros(n), "waterDepthAvg": np.zeros(n),
-            "tractionControlCut": np.zeros(n), "pitLimiterCut": np.zeros(n),
+            "tractionControlCut": tc * k_tc, "pitLimiterCut": np.zeros(n),
         }
         side_l = side_r = None
         if cockpit_bank and _rides:

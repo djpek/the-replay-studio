@@ -160,7 +160,7 @@ pub fn animate_hands(
             continue;
         };
         let Some(track) = l.replay.cars.get(&cv.0) else { continue };
-        let angle = anim::steer_wheel_angle(track, &l.odo, playback.t);
+        let angle = anim::steer_wheel_angle(&rig.susp, track, playback.t);
         let car_inv = car_gt.affine().inverse();
         for d in &rig.driver {
             let mut list = vec![*d];

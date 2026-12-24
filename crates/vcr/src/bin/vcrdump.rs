@@ -49,6 +49,43 @@ fn main() {
         }
         return;
     }
+    // `vcrdump <file> --susp`: how each car stands on its springs. Per car: vehicle, number, then for left front, right
+    // front, left rear, right rear the travel (1/2048 m) standing still and at a typical moment, as JSON lines.
+    if args.iter().any(|a| a == "--susp") {
+        for d in &r.drivers {
+            let Some(car) = r.cars.get(&d.id) else { continue };
+            let s = &car.samples;
+            let sp = |i: usize| -> Option<([f32; 3], f32)> {
+                let (a, b) = (&s[i - 5], &s[i + 5]);
+                let dt = b.t - a.t;
+                if !(0.02..0.6).contains(&dt) { return None; }
+                let v: [f32; 3] = std::array::from_fn(|k| (b.pos[k] - a.pos[k]) / dt);
+                Some((v, v.iter().map(|x| x * x).sum::<f32>().sqrt()))
+            };
+            // straight and at a steady speed: travel = still + downforce * v^2
+            let (mut n, mut sx, mut sxx) = (0f64, 0f64, 0f64);
+            let (mut sy, mut sxy) = ([0f64; 4], [0f64; 4]);
+            let mut all: [Vec<i16>; 4] = Default::default();
+            for i in (20..s.len().saturating_sub(20)).step_by(3) {
+                let (Some((v0, a)), Some((v1, b)), Some((_, v))) = (sp(i - 12), sp(i + 12), sp(i)) else { continue };
+                if v < 18.0 || v > 100.0 || s[i].susp.iter().any(|x| x.abs() > 250) { continue; }
+                for k in 0..4 { all[k].push(s[i].susp[k]); }
+                let dt = s[i + 12].t - s[i - 12].t;
+                let lon = (b - a) / dt;
+                let turn = ((v0[0] * v1[2] - v0[2] * v1[0]) / (a * b).max(1.0)).abs() / dt * v;
+                if lon.abs() > 2.5 || turn > 2.0 { continue; }
+                let x = (v * v) as f64;
+                n += 1.0; sx += x; sxx += x * x;
+                for k in 0..4 { sy[k] += s[i].susp[k] as f64; sxy[k] += x * s[i].susp[k] as f64; }
+            }
+            if n < 300.0 { continue; }
+            let den = n * sxx - sx * sx;
+            let still: Vec<String> = (0..4).map(|k| format!("{:.1}", (sy[k] * sxx - sx * sxy[k]) / den)).collect();
+            let mid: Vec<String> = all.iter_mut().map(|v| { v.sort_unstable(); v[v.len() / 2].to_string() }).collect();
+            println!("{{\"vehicle\":{:?},\"number\":{:?},\"still\":[{}],\"mid\":[{}]}}", d.vehicle, d.number, still.join(","), mid.join(","));
+        }
+        return;
+    }
     // `vcrdump <file> --positions <out.bin> <hz>`: where every car is, for tools/race_timing.py. One JSON
     // line (times, cars), then x y z as f32 per car and step in the studio's axes (NaN = not there).
     if let Some(i) = args.iter().position(|a| a == "--positions") {

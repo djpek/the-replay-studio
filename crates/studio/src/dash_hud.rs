@@ -311,8 +311,12 @@ pub fn values(
     };
     m.insert("gear", (gear, [255, 255, 255]));
     m.insert("map", ("1".into(), white));
-    m.insert("tc", ("3".into(), white));
-    m.insert("abs", ("5".into(), white));
+    // lit while they work (held 0.15 s so a single cut can be seen)
+    let (from, to) = (track.samples.partition_point(|x| x.t < t - 0.15), track.samples.partition_point(|x| x.t <= t));
+    let aids = track.samples[from..to].iter().fold(0, |a, x| a | x.aids);
+    let lit = [255, 200, 40];
+    m.insert("tc", ("3".into(), if aids & 2 != 0 { lit } else { white }));
+    m.insert("abs", ("5".into(), if aids & 1 != 0 { lit } else { white }));
     if let Some(st) = st {
         // laps, last / best valid lap before t
         let done: Vec<f32> = st.crossings.iter().copied().filter(|&c| c <= t).collect();

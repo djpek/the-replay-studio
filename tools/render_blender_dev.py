@@ -6793,13 +6793,13 @@ def set_road_parts(track_objs):
                             max(v.x for v in c), max(v.y for v in c), max(v.z for v in c), o, None])
 
 
-def road_z(p, car_z):
+def road_z(p, car_z, exact=False):
     """Height of the road (or kerb / grass) under p. A car's replay position
     is its origin, ~0.34 m above the tyres' contact patch: skid marks laid at
     that height floated in the air (and showed through low smoke), and the
     smoke's 'ground' was a third of a metre up. Cars and effects are skipped."""
     key = (round(p.x * 4), round(p.y * 4))
-    z = _ROAD_Z.get(key)
+    z = None if exact else _ROAD_Z.get(key)      # (25 cm squares: up to 4 cm out on Raidillon)
     if z is not None:
         return z
     # rays against the track's own meshes only: scene.ray_cast goes through every
@@ -6834,7 +6834,8 @@ def road_z(p, car_z):
             break
     if best is not None:
         z = best
-    _ROAD_Z[key] = z
+    if not exact:
+        _ROAD_Z[key] = z
     return z
 
 
@@ -6844,6 +6845,19 @@ def wheel_locks(car, fps, n):
     Returns per frame: 0 none, +1 left front, -1 right front locked.
     Rolling makes v / r / fps radians a frame; at 30 fps that folds over a
     full turn at ~64 m/s, so frames near those speeds are skipped."""
+    wr = car.get("wheel_speed")
+    if wr and any(any(w) for w in wr):
+        # the replay's own wheel speeds: a wheel turning at less than half the car's pace is sliding
+        W = np.array(wr[:n], dtype=np.float64)
+        out = np.zeros(n)
+        P = np.array([f[0:3] if f else [np.nan] * 3 for f in (car.get("frames") or [])[:n]], dtype=np.float64)
+        if len(P) < 4:
+            return out
+        v = np.linalg.norm(np.gradient(P, axis=0), axis=1) * fps
+        for k, side in ((0, 1.0), (1, -1.0)):
+            stop = (v[:len(W)] > 6.0) & (np.abs(W[:len(P), k]) * 0.34 < 0.5 * v[:len(W)])
+            out[:len(stop)][stop & (out[:len(stop)] == 0)] = side
+        return out
     nodes = [x.lower() for x in (car.get("nodes") or [])]
     fr = car.get("frames") or []
     out = np.zeros(n)
@@ -8161,17 +8175,33 @@ def build(shot):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import car_life
         n_life = shot["frame_count"]
-        fits = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "setup_fit.json")))
+        lmu_ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu")
+        fits = json.load(open(os.path.join(lmu_, "setup_fit.json")))
+        stands = json.load(open(os.path.join(lmu_, "susp.json")))
+        n_seat = 0
+        if n_life > 2 and not _ROAD_PARTS:
+            set_road_parts(track_objs)
         for r_, c_ in CAR_ROOTS if n_life > 2 else ():
             fit = next((v for k, v in fits.items() if f"/{k}/" in (c_.get("model") or "")), None)
-            if fit:
-                car_life.seat_car(r_, list(descendants(r_)), fit, lambda x, y, z: road_z(Vector((x, y, z)), z), list(range(1, n_life + 1)), [(1, n_life)], cam)
+            up_ = c_.get("wheel_up")
+            if up_:
+                fit = next((v for k, v in stands.items() if f"/{k}/" in (c_.get("model") or "")), None)
+            if fit and (not up_ or len(up_) >= n_life):
+                n_seat += car_life.seat_car(r_, list(descendants(r_)), fit, lambda x, y, z: road_z(Vector((x, y, z)), z, True), list(range(1, n_life + 1)), [(1, n_life)], cam, wheel_up=up_)
+        print(f"cars set on their own tyres: {n_seat} of {len(CAR_ROOTS)}", flush=True)
         grime = float(os.environ.get("LMU_GRIME", "1"))
         print(f"dark tyres {car_life.dark_tyres()}, grimy panels {sum(car_life.race_grime(r_, list(descendants(r_)), grime) for r_, _c in CAR_ROOTS)}", flush=True)
         print("dark cabins (plain, textured):", car_life.dark_cabin(), flush=True)
         if n_life > 2:
+            def turned(c_):
+                """how far each wheel turns from every frame to the next (rad)"""
+                w = c_.get("wheel_speed")
+                if not w or len(w) < n_life or not any(any(x) for x in w):
+                    return None
+                w = np.array(w[:n_life], dtype=float)
+                return (w + np.concatenate([w[1:], w[-1:]])) / 2 / shot["fps"]
             car_life.bring_to_life(scene, [(r_, [o for o in descendants(r_)]) for r_, _c in CAR_ROOTS], shot["fps"],
-                                   list(range(1, n_life + 1)), [(1, n_life)])
+                                   list(range(1, n_life + 1)), [(1, n_life)], turns=[turned(c_) for _r, c_ in CAR_ROOTS])
     except Exception as e:  # noqa: BLE001
         print(f"car life failed: {e}", flush=True)
     try:
@@ -9052,6 +9082,22 @@ def clear_from_inside(mat):
     L(solid.outputs[0], fac.inputs[1])
     tr = N("ShaderNodeBsdfTransparent")
     tr.inputs["Color"].default_value = (0.93, 0.95, 0.94, 1.0)     # laminated glass: a slight green-grey tint
+    # the dash, the tub's stickers and the side windows mirrored in the raked glass: 4 % straight on, much more at a
+    # flat angle (seen in real onboards; LMU_GLASS_VEIL scales it)
+    veil = float(os.environ.get("LMU_GLASS_VEIL", "1"))
+    if veil > 0:
+        gl, lw, pw, ad, gm = N("ShaderNodeBsdfGlossy"), N("ShaderNodeLayerWeight"), N("ShaderNodeMath"), N("ShaderNodeMath"), N("ShaderNodeMixShader")
+        gl.inputs["Roughness"].default_value = 0.02
+        lw.inputs["Blend"].default_value = 0.5                     # Facing = 1 - cos
+        pw.operation, ad.operation = "POWER", "MULTIPLY_ADD"
+        pw.inputs[1].default_value = 5.0
+        ad.inputs[1].default_value, ad.inputs[2].default_value = 0.9 * veil, 0.045 * veil
+        L(lw.outputs["Facing"], pw.inputs[0])
+        L(pw.outputs[0], ad.inputs[0])
+        L(ad.outputs[0], gm.inputs["Fac"])
+        L(tr.outputs[0], gm.inputs[1])
+        L(gl.outputs[0], gm.inputs[2])
+        tr = gm
     mx = N("ShaderNodeMixShader")
     mx.name = "lmu_clear_inside"
     old = out.inputs["Surface"].links[0].from_socket
