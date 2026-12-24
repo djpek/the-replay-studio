@@ -996,7 +996,7 @@ pub fn export_and_render(
             &times,
         )
     };
-    let expected = crate::estimate::total(settings, n as u32, &smoke).0;
+    let expected = crate::estimate::total(settings, n as u32, &smoke, crate::estimate::rides(input.path)).0;
     let shot = Shot {
         version: 1,
         replay: input.replay_name.to_string(),

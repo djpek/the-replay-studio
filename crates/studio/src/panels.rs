@@ -222,6 +222,16 @@ pub fn for_shot(b: &Boards, stats: &HashMap<u8, CarStats>, id: u8, times: &[f32]
 }
 
 /// `--panels REPLAY FROM FPS COUNT`: the panels of every car as JSON (to add them to a shot made before there were any).
+/// `--laps replay`: when each car crosses the line (replay seconds), as JSON.
+pub fn laps(f: &str) {
+    let Ok(r) = vcr::Replay::open(std::path::Path::new(f)) else { return };
+    let odo = crate::anim::Odometers::build(&r);
+    let (center, lap) = crate::track::build(&r).map_or((vec![], 100.0), |t| (t.center, t.lap_time));
+    let stats = crate::dash_hud::build_stats(&r, &odo, &center, lap);
+    let all: std::collections::BTreeMap<u8, _> = stats.iter().map(|(id, s)| (*id, (r.driver(*id).map(|d| d.name.clone()), &s.crossings))).collect();
+    println!("{}", serde_json::to_string(&all).unwrap_or_default());
+}
+
 pub fn report(a: &[String], lmu: &crate::LmuAssets) {
     let (Some(f), Some(t0), Some(fps), Some(n)) = (a.first(), a.get(1).and_then(|v| v.parse::<f32>().ok()),
         a.get(2).and_then(|v| v.parse::<f32>().ok()), a.get(3).and_then(|v| v.parse::<usize>().ok())) else { return };

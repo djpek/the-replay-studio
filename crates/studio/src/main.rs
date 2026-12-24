@@ -152,6 +152,9 @@ fn main() {
     if argv.get(1).is_some_and(|a| a == "--shake-report") {
         return cams::shake_report(std::path::Path::new(&argv[2]), &argv[3]);
     }
+    if argv.get(1).is_some_and(|a| a == "--laps") {
+        return panels::laps(argv.get(2).map_or("", |s| s.as_str()));
+    }
     if argv.get(1).is_some_and(|a| a == "--panels") {
         return panels::report(&argv[2..], &LmuAssets::load());
     }

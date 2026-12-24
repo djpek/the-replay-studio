@@ -70,8 +70,8 @@ class Eta:
         k = 1 + (np.clip(k, 0.5, 2.0) - 1) * np.exp(-np.arange(len(todo)) / 20.0)
         return float((e * k).sum()) + self.tail
 
-    def note(self, build, tail):
-        """Keep what this render took."""
+    def note(self, build, tail, work=None):
+        """Keep what this render took. `work`: megapixels (of 1920x1080) really rendered, times samples."""
         f = np.array(sorted(self.t))
         if len(f) < 30 or self.shot["engine"] != "CYCLES":
             return
@@ -81,7 +81,7 @@ class Eta:
             a, *_ = np.linalg.lstsq(np.c_[np.ones(len(s)), s], v, rcond=None)
             smoke = float(np.clip(a[1] / max(a[0], 1), 0.1, 3.0))
         per = 1.5
-        e = {"cycles": True, "work": round(self.shot["width"] * self.shot["height"] / 2073600 * self.shot["samples"], 2),
+        e = {"cycles": True, "work": round(work or self.shot["width"] * self.shot["height"] / 2073600 * self.shot["samples"], 2),
              "clear": round(float(np.mean(v) / np.mean(1 + smoke * s)), 2), "smoke": round(smoke, 2), "build": round(build, 1),
              "tail": round(max(5.0, tail - per * self.n / self.fps), 1), "tail_per_s": per, "frames": self.n,
              "when": time.strftime("%Y-%m-%d %H:%M")}

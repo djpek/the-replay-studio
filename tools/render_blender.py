@@ -1300,7 +1300,7 @@ def _forest_fill_points(shot, track_objs, vinfo, con, leafy):
     mask, (x0, y0, cell) = fm
     far = float(os.environ.get("LMU_FOREST_FAR_M", "4000"))
     per_ha = float(os.environ.get("LMU_FOREST_TREES_HA", "380"))
-    cap = int(float(os.environ.get("LMU_FOREST_MAX", "250000")))
+    cap = int(float(os.environ.get("LMU_FOREST_MAX") or (250000 if len(shot.get("camera") or ()) < 900 else 100000)))
     iy, ix = np.nonzero(mask)
     X = x0 + (ix + 0.5) * cell
     Y = y0 + (iy + 0.5) * cell
@@ -1635,8 +1635,9 @@ def add_grass_clumps(shot, track_objs):
         return None
     R = float(os.environ.get("LMU_GRASS_RADIUS", "45"))
     dens0 = float(os.environ.get("LMU_GRASS_DENSITY", "90"))      # clumps / m2 at the camera
-    cap = int(float(os.environ.get("LMU_GRASS_MAX", "1500000")))
     frames = shot.get("camera") or []
+    # (every clump is an entry in the card's scene list: 1.5 M of them along a whole lap didn't fit next to the rest)
+    cap = int(float(os.environ.get("LMU_GRASS_MAX") or max(350000, 1500000 * min(1.0, 600 / max(1, len(frames))))))
     if not frames:
         return None
     fr = frames[:: max(1, len(frames) // 80)]
@@ -3335,7 +3336,10 @@ def add_glare(scene):
             out = ng.nodes.new("NodeGroupOutput")
             wet = min(1.0, 2.0 * max(RAIN_LEVEL, WETNESS))
             vals = {"Type": "Bloom", "Quality": "High", "Threshold": 1.0 + 1.5 * DAYLIGHT * (1.0 - 0.5 * wet),
-                    "Strength": 0.25 + 0.55 * night + 0.3 * wet, "Size": 0.55 + 0.25 * night + 0.1 * wet}
+                    "Strength": 0.25 + 0.55 * night + 0.3 * wet, "Size": 0.55 + 0.25 * night + 0.1 * wet,
+                    # the sun mirrored in clear lacquer is thousands of times brighter than white: by day it laid a coloured
+                    # haze over half a car's nose. Lamps at night keep theirs
+                    "Clamp": night < 0.9, "Maximum": 12.0 + 400.0 * night ** 2}
             for k, v in vals.items():
                 i = gl.inputs.get(k)
                 if i is None:
@@ -10201,7 +10205,8 @@ def main():
         say("VIDEO", video)
         if eta is not None and all_frames and not os.environ.get("LMU_CYCLES_CPU"):
             try:
-                eta.note(t0 - T_START, time.time() - t_frames)
+                eta.note(t0 - T_START, time.time() - t_frames,
+                         scene.render.resolution_x * scene.render.resolution_y * (scene.render.resolution_percentage / 100) ** 2 / 2073600 * scene.cycles.samples)
             except Exception as e:  # noqa: BLE001
                 print(f"render time not noted: {e}", flush=True)
     else:

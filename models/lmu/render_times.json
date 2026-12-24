@@ -1,0 +1,24 @@
+[
+ {
+  "cycles": true,
+  "work": 8.32,
+  "clear": 16.51,
+  "smoke": 0.54,
+  "build": 100,
+  "tail": 24.0,
+  "tail_per_s": 1.5,
+  "frames": 200,
+  "when": "2026-12-24 12:18"
+ },
+ {
+  "cycles": true,
+  "work": 8.32,
+  "clear": 17.01,
+  "smoke": 0.53,
+  "build": 100,
+  "tail": 24.0,
+  "tail_per_s": 1.5,
+  "frames": 200,
+  "when": "2026-12-24 12:58"
+ }
+]

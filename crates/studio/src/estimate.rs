@@ -105,10 +105,23 @@ pub fn smoke(replay: &vcr::Replay, cam: CamAt, times: &[f32]) -> Vec<f32> {
 }
 
 /// (seconds in total, share of the frames with a good deal of smoke)
-pub fn total(settings: &ExportSettings, frames: u32, smoke: &[f32]) -> (f32, f32) {
+/// `riding`: the camera is in a car the whole way (its picture is rendered smaller, see render_blender.py "rendered at")
+pub fn total(settings: &ExportSettings, frames: u32, smoke: &[f32], riding: bool) -> (f32, f32) {
     let cycles = matches!(settings.engine, Engine::Cycles);
     let samples = if cycles { settings.cycles_samples } else { settings.eevee_samples };
-    let work = (settings.width * settings.height) as f32 / 2_073_600.0 * samples as f32;
+    let (mut size, mut samples) = (1.0f32, samples as f32);
+    if cycles {
+        let lines = 1.3 * settings.camera_lines as f32;
+        if settings.real_camera && riding && lines < settings.height as f32 {
+            size = (lines / settings.height as f32).max(0.4);
+        }
+        if settings.speed >= 2 {
+            (size, samples) = (size.min(0.6), samples.min(14.0));
+        } else if settings.speed == 1 && settings.denoise && samples <= 64.0 {
+            (size, samples) = (size.min(0.8), (samples * 0.8).round().max(12.0));
+        }
+    }
+    let work = (settings.width * settings.height) as f32 / 2_073_600.0 * size * size * samples;
     let n = frames as f32;
     let hazy = smoke.iter().filter(|&&s| s > 0.3).count() as f32 / smoke.len().max(1) as f32;
     let mean = smoke.iter().sum::<f32>() / smoke.len().max(1) as f32;
@@ -121,7 +134,7 @@ pub fn total(settings: &ExportSettings, frames: u32, smoke: &[f32]) -> (f32, f32
         known.push(((-(k as f32) / 4.0).exp() / (0.15 + (work / p.work).ln().abs()), p));
     }
     if known.is_empty() {
-        known.push((1.0, Past { cycles: true, work: 16.0, clear: 13.3, smoke: 1.0, build: 110.0, tail: 25.0, tail_per_s: 1.5 }));
+        known.push((1.0, Past { cycles: true, work: 8.3, clear: 13.3, smoke: 1.0, build: 110.0, tail: 25.0, tail_per_s: 1.5 }));
     }
     let sum: f32 = known.iter().map(|k| k.0).sum();
     let avg = |f: &dyn Fn(&Past) -> f32| known.iter().map(|(w, p)| w * f(p)).sum::<f32>() / sum;
@@ -137,6 +150,7 @@ struct Path {
     key: String,
     when: std::time::Instant,
     smoke: Vec<f32>,
+    riding: bool,
 }
 static PATH: Mutex<Option<Path>> = Mutex::new(None);
 
@@ -155,13 +169,18 @@ pub fn watch(loaded: Option<Res<crate::Loaded>>, cam_path: Res<crate::path::CamP
     let n = (((t1 - t0) * 2.0) as usize).clamp(20, 600);
     let times: Vec<f32> = (0..=n).map(|i| t0 + (t1 - t0) * i as f32 / n as f32).collect();
     let smoke = smoke(&l.replay, &cam, &times);
-    *g = Some(Path { key, when: std::time::Instant::now(), smoke });
+    *g = Some(Path { key, when: std::time::Instant::now(), smoke, riding: rides(&cam_path) });
+}
+
+/// Every key sits in a car.
+pub fn rides(path: &crate::path::CamPath) -> bool {
+    !path.keys.is_empty() && path.keys.iter().all(|k| matches!(k.cam, crate::path::KeyCam::Onboard { .. }))
 }
 
 /// "about 1h 05m to render, smoke or dust in 40% of it"
 pub fn line(settings: &ExportSettings, frames: u32) -> String {
     let g = PATH.lock().unwrap();
-    let (secs, hazy) = total(settings, frames, g.as_ref().map_or(&[], |p| &p.smoke));
+    let (secs, hazy) = total(settings, frames, g.as_ref().map_or(&[], |p| &p.smoke), g.as_ref().is_some_and(|p| p.riding));
     let hazy = if hazy > 0.02 { format!(" · smoke or dust in {:.0}% of it", hazy * 100.0) } else { String::new() };
     format!("{frames} frames · about {} to render{hazy}", crate::fmt_dur((secs / 60.0).ceil() * 60.0).replace(" 00s", ""))
 }
@@ -193,8 +212,9 @@ pub fn report(shot: &str) {
         cycles_samples: s["samples"].as_u64().unwrap() as u32,
         engine: Engine::Cycles,
         fps: fps as u32,
+        denoise: s["denoise"].as_bool().unwrap_or(false),
         ..default()
     };
-    let (secs, hazy) = total(&set, cam.len() as u32, &v);
+    let (secs, hazy) = total(&set, cam.len() as u32, &v, std::env::args().any(|a| a == "onboard"));
     println!("\nestimate {} (smoke in {:.0}%)", crate::fmt_dur(secs), hazy * 100.0);
 }
