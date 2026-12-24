@@ -10,6 +10,9 @@
       stickers; the UVW / wiremesh and "Disable for export" layers are left out.
       Import a livery file for a car (VEH = any of that car's veh ids, e.g.
       397_24_BMW). Prints the new livery key.
+  tools/custom_livery.py sharpen [UID ...]
+      Liveries stored at half size by an older version: read again at full size
+      (those whose .mas / image is still there). Materials chosen since stay.
   tools/custom_livery.py list
       JSON list of custom liveries.
 
@@ -17,7 +20,7 @@ Each livery lands in models/lmu/custom/<uid>/:
   livery.json   game-format livery for Blender (the car's player livery with the
                 painted materials swapped for the custom textures)
   meta.json     {veh, uid, name, source}
-  *.png         full-size textures (2048 px max)
+  *.png         full-size textures (4096 px max: what the game's livery editor makes)
 and a live-view copy in models/lmu/liveries/CUSTOM_<uid>/ (prep_lmu make_livery).
 The cache .mas files are only read.
 """
@@ -40,7 +43,7 @@ CACHE = os.path.expanduser(os.environ.get(
     "LMU_LIVERY_CACHE",
     "~/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/CustomLiveryCache"))
 MAS = os.path.join(prep_lmu.LMU, "mas_extractor")
-FULL_MAX = 2048
+FULL_MAX = 4096
 
 
 REGIONS = ("Red", "Green", "Blue", "Black", "White")
@@ -114,7 +117,7 @@ def write_finish(uid):
     if not reg or not os.path.exists(os.path.join(d, reg)):
         return False
     mats = {**DEFAULT_MATERIALS, **(meta.get("materials") or {})}
-    im = np.asarray(Image.open(os.path.join(d, reg)).convert("RGB").resize((1024, 1024)), dtype=np.float32) / 255
+    im = np.asarray(Image.open(os.path.join(d, reg)).convert("RGB").resize((2048, 2048)), dtype=np.float32) / 255
     masks = region_masks(im)
     tot = sum(masks.values())
     out = np.zeros(im.shape[:2] + (3,), np.float32)
@@ -181,7 +184,7 @@ def apply_carbon(uid, d, mats, masks, tot):
     live = os.path.join(prep_lmu.OUT, "liveries", "CUSTOM_" + uid)
     if os.path.isdir(live):
         for f in os.listdir(live):
-            if f.lower().startswith("wccarbody."):
+            if f.lower().startswith("wccarbody.") and not f.lower().endswith(".ktx2"):
                 lp = os.path.join(live, f)
                 size = Image.open(lp).size
                 out = Image.open(body_p).convert("RGB").resize(size, Image.LANCZOS)
@@ -273,7 +276,7 @@ def from_mas(path, uid, veh, name):
         pj = find_ci(out, "custom_paint.json")
         if reg:
             d = os.path.join(CUSTOM, uid)
-            Image.open(reg).convert("RGB").resize((2048, 2048)).save(os.path.join(d, "region.png"))
+            Image.open(reg).convert("RGB").save(os.path.join(d, "region.png"))
             meta = json.load(open(os.path.join(d, "meta.json")))
             meta["region"] = "region.png"
             if pj:
@@ -361,6 +364,40 @@ def cmd_import(path, veh, name=None):
     print(key)
 
 
+def sharpen(uid, again=False):
+    d = os.path.join(CUSTOM, uid)
+    meta = json.load(open(os.path.join(d, "meta.json")))
+    src = meta.get("source") or ""
+    if not os.path.exists(src) or uid.startswith("imp_") and not src.lower().endswith(".mas"):
+        return None
+    with Image.open(os.path.join(d, "wccarbody.png")) as im:
+        if max(im.size) >= FULL_MAX and os.path.exists(os.path.join(d, "finish.png")) and Image.open(os.path.join(d, "finish.png")).size[0] >= 2048 and not again:
+            return False
+    from_mas(src, uid, meta["veh"], meta["name"])
+    if meta.get("materials"):
+        p = os.path.join(d, "meta.json")
+        new = json.load(open(p))
+        if new.get("materials") != meta["materials"]:
+            new["materials"] = meta["materials"]
+            json.dump(new, open(p, "w"), indent=1)
+            write_finish(uid)
+    return True
+
+
+def cmd_sharpen(uids):
+    from concurrent.futures import ProcessPoolExecutor
+    uids = uids or sorted(u for u in os.listdir(CUSTOM) if os.path.exists(os.path.join(CUSTOM, u, "meta.json")))
+    n = 0
+    with ProcessPoolExecutor(6) as ex:
+        jobs = {u: ex.submit(sharpen, u) for u in uids}
+        for u, j in jobs.items():
+            try:
+                n += j.result() is True
+            except Exception as e:  # noqa: BLE001
+                print(f"  {u}: {type(e).__name__} {e}", flush=True)
+    print(f"{n} liveries read again at full size")
+
+
 def cmd_list():
     out = []
     if os.path.isdir(CUSTOM):
@@ -377,6 +414,8 @@ if __name__ == "__main__":
         cmd_cache(a[1:])
     elif a[:1] == ["import"] and len(a) >= 3:
         cmd_import(*a[1:4])
+    elif a[:1] == ["sharpen"]:
+        cmd_sharpen(a[1:])
     elif a[:1] == ["list"]:
         cmd_list()
     elif a[:1] == ["finish"] and len(a) >= 2:

@@ -5667,24 +5667,33 @@ def alcantara(objs):
             rough = N("ShaderNodeBrightContrast")             # the weave stands out: deep between the tufts
             rough.inputs["Bright"].default_value, rough.inputs["Contrast"].default_value = -0.05, 1.3
             L(t.outputs["Color"], rough.inputs["Color"])
-            # the nap lies one way here and another there, a hand's stroke wide: lighter and darker patches with soft edges
+            # whatever ran against the cloth has laid its nap: fingers, a wiping cloth, a cable, the last one over the ones
+            # before (tools/alcantara_marks.py draws them). Between them it lies even, with only the grain of the fibres
+            hands = N("ShaderNodeTexImage")
+            hands.image = bpy.data.images.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "alcantara_marks.png"), check_existing=True)
+            hands.image.colorspace_settings.name = "Non-Color"
+            hands.projection, hands.projection_blend = "BOX", 0.15
+            place = N("ShaderNodeMapping")
+            place.inputs["Scale"].default_value = (1.15, 1.15, 1.15)      # its 1.2 m a little smaller: a dash is no table
+            place.inputs["Location"].default_value = (0.37, 0.21, 0.13)
+            place.name = "lmu_hands"
+            L(tc.outputs["Object"], place.inputs["Vector"])
+            L(place.outputs[0], hands.inputs["Vector"])
+            grain = N("ShaderNodeTexNoise")
+            grain.inputs["Scale"].default_value, grain.inputs["Detail"].default_value = 900.0, 2.0
+            L(tc.outputs["Object"], grain.inputs["Vector"])
             nap = []
-            for size, detail, squash, lo, hi in ((9.0, 5.0, (1.0, 0.35, 1.0), 0.5, 1.45), (38.0, 4.0, (1.0, 1.0, 1.0), 0.65, 1.35), (900.0, 2.0, (1.0, 1.0, 1.0), 0.3, 1.7)):
-                w_, z_, v_ = N("ShaderNodeMapping"), N("ShaderNodeTexNoise"), N("ShaderNodeMapRange")
-                w_.inputs["Scale"].default_value = squash
-                L(tc.outputs["Object"], w_.inputs["Vector"])
-                L(w_.outputs[0], z_.inputs["Vector"])
-                z_.inputs["Scale"].default_value, z_.inputs["Detail"].default_value = size, detail
-                v_.inputs["From Min"].default_value, v_.inputs["From Max"].default_value = 0.33, 0.67
+            for src, a_, b_, lo, hi in ((hands, 0.1, 0.9, 0.05, 2.05), (grain, 0.33, 0.67, 0.55, 1.45)):
+                v_ = N("ShaderNodeMapRange")
+                v_.inputs["From Min"].default_value, v_.inputs["From Max"].default_value = a_, b_
                 v_.inputs["To Min"].default_value, v_.inputs["To Max"].default_value = lo, hi
-                L(z_.outputs[0], v_.inputs["Value"])
+                L(src.outputs[0], v_.inputs["Value"])
                 nap.append(v_.outputs[0])
-            for k_ in nap[1:]:
-                x_ = N("ShaderNodeMath")
-                x_.operation = "MULTIPLY"
-                L(nap[0], x_.inputs[0])
-                L(k_, x_.inputs[1])
-                nap[0] = x_.outputs[0]
+            x_ = N("ShaderNodeMath")
+            x_.operation = "MULTIPLY"
+            L(nap[0], x_.inputs[0])
+            L(nap[1], x_.inputs[1])
+            nap[0] = x_.outputs[0]
             wear = N("ShaderNodeMixRGB")
             wear.blend_type = "OVERLAY"
             wear.inputs[0].default_value = 0.35
@@ -9068,6 +9077,40 @@ def clear_windscreens():
     print(f"windscreens clear from outside: {n}", flush=True)
 
 
+def part_glass(root):
+    """The game's inner and outer windscreen lie in exactly the same place. A ray that meets two surfaces at one distance
+    sees one of them and steps past the other, which one changing from frame to frame: the dirt on the inner pane came and
+    went. The outer pane goes 3 mm out, as thick as the real glass."""
+    n = 0
+    for o in descendants(root):
+        me = getattr(o, "data", None)
+        if o.type != "MESH" or me.shape_keys or me.get("lmu_parted"):
+            continue
+        outer = [i for i, sl in enumerate(o.material_slots) if sl.material and re.search(r"WIND(SHIELD|SCREEN|OW)S?_?OUT", sl.material.name, re.I)]
+        if not outer:
+            continue
+        mi = np.empty(len(me.polygons), np.int32)
+        me.polygons.foreach_get("material_index", mi)
+        ls, lt = np.empty(len(mi), np.int32), np.empty(len(mi), np.int32)
+        me.polygons.foreach_get("loop_start", ls)
+        me.polygons.foreach_get("loop_total", lt)
+        lv = np.empty(len(me.loops), np.int32)
+        me.loops.foreach_get("vertex_index", lv)
+        face = np.repeat(np.arange(len(mi)), lt)[np.argsort(np.argsort(np.concatenate([np.arange(a, a + b) for a, b in zip(ls, lt)])))]
+        on = np.isin(mi[face], outer)
+        v = np.setdiff1d(lv[on], lv[~on])
+        co, no = np.empty(3 * len(me.vertices), np.float32), np.empty(3 * len(me.vertices), np.float32)
+        me.vertices.foreach_get("co", co)
+        me.vertices.foreach_get("normal", no)
+        co, no = co.reshape(-1, 3), no.reshape(-1, 3)
+        co[v] += no[v] * (0.003 / max(1e-6, max(o.matrix_world.to_scale())))
+        me.vertices.foreach_set("co", co.ravel())
+        me.update()
+        me["lmu_parted"] = True
+        n += 1
+    return n
+
+
 def dirty_windscreen(root):
     """A raced windscreen (onboard reference footage): bug splats, fine
     specks, faint smears and a light film. Only on the car the camera rides
@@ -9156,7 +9199,7 @@ def dirty_windscreen(root):
             slot.material = made[m.name]
             n += 1
     if n:
-        print(f"windscreen dirt: {n} slot(s) ({', '.join(made)})", flush=True)
+        print(f"windscreen dirt: {n} slot(s) ({', '.join(made)}), {part_glass(root)} outer pane(s) moved off the inner one", flush=True)
     return n
 
 

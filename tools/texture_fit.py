@@ -284,8 +284,14 @@ def fit(scene, n, budget=None):
             top = 512 if im.name.lower().startswith("flower") else 1024
         items.append((im, w, h, bits, px, top, im.colorspace_settings.name in PLAIN))
 
+    # paint and stickers of the cars close by: text on them is what looks blurred first, so they never give way
+    paint = {im.name for im in bpy.data.images if im.name in front and im.colorspace_settings.name not in PLAIN
+             and re.search(r"[/\\\\](Liveries|custom)[/\\\\]", im.filepath_raw)}
+
     def cap_of(it, k):
         im_, w, h, _bits, px, top, plain = it
+        if im_.name in paint:
+            return int(min(max(w, h), top, max(64, 2 ** (math.ceil(2 * math.log2(max(1.0, px * 1.5))) / 2)))) // 4 * 4
         if im_.name in front:                                # a car close by: what the eye goes to. The track gives way first
             k = min(1.0, k * 1.9)
         big = min(max(w, h), top)

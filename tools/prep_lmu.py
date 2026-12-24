@@ -34,7 +34,7 @@ TRK = os.path.join(LMU, "mas_extractor", "test_results", "car_mas", "run_008", "
 REPLAYS = os.path.expanduser("~/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/Replays")
 VCRDUMP = os.path.join(REPO, "target", "release", "vcrdump")
 LITE_VERSION = 4  # bump to rebuild all live-view copies
-TEX_MAX = 512  # livery textures for the live view (VRAM: a full grid froze the PC at 1024)
+TEX_MAX = 1024  # livery textures for the live view (on the card as BC7, tools/fast_live.py: what 512 px took before)
 ROLES = ("base_color", "normal", "metal_rough", "ao", "emissive")
 
 
@@ -136,7 +136,9 @@ def make_livery(veh, e):
     lj = e["livery_json"]
     d_out = os.path.join(OUT, "liveries", veh)
     dst = os.path.join(d_out, "livery.json")
-    if fresh(dst, lj):
+    stamp = f"{LITE_VERSION} {TEX_MAX}"
+    if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(lj) and os.path.exists(dst + ".v") \
+            and open(dst + ".v").read().strip() == stamp:
         return False
     d = json.load(open(lj))
     ldir = os.path.dirname(lj)
@@ -170,7 +172,7 @@ def make_livery(veh, e):
     json.dump({"base": e["base"], "show": d.get("show_meshes", []), "hide": d.get("hide_meshes", []),
                "materials": mats, "team": d.get("team"), "number": d.get("number")},
               open(dst, "w"), indent=0)
-    mark(dst)
+    open(dst + ".v", "w").write(stamp)
     return True
 
 

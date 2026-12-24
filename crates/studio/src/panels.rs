@@ -129,7 +129,7 @@ fn board(text: &str, colour: [u8; 3], ve: u8) -> [[Option<[u8; 3]>; 32]; 24] {
     let tail = if text.ends_with('s') { "" } else { ending(n) };
     let digits: Vec<usize> = n.to_string().bytes().map(|b| (b - b'0') as usize).collect();
     let wide = digits.len() as i32 * 9 - 1 + tail.len() as i32 * 5 + 3;
-    let (mut x, top) = ((32 - wide).max(0) / 2, if ve > 0 { 2 } else { 5 });
+    let (mut x, top) = ((32 - wide).max(0) / 2, if ve > 0 { 1 } else { 5 });
     let mut put = |x: i32, y: i32, rows: &[&str]| {
         for (r, row) in rows.iter().enumerate() {
             // leaning: one LED to the right for every four rows up
@@ -151,13 +151,16 @@ fn board(text: &str, colour: [u8; 3], ve: u8) -> [[Option<[u8; 3]>; 32]; 24] {
         x += 5;
     }
     if ve > 0 {
-        let c = if ve > 16 { [40, 230, 90] } else if ve > 7 { [255, 190, 20] } else { [255, 40, 30] };
-        for row in &mut out[19..23] {
-            for (k, led) in row.iter_mut().enumerate().skip(1).take(30) {
-                // bars two wide with a gap, like the 2026 panels
-                if k % 3 != 0 && k <= ve as usize {
-                    *led = Some(c);
-                }
+        // ten blocks, as on the 2026 panels: the last one red-pink, two amber, the rest green. They go out from the right
+        for row in &mut out[17..23] {
+            for block in 0..(ve as usize).div_ceil(3).min(10) {
+                let c = match block {
+                    0 => [255, 45, 110],
+                    1 | 2 => [255, 190, 60],
+                    _ => [30, 235, 150],
+                };
+                row[1 + block * 3] = Some(c);
+                row[2 + block * 3] = Some(c);
             }
         }
     }
@@ -166,7 +169,7 @@ fn board(text: &str, colour: [u8; 3], ve: u8) -> [[Option<[u8; 3]>; 32]; 24] {
 
 /// Asset path (under models/) of the picture of a panel: made the first time, on the game's own LED grid.
 pub fn picture(text: &str, colour: [u8; 3], ve: u8) -> Option<String> {
-    let rel = format!("lmu/panels/v2_{}_{:02x}{:02x}{:02x}_{ve}.png", if text.is_empty() { "off" } else { text }, colour[0], colour[1], colour[2]);
+    let rel = format!("lmu/panels/v3_{}_{:02x}{:02x}{:02x}_{ve}.png", if text.is_empty() { "off" } else { text }, colour[0], colour[1], colour[2]);
     let path = crate::models_dir().join(&rel);
     if path.exists() {
         return Some(rel);
