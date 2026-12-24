@@ -1,8 +1,10 @@
 """The air round every car of a shot, from each car's own wind tunnel run (models/lmu/wind, made by wind_import.py), and
 what it carries: dust, tyre smoke and sparks. Any car moves the dust, not only the one that threw it up: it is pushed out
 of the way, over the car and into the dirty air behind, where it swirls as hard as the tunnel measured there."""
-import json, math, os
+import ctypes, json, math, os, sys
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import native
 
 WIND = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "wind")
 FALLBACK = "McLaren_720sGT3Evo_2023__720SEVO_GT3"
@@ -58,10 +60,28 @@ class Swirl:
         # (only where there's anything to stir: most of a big cloud lies still most of the time)
         rms = np.broadcast_to(np.asarray(rms, float).reshape(-1), (len(X),))
         out, on = np.zeros((len(X), 3)), np.flatnonzero(rms > 0.03)
-        if len(on):
+        L = native.lib("air")
+        if L is not None and len(on):
+            a_ = [np.ascontiguousarray(x, np.float64) for x in (self.k, self.ph, w, self.a, X, rms)]
+            s_ = _Waves(len(self.ph), *[x.ctypes.data for x in a_[:4]])
+            L.swirl_many(ctypes.byref(s_), ctypes.c_long(len(X)), _ptr(a_[4]), ctypes.c_double(t), _ptr(a_[5]), _ptr(out), native.THREADS)
+        elif len(on):
             a = (X[on] @ self.k.T + self.ph + np.outer(np.minimum(t * rms[on], 1e4), w)) % (2 * np.pi)
             out[on] = np.sin(a.astype(np.float32)) @ self.a.astype(np.float32)
         return out
+
+
+class _Car(ctypes.Structure):          # (native/air.c)
+    _fields_ = [(k, ctypes.c_void_p) for k in ("O", "M", "V", "here", "u", "r", "way")] + [(k, ctypes.c_int32) for k in ("nz", "ny", "nx", "id")] \
+        + [("h", ctypes.c_double), ("o", ctypes.c_double * 3), ("speed", ctypes.c_double), ("y0", ctypes.c_double), ("y1", ctypes.c_double)]
+
+
+class _Waves(ctypes.Structure):
+    _fields_ = [("n", ctypes.c_int32), ("k", ctypes.c_void_p), ("ph", ctypes.c_void_p), ("w", ctypes.c_void_p), ("a", ctypes.c_void_p)]
+
+
+def _ptr(a):
+    return ctypes.c_void_p(a.ctypes.data)
 
 
 class CarAir:
@@ -95,6 +115,30 @@ class CarAir:
             here &= sp < 130.0                       # (a jump back to the pits isn't driving)
             self.cars.append(dict(f=f, O=O, M=M, V=V, here=here, speed=sp))
 
+    def compiled(self):
+        """The same cars and eddies for native/air.c, or None without it."""
+        if not hasattr(self, "_c"):
+            self._c, L = None, native.lib("air")
+            if L is not None:
+                keep, cs, own = [], [], {}
+                for i, c in enumerate(self.cars):
+                    if c is None:
+                        continue
+                    f = c["f"]
+                    a = [np.ascontiguousarray(c[k], np.float64) for k in ("O", "M", "V")] + [np.ascontiguousarray(c["here"], np.uint8)]
+                    keep.append(a)
+                    nz, ny, nx = f["u"].shape[:3]
+                    own[i] = len(cs)
+                    cs.append(_Car(*[x.ctypes.data for x in a], f["u"].ctypes.data, f["r"].ctypes.data, f["way"].ctypes.data, nz, ny, nx, i,
+                                   f["h"], (ctypes.c_double * 3)(*f["o"]), f["speed"], *f["y_range"]))
+
+                def waves(s):
+                    a = [np.ascontiguousarray(x, np.float64) for x in (s.k, s.ph, s.w * 2 * np.pi / s.lam * 0.35, s.a)]
+                    keep.append(a)
+                    return _Waves(len(s.ph), *[x.ctypes.data for x in a])
+                self._c = dict(L=L, cars=(_Car * max(1, len(cs)))(*cs), n=len(cs), own=own, swirl=waves(self.swirl), big=waves(self.big), keep=keep)
+        return self._c
+
     def pose(self, c, t):
         """Origin, axes, velocity at frame t (may lie between frames, or before / after the shot)."""
         k = min(max(t, 0.0), self.n - 1.0)
@@ -106,7 +150,11 @@ class CarAir:
 
     def at(self, p, t):
         """At points p (N, 3), frame t: the air's velocity, its roughness (rms), and p moved out of any car's body."""
-        N = len(p)
+        N, c = len(p), self.compiled()
+        if c:
+            p, W, G2, drift = np.array(p, np.float64, order="C"), np.zeros((N, 3)), np.zeros(N), np.zeros((N, 3))
+            c["L"].air_at(c["cars"], c["n"], self.n, ctypes.c_double(self.fps), ctypes.c_double(t), ctypes.c_long(N), _ptr(p), _ptr(W), _ptr(G2), _ptr(drift), native.THREADS)
+            return W, G2, p, drift, None
         W, S = np.zeros((N, 3)), np.zeros(N)
         G2, drift, p, body = np.zeros(N), np.zeros((N, 3)), p.copy(), np.zeros(N, bool)
         for c in self.cars:
@@ -339,6 +387,15 @@ def carry(air, c, born, p0, v0, s0, frames, seed=0, tau=0.05, sink=0.05, breeze=
     ta = tau * np.exp(r.normal(0, 0.4, N))
     br = np.asarray(breeze, float)
     dt = 1.0 / air.fps
+    cc = air.compiled()
+    if cc:
+        a_ = [np.ascontiguousarray(x, np.float64) for x in (born, p0, v0, s0, ta, br)]
+        i_ = [np.ascontiguousarray(x, np.int64) for x in (b0, frames)]
+        d_ = ctypes.c_double
+        cc["L"].carry(cc["cars"], cc["n"], cc["own"][c], air.n, d_(air.fps), ctypes.byref(cc["swirl"]), ctypes.byref(cc["big"]), ctypes.c_long(N), _ptr(a_[0]), _ptr(i_[0]),
+                      _ptr(a_[1]), _ptr(a_[2]), _ptr(a_[3]), _ptr(i_[1]), _ptr(a_[4]), _ptr(a_[5]), d_(sink), d_(grow), int(flat), first, end,
+                      d_(float(os.environ.get("LMU_DUST_PUSH", "1.0"))), d_(float(os.environ.get("LMU_DUST_KICK", "1.0"))), _ptr(C), _ptr(Z), native.THREADS)
+        return _lives(b0, frames, first, end, C, Z)
     K, who = np.zeros(N), np.zeros(N)
     for f in range(first, end + 1):
         # (born between two frames: it flies the rest of the way to this one)
@@ -369,8 +426,13 @@ def carry(air, c, born, p0, v0, s0, frames, seed=0, tau=0.05, sink=0.05, breeze=
                 if flat:                                 # tyre smoke clings to the road until a car stirs it up
                     w[:, 2] *= np.exp(-dt / m / 0.3)
                 p[on], v[on] = q, w
+    return _lives(b0, frames, first, end, C, Z)
+
+
+def _lives(b0, frames, first, end, C, Z):
+    """The frames each bit is there: (birth frame, centres, sizes, strength)"""
     out = []
-    for i in range(N):
+    for i in range(len(b0)):
         a, L = b0[i] - first, int(frames[i])
         m = min(L, end + 1 - int(b0[i]))
         if m < 1:

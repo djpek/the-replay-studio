@@ -135,11 +135,12 @@ pub fn build_stats(replay: &vcr::Replay, odo: &crate::anim::Odometers, center: &
         }
         best.1
     };
-    for (id, car) in &replay.cars {
+    let cars: Vec<_> = replay.cars.iter().collect();
+    let made = crate::track::each(&cars, |(id, car)| {
         let s = &car.samples;
-        let Some(o) = odo.0.get(id) else { continue };
+        let o = odo.0.get(id)?;
         if s.len() < 10 || o.len() != s.len() {
-            continue;
+            return None;
         }
         let mut st = CarStats { lap_ok: (ref_lap * 0.85, ref_lap * 1.6), ref_lap, ..default() };
         st.max_rpm = s.iter().map(|x| x.rpm).fold(1.0f32, f32::max);
@@ -207,8 +208,9 @@ pub fn build_stats(replay: &vcr::Replay, odo: &crate::anim::Odometers, center: &
                 st.gear_offset = k.clamp(1, 7 - st.gears.len());
             }
         }
-        out.insert(*id, st);
-    }
+        Some((**id, st))
+    });
+    out.extend(made.into_iter().flatten());
     out
 }
 
@@ -246,7 +248,7 @@ fn gear_peaks(r: &[f32]) -> Vec<f32> {
     peaks.into_iter().map(|p| p.0.exp()).take(8).collect()
 }
 
-fn progress_at(st: &CarStats, t: f32) -> Option<f32> {
+pub fn progress_at(st: &CarStats, t: f32) -> Option<f32> {
     let p = &st.progress;
     if p.is_empty() || t < p[0].0 || t > p[p.len() - 1].0 {
         return None;

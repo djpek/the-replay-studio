@@ -9,6 +9,7 @@ MP4 with ffmpeg. Prints STUDIO_* lines that the studio reads for progress.
 
 Coordinates in shot.json are Bevy space (Y up, -Z forward); Blender is Z up.
 """
+import glob
 import json
 import math
 import os
@@ -146,6 +147,81 @@ def arm_deform(p, w, hub, axis, rim, angle):
     return p.lerp(mixed, min(total, 1.0)) + shift
 
 
+def _smooth_np(a, b, x):
+    t = np.clip((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def arm_bake(rest, hub, axis, rim, angles):
+    """arm_weights() and arm_deform() for all of a driver's points at once -> (which points move, how many follow the wheel,
+    their places at each wheel angle)."""
+    P, H, A = np.array(rest, np.float64), np.array(hub, np.float64), np.array(axis, np.float64)
+    lat_v = _lateral(axis)
+    lat, up = np.array(lat_v), np.array(_norm_or(axis.cross(lat_v), Vector((0, 0, 1))))
+    d = P - H
+    along = d @ A
+    radial = np.linalg.norm(d - along[:, None] * A, axis=1)
+    back = np.maximum(0.0, -along - 0.06)
+    lim = rim + 0.07 + 0.45 * back
+    t = np.clip((radial - (lim - 0.05)) / 0.11, 0.0, 1.0)
+    total = np.clip((1.0 - _smooth_np(0.12, 0.40, back)) * (1.0 - t * t * (3 - 2 * t)), 0.0, 1.0)
+    total[(along > 0.10) | (along < -0.55)] = 0.0
+    x = d @ lat
+    side = np.where(x >= 0.0, 1.0, -1.0)
+    hand = 1.0 - _smooth_np(0.06, 0.12, np.maximum(0.0, -along))
+    k = np.where(total <= 0.001, 0.0, total * _smooth_np(0.03, 0.09, np.abs(x)))
+    wh, wf0 = k * hand, k * (1.0 - hand)
+    elbows = [np.array(_wrist_elbow(hub, axis, rim, sd)[1]) for sd in (1.0, -1.0)]
+    idx = np.flatnonzero((wh + wf0 > 0.001) | (np.min([np.linalg.norm(P - e, axis=1) for e in elbows], axis=0) < 0.25))
+    out = []
+    for a in angles:
+        turn = Quaternion(axis, max(-1.75, min(1.75, a)))
+        R = np.array(turn.to_matrix())
+        res = np.empty((len(idx), 3))
+        for sd in (1.0, -1.0):
+            m = np.flatnonzero(side[idx] == sd)
+            if not len(m):
+                continue
+            q, h_, f_ = P[idx[m]], wh[idx[m]], wf0[idx[m]]
+            hand_p = H + (q - H) @ R.T
+            w0, e = _wrist_elbow(hub, axis, rim, sd)
+            w1 = hub + turn @ (w0 - hub)
+            disp = w1 - w0
+            rise = max(disp.dot(Vector(up)), 0.0)
+            e1 = e + disp * 0.72 + lat_v * sd * rise * 0.25 - axis * rise * 0.15
+            d0 = _norm_or(w0 - e, axis)
+            aim = np.array(d0.rotation_difference(_norm_or(w1 - e1, axis)).to_matrix())
+            l0 = max((w0 - e).length, 1e-3)
+            stretch = (w1 - e1).length / l0
+            rel = q - np.array(e)
+            t = np.clip(rel @ np.array(d0) / l0, 0.0, 1.0)
+            ks = np.clip(1.0 + (stretch - 1.0) * t, 0.85, 1.2)
+            fore_p = np.array(e1) + (rel @ aim.T) * ks[:, None]
+            wf = f_ * _smooth_np(0.08, 0.45, t)
+            tot = h_ + wf
+            near_elbow = 1.0 - _smooth_np(0.06, 0.24, np.linalg.norm(rel, axis=1))
+            outboard = _smooth_np(rim * 0.55, rim * 0.85, (q - H) @ lat * sd)
+            shift = np.array(e1 - e) * (near_elbow * outboard * (1.0 - np.minimum(tot, 1.0)))[:, None]
+            share = np.divide(h_, tot, out=np.zeros_like(tot), where=tot > 0.001)[:, None]
+            mixed = fore_p + (hand_p - fore_p) * share
+            res[m] = q + (mixed - q) * np.where(tot > 0.001, np.minimum(tot, 1.0), 0.0)[:, None] + shift
+        out.append(res)
+    return idx, int((wh + wf0 > 0.01).sum()), out
+
+
+def world_of(o, stop=None):
+    """Where an object stands by its parents' own settings (up to `stop`, in whose space the answer is then). matrix_world is
+    only right after Blender has gone through the whole scene again: a quarter of a second each time on a full grid."""
+    m = o.matrix_basis.copy()
+    while o.parent is not None and o != stop:
+        m = o.matrix_parent_inverse @ m
+        o = o.parent
+        if o == stop:
+            return m
+        m = o.matrix_basis @ m
+    return m
+
+
 def rig_head(root, mapping, head, frames):
     """Parent the helmet to an empty at the neck and keyframe the empty with
     the studio's head pose (offset + rotation, car space)."""
@@ -153,14 +229,12 @@ def rig_head(root, mapping, head, frames):
     tops = [o for o in helmets if o.parent not in helmets]
     if not tops:
         return
-    bpy.context.view_layer.update()
-    root_inv = root.matrix_world.inverted()
     lo = Vector((1e9, 1e9, 1e9))
     hi = Vector((-1e9, -1e9, -1e9))
     for o in helmets:
         if o.type != "MESH":
             continue
-        m = root_inv @ o.matrix_world
+        m = world_of(o, root)
         for c in o.bound_box:
             p = m @ Vector(c)
             lo = Vector(map(min, lo, p))
@@ -177,12 +251,11 @@ def rig_head(root, mapping, head, frames):
     neck.matrix_parent_inverse.identity()
     neck.location = pivot
     neck.rotation_mode = "QUATERNION"
-    bpy.context.view_layer.update()
     for o in tops:
-        mw = o.matrix_world.copy()
+        at = world_of(o, root)
         o.parent = neck
-        o.matrix_parent_inverse = neck.matrix_world.inverted()
-        o.matrix_world = mw
+        o.matrix_parent_inverse = Matrix.Translation(pivot).inverted()
+        o.matrix_basis = at
     locs = [[], [], []]
     rots = [[], [], [], []]
     for h in head:
@@ -209,11 +282,9 @@ def rig_hands(scene, root, mapping, hands, frames):
     drivers = [o for o in drivers if o is not None and o.type == "MESH"]
     if not drivers:
         return
-    bpy.context.view_layer.update()
     hub = cv(hands["hub"])
     axis = cv(hands["axis"]).normalized()
     rim = float(hands.get("rim", 0.16))
-    root_inv = root.matrix_world.inverted()
     steer = [float(a) for a in (hands.get("steer") or [])]
     if not steer:
         return
@@ -223,27 +294,25 @@ def rig_hands(scene, root, mapping, hands, frames):
               if (i + 1 < len(HAND_ANGLES) and HAND_ANGLES[i + 1] > lo) and (i == 0 or HAND_ANGLES[i - 1] < hi)]
     moved = 0
     for o in drivers:
-        rel = root_inv @ o.matrix_world
+        rel = world_of(o, root)
         inv = rel.inverted()
         me = o.data
         if me.users > 1:
             o.data = me = me.copy()
-        rest = [rel @ v.co for v in me.vertices]
-        ws = [arm_weights(p, hub, axis, rim) for p in rest]
-        elbows = [_wrist_elbow(hub, axis, rim, sd)[1] for sd in (1.0, -1.0)]
-        idx = [i for i, p in enumerate(rest)
-               if ws[i][0] + ws[i][1] > 0.001 or min((p - e).length for e in elbows) < 0.25]
-        moved += sum(1 for w in ws if w[0] + w[1] > 0.01)
+        rest = np.empty(3 * len(me.vertices), dtype=np.float32)
+        me.vertices.foreach_get("co", rest)
+        M, I = np.array(rel), np.array(inv)
+        idx, follow, places = arm_bake(rest.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3], hub, axis, rim, angles)
+        moved += follow
         if o.data.shape_keys is None:
             o.shape_key_add(name="Basis", from_mix=False)
-        for a in angles:
+        for a, place in zip(angles, places):
             sk = o.shape_key_add(name=f"steer_{a:+.2f}", from_mix=False)
             # all points at once: setting them one by one made Blender flag the
             # whole scene as changed for each vertex (4 s a car)
-            co = np.empty(3 * len(rest), dtype=np.float32)
+            co = np.empty(len(rest), dtype=np.float32)
             sk.data.foreach_get("co", co)
-            for i in idx:
-                co[3 * i:3 * i + 3] = inv @ arm_deform(rest[i], ws[i], hub, axis, rim, a)
+            co.reshape(-1, 3)[idx] = place @ I[:3, :3].T + I[:3, 3]
             sk.data.foreach_set("co", co)
             sk.slider_min = 0.0
             sk.slider_max = 1.0
@@ -338,10 +407,21 @@ def descends(obj, root):
     return False
 
 
-def descendants(obj):
+def child_map():
+    """parent name -> children. (obj.children goes through every object of the file each time it's asked.)"""
+    kids = {}
+    for o in bpy.data.objects:
+        p = o.parent
+        if p is not None:
+            kids.setdefault(p.name, []).append(o)
+    return kids
+
+
+def descendants(obj, kids=None):
+    kids = child_map() if kids is None else kids
     out = [obj]
-    for c in obj.children:
-        out.extend(descendants(c))
+    for c in kids.get(obj.name, ()):
+        out.extend(descendants(c, kids))
     return out
 
 
@@ -1142,6 +1222,25 @@ def _terrain_bvhs(track_objs):
 
 def _ground_z(bvhs, xy, top=3000.0):
     """Highest terrain surface under each XY (NaN where none)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import native
+    L = native.lib("ground")
+    if L is not None and len(xy) > 200:
+        import ctypes
+        tris = []
+        for o, _bvh, _mw, _mi in bvhs:
+            me = o.data
+            me.calc_loop_triangles()
+            co, tv = np.empty(3 * len(me.vertices), np.float32), np.empty(3 * len(me.loop_triangles), np.int32)
+            me.vertices.foreach_get("co", co)
+            me.loop_triangles.foreach_get("vertices", tv)
+            M = np.array(o.matrix_world)
+            tris.append((co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3])[tv].astype(np.float32))
+        tris, pts, z = np.concatenate(tris).reshape(-1, 9), np.ascontiguousarray(xy, np.float64), np.empty(len(xy))
+        if not L.top_z(ctypes.c_void_p(tris.ctypes.data), ctypes.c_long(len(tris)), ctypes.c_void_p(pts.ctypes.data), ctypes.c_long(len(pts)),
+                       ctypes.c_void_p(z.ctypes.data), native.THREADS):
+            z[(z < -1e29) | (z > top)] = np.nan
+            return z
     z = np.full(len(xy), np.nan)
     down = Vector((0, 0, -1))
     for o, bvh, mw, mi in bvhs:
@@ -1939,6 +2038,25 @@ def _tree_library():
     if not os.path.exists(jf):
         return None, []
     idx = json.load(open(jf))
+    import hashlib
+    lods = os.environ.get("LMU_TREE_LODS", "0,1,2")
+    key = hashlib.md5(json.dumps([lods, os.environ.get("LMU_CHEAP_FOLIAGE", "1"), bpy.app.version_string, 2, sorted(
+        (f, os.path.getsize(os.path.join(d, f)), int(os.path.getmtime(os.path.join(d, f)))) for f in os.listdir(d) if f.endswith((".glb", ".json")) and ".fast." not in f)]).encode()).hexdigest()[:12]
+    kept = os.path.join(os.path.expanduser("~/.cache/lmu-replay-studio"), f"tree_library_{key}.blend")
+    if os.path.exists(kept):
+        try:
+            with bpy.data.libraries.load(kept, link=False) as (src, dst):
+                dst.collections = ["lmu_tree_lib"]
+            col = dst.collections[0]
+            bpy.context.scene.collection.children.link(col)
+            col.hide_render = col.hide_viewport = True
+            info = [(var, lod, idx[var]["height"], idx[var]["width"], idx[var].get("kind", "conifer")) for var in sorted(idx)
+                    for lod in [int(x) for x in lods.split(",") if x.strip()] if col.objects.get(f"tree_{var}_lod{lod}")]
+            if len(info) == len(col.objects):
+                return col, info
+            bpy.data.collections.remove(col)
+        except Exception as e:  # noqa: BLE001
+            print(f"kept tree library not usable ({e}): made again", flush=True)
     col = bpy.data.collections.new("lmu_tree_lib")
     bpy.context.scene.collection.children.link(col)
     lay = bpy.context.view_layer.layer_collection.children[col.name]
@@ -1978,6 +2096,28 @@ def _tree_library():
                     bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.material_index in dead], context="FACES")
                     bm.to_mesh(o.data)
                     bm.free()
+                # and thin branches melted together into sheets of bark up to a metre wide: big dark triangles hanging in the
+                # crown, flashing as the light went over them. A branch is never 8 cm wide this far from the trunk
+                me, bark = o.data, [k for k, m in enumerate(o.data.materials) if m and re.search("bark|branch|trunk", m.name, re.I)]
+                me.calc_loop_triangles()
+                co, lv = np.empty(3 * len(me.vertices), np.float32), np.empty(len(me.loops), np.int32)
+                me.vertices.foreach_get("co", co)
+                me.loops.foreach_get("vertex_index", lv)
+                mi, ls = np.empty(len(me.polygons), np.int32), np.empty(len(me.polygons), np.int32)
+                me.polygons.foreach_get("material_index", mi)
+                me.polygons.foreach_get("loop_start", ls)
+                t = co.reshape(-1, 3)[lv[ls[:, None] + np.arange(3)]]
+                side = np.linalg.norm(t - np.roll(t, 1, 1), axis=2).max(1)
+                wide = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1) / np.maximum(side, 1e-6)
+                sheet = np.isin(mi, bark) & (wide > 0.08) & (np.linalg.norm(t.mean(1)[:, :2], axis=1) > 0.5)
+                if sheet.any():
+                    import bmesh
+                    bm = bmesh.new()
+                    bm.from_mesh(me)
+                    bm.faces.ensure_lookup_table()
+                    bmesh.ops.delete(bm, geom=[bm.faces[int(k)] for k in np.flatnonzero(sheet)], context="FACES")
+                    bm.to_mesh(me)
+                    bm.free()
             for m in o.data.materials:
                 if m and m.use_nodes:
                     try:
@@ -1988,9 +2128,58 @@ def _tree_library():
                 for m in o.data.materials:
                     cheap_cutouts(m)
             info.append((var, lod, e["height"], e["width"], e.get("kind", "conifer")))
+    try:
+        os.makedirs(os.path.dirname(kept), exist_ok=True)
+        bpy.data.libraries.write(kept + ".tmp", {col}, path_remap="ABSOLUTE", fake_user=True, compress=False)
+        os.replace(kept + ".tmp", kept)
+    except Exception as e:  # noqa: BLE001
+        print(f"tree library not kept: {e}", flush=True)
     col.hide_render = True
     col.hide_viewport = True
     return col, info
+
+
+def flat_trees(lib, P, idx, scale, yaw, cams=None):
+    """The far trees (two crossed cards each) as one plain mesh per kind. As copies of an object, a few hundred thousand of
+    them were gone through again for every frame of a video (several seconds); a mesh that stands still is sent once."""
+    out = []
+    for k in np.unique(idx):
+        b, sel = lib[k].data, np.flatnonzero(idx == k)
+        n, nv, nl, nf = len(sel), len(b.vertices), len(b.loops), len(b.polygons)
+        bv, nr, uv = np.empty(nv * 3, np.float32), np.empty(nl * 3, np.float32), np.empty(nl * 2, np.float32)
+        ls, lv = np.empty(nf, np.int32), np.empty(nl, np.int32)
+        b.vertices.foreach_get("co", bv)
+        b.corner_normals.foreach_get("vector", nr)
+        b.uv_layers[0].data.foreach_get("uv", uv)
+        b.polygons.foreach_get("loop_start", ls)
+        b.loops.foreach_get("vertex_index", lv)
+        c, d = np.cos(yaw[sel]), np.sin(yaw[sel])
+        R = np.zeros((n, 3, 3), np.float32)
+        R[:, 0, 0], R[:, 0, 1], R[:, 1, 0], R[:, 1, 1], R[:, 2, 2] = c, -d, d, c, 1
+        V = np.einsum("nij,vj->nvi", R, bv.reshape(-1, 3)) * scale[sel][:, None, None] + P[sel][:, None]
+        each = np.arange(n, dtype=np.int32)[:, None]
+        me = bpy.data.meshes.new(f"lmu_flat_{lib[k].name}")
+        me.vertices.add(n * nv)
+        me.vertices.foreach_set("co", V.astype(np.float32).ravel())
+        me.loops.add(n * nl)
+        me.loops.foreach_set("vertex_index", (lv[None] + each * nv).ravel())
+        me.polygons.add(n * nf)
+        me.polygons.foreach_set("loop_start", (ls[None] + each * nl).ravel())
+        me.uv_layers.new(name=b.uv_layers[0].name).data.foreach_set("uv", np.tile(uv, n))
+        me.attributes.new("custom_normal", "FLOAT_VECTOR", "CORNER").data.foreach_set("vector", np.einsum("nij,vj->nvi", R, nr.reshape(-1, 3)).astype(np.float32).ravel())
+        me.update(calc_edges=True)
+        for m in b.materials:
+            me.materials.append(m)
+        ob = bpy.data.objects.new(me.name, me)
+        bpy.context.scene.collection.objects.link(ob)
+        light_foliage(ob)
+        if cams is not None and len(cams):
+            # how near the nearest one ever gets: its picture is made no sharper than that shows (texture_fit.py). A tree 20
+            # pixels high drawn from a 512 pixel picture is a lottery, drawn anew each frame: the woods flickered
+            Q = P[sel]
+            ob["lmu_near_m"] = float(min(np.linalg.norm(Q - c_, axis=1).min() for c_ in cams[::max(1, len(cams) // 60)]))
+        out.append(ob)
+    return out
 
 
 def replace_trees(shot, track_objs):
@@ -2158,6 +2347,12 @@ def replace_trees(shot, track_objs):
     # 3D (light version) out to LMU_TREE_3D_M as the lens sees it; flat cards only past that
     lod = np.where(d < near_m * 0.25, 0, np.where(d < float(os.environ.get("LMU_TREE_3D_M", "1200")), 1, 2))
     idx = np.array([slot.get((v, int(l)), slot.get((v, 1), slot.get((v, 0)))) for v, l in zip(V_all, lod)], dtype=np.int32)
+    counts, S_all, R_all = [int((lod == k).sum()) for k in range(3)], np.array(S_all, np.float32), np.array(R_all, np.float32)
+    if os.environ.get("LMU_FLAT_TREES", "1") != "0":
+        far = np.isin(idx, [k for k, (_v, l, *_) in enumerate(info) if l == 2])
+        flat_trees(sorted(col.objects, key=lambda o: o.name), P[far], idx[far], S_all[far], R_all[far],
+                   np.array([tuple(cv(c_[0:3])) for c_ in shot.get("camera") or []]))
+        P, idx, S_all, R_all = P[~far], idx[~far], S_all[~far], R_all[~far]
     me = bpy.data.meshes.new("lmu_trees")
     me.vertices.add(len(P))
     me.vertices.foreach_set("co", P.astype(np.float32).ravel())
@@ -2201,8 +2396,8 @@ def replace_trees(shot, track_objs):
     names = [f"tree_{v}_lod{l}" for v, l, *_ in info]
     if sorted(names) != names:
         print("tree library order differs from name order; instance picks may be off", flush=True)
-    print(f"trees: {cards} billboard cards -> {len(P)} scanned trees "
-          f"(LOD0 {int((lod == 0).sum())}, LOD1 {int((lod == 1).sum())}, cards {int((lod == 2).sum())}); "
+    print(f"trees: {cards} billboard cards -> {sum(counts)} scanned trees "
+          f"(LOD0 {counts[0]}, LOD1 {counts[1]}, cards {counts[2]}); "
           f"{n_fill} of them filling the woods on the hills", flush=True)
     return ob
 
@@ -2932,9 +3127,12 @@ def add_game_clouds(scene, sun, center, coverage=0.7, seed=7):
             bf = max(0.0, sun.dot(dirv))        # sun behind the cloud -> silver lining
             back = narrow_s * bf ** narrow_p + wide_s * bf ** wide_p
             m = material(name, weights, back, day)
-            bpy.ops.mesh.primitive_plane_add(size=1.0, location=pos)
-            o = bpy.context.active_object
-            o.name = f"cloud_{name}_{count}"
+            me = bpy.data.meshes.new(f"cloud_{name}_{count}")
+            me.from_pydata([(-.5, -.5, 0), (.5, -.5, 0), (-.5, .5, 0), (.5, .5, 0)], [], [(0, 1, 3, 2)])
+            me.uv_layers.new(name="UVMap").data.foreach_set("uv", [0, 0, 1, 0, 1, 1, 0, 1])
+            o = bpy.data.objects.new(f"cloud_{name}_{count}", me)
+            scene.collection.objects.link(o)
+            o.location = pos
             o.scale = (size, size * 0.6, 1)
             o.rotation_mode = "QUATERNION"
             o.rotation_quaternion = mathutils.Matrix((right, top, front)).transposed().to_quaternion()
@@ -3044,14 +3242,35 @@ def is_game_asset(path):
     return path.endswith(".blend") or "_full_textured" in path or "/batch_output/Vehicles/" in path
 
 
+_PRELOADED = {}
+
+
+def preload_cars(shot):
+    """The game cars' files, read while the scene is still empty: with a track in memory (a thousand objects, 2 GB of
+    pictures) each one takes five times as long. Their parts get a number behind the name, so the track keeps its plain ones."""
+    t0 = time.time()
+    for path in dict.fromkeys(c.get("model") for c in shot.get("cars") or []):
+        if path and path.endswith(".blend") and os.path.exists(path):
+            with bpy.data.libraries.load(path, link=False) as (src, dst):
+                dst.objects = list(src.objects)
+            _PRELOADED[path] = [o for o in dst.objects if o is not None]
+    # (not the pictures: a livery finds the ones it replaces by their file names)
+    for kind in ("materials", "meshes", "node_groups", "objects", "lights", "textures"):
+        for x in list(getattr(bpy.data, kind)):
+            x.name = re.sub(r"\.\d{3}$", "", x.name) + ".001"
+    print(f"cars: {len(_PRELOADED)} models read in {time.time() - t0:.1f} s", flush=True)
+
+
 def load_model(path):
     """Import a .glb, or append every object of a .blend (keeps its lights,
     custom properties and drivers)."""
     if not path.endswith(".blend"):
         return import_gltf(path)
-    with bpy.data.libraries.load(path, link=False) as (src, dst):
-        dst.objects = list(src.objects)
-    objs = [o for o in dst.objects if o is not None]
+    objs = _PRELOADED.pop(path, None)
+    if objs is None:
+        with bpy.data.libraries.load(path, link=False) as (src, dst):
+            dst.objects = list(src.objects)
+        objs = [o for o in dst.objects if o is not None]
     coll = bpy.context.scene.collection
     for o in objs:
         coll.objects.link(o)
@@ -4078,7 +4297,7 @@ def headlight_beam(ld, ob=None):
     up = Vector((0.0, 1.0, 0.0))
     if ob is not None:
         try:
-            up = ob.matrix_world.to_3x3().inverted() @ Vector((0.0, 0.0, 1.0))
+            up = world_of(ob).to_3x3().inverted() @ Vector((0.0, 0.0, 1.0))
         except Exception:  # noqa: BLE001
             pass
     # the beam is levelled on the car's horizontal forward, not the lamp's
@@ -4502,9 +4721,13 @@ def _car_axes(root, path, frames_n, fps):
     i = int(np.argmax(sp))
     if sp[i] < 5.0:
         return None
-    sc = bpy.context.scene
-    sc.frame_set(i + 1)
-    fw = root.matrix_world.to_3x3().inverted() @ Vector(tuple(vel[i])).normalized()
+    fr = next((c_["frames"][i] for r_, c_ in CAR_ROOTS if r_ == root and i < len(c_["frames"])), None)
+    if fr is None:
+        bpy.context.scene.frame_set(i + 1)
+        turn = root.matrix_world.to_quaternion()
+    else:
+        turn = cq(fr[3:7])
+    fw = turn.inverted() @ Vector(tuple(vel[i])).normalized()
     fw.normalize()
     _AXES[root.name] = fw
     return fw
@@ -4513,7 +4736,6 @@ def _car_axes(root, path, frames_n, fps):
 def _exhaust_tips(objs, root):
     """Exhaust pipe ends in the root's frame: the polygons of materials named
     like exhausts, the rear-most points of each cluster."""
-    inv = root.matrix_world.inverted()
     pts = []
     for o in objs:
         if o.type != "MESH":
@@ -4522,7 +4744,7 @@ def _exhaust_tips(objs, root):
                if s.material and any(w in s.material.name.lower() for w in ("exhaust", "echap", "exhst", "muffler"))]
         if not idx:
             continue
-        M = inv @ o.matrix_world
+        M = world_of(o, root)
         for p in o.data.polygons:
             if p.material_index in idx:
                 pts.append(M @ p.center)
@@ -4696,13 +4918,13 @@ def exhaust_flames(scene, objs, root, car, path, n, fps, frames, pipes=()):
         length, strength = length * 2.0, strength * 1.5
     mat = _flame_material()
     for e, way in pipes or [(e, -fw) for e, _c in ends[:2]]:
-        bpy.ops.mesh.primitive_cone_add(vertices=24, radius1=0.035, radius2=0.006, depth=1.0)
-        ob = bpy.context.active_object
-        for poly in ob.data.polygons:
-            poly.use_smooth = True
-        ob.name = f"fx_flame_{car.get('id')}"
-        for v in ob.data.vertices:          # cone base at the pipe, tip 1 unit out along +Z
-            v.co.z += 0.5
+        me, ring = bpy.data.meshes.new("fx_flame"), [2 * math.pi * k_ / 24 for k_ in range(24)]
+        # cone base at the pipe, tip 1 unit out along +Z
+        me.from_pydata([(q * math.sin(a), q * math.cos(a), z) for q, z in ((0.035, 0.0), (0.006, 1.0)) for a in ring], [],
+                       [(k_ + 24, (k_ + 1) % 24 + 24, (k_ + 1) % 24, k_) for k_ in range(24)] + [tuple(range(24)), tuple(range(47, 23, -1))])
+        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+        ob = bpy.data.objects.new(f"fx_flame_{car.get('id')}", me)
+        scene.collection.objects.link(ob)
         ob.data.materials.append(mat.copy())
         ob.parent = root
         ob.location = e + way * 0.01
@@ -4783,11 +5005,10 @@ def heat_haze(scene, objs, root, car, path, n, fps, frames):
     fw = _car_axes(root, path, n, fps)
     if fw is None:
         return 0
-    inv = root.matrix_world.inverted()
     pts = []
     for o in objs:
         if o.type == "MESH" and len(o.data.vertices) > 50 and "glass" not in o.name.lower():
-            M = inv @ o.matrix_world
+            M = world_of(o, root)
             vs = o.data.vertices
             step = max(1, len(vs) // 400)
             pts += [M @ vs[i].co for i in range(0, len(vs), step)]
@@ -4814,9 +5035,12 @@ def heat_haze(scene, objs, root, car, path, n, fps, frames):
         boxes.append((c, (0.6, 0.5, 0.25), 0.25))
     t_ = np.arange(n) / fps
     for c, (w, l, h), s in boxes:
-        bpy.ops.mesh.primitive_cube_add(size=1.0)
-        ob = bpy.context.active_object
-        ob.name = f"fx_haze_{car.get('id')}"
+        me = bpy.data.meshes.new("fx_haze")
+        k_ = (-0.5, 0.5)
+        me.from_pydata([(x, y, z) for x in k_ for y in k_ for z in k_], [],
+                       [(0, 1, 3, 2), (2, 3, 7, 6), (6, 7, 5, 4), (4, 5, 1, 0), (2, 6, 4, 0), (7, 3, 1, 5)])
+        ob = bpy.data.objects.new(f"fx_haze_{car.get('id')}", me)
+        scene.collection.objects.link(ob)
         ob.parent = root
         ob.location = c
         ob.rotation_mode = "QUATERNION"
@@ -5019,7 +5243,7 @@ def render_dash_frames(dash, out_dir, car_id):
     d = os.path.join(out_dir, f"dash_{car_id}")
     src = os.path.join(out_dir, f"dash_{car_id}.json")
     with open(src, "w") as fh:
-        json.dump(dash, fh)
+        fh.write(json.dumps(dash))       # (dump() to a file goes through slow Python code)
     tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash_frames.py")
     r = subprocess.run(["python3", tool, src, d], capture_output=True, text=True)
     if r.returncode != 0:
@@ -5331,6 +5555,174 @@ def apply_plate(objs, plate):
             slot.material = done[m.name]
 
 
+def readable_uv(me, name="lmu_panel"):
+    """A copy of a mesh's first UV set in which no face shows its picture as in a mirror (one side of the car does)."""
+    if name in me.uv_layers:
+        return
+    old = me.uv_layers[0].name
+    new = me.uv_layers.new(name=name, do_init=False)
+    uv = np.empty(2 * len(me.loops), np.float32)
+    me.uv_layers[old].data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2)
+    for p in me.polygons:
+        k = np.arange(p.loop_start, p.loop_start + p.loop_total)
+        q, r_ = uv[k], uv[np.roll(k, -1)]
+        if (q[:, 0] * r_[:, 1] - r_[:, 0] * q[:, 1]).sum() < 0:
+            uv[k, 0] = 1.0 - uv[k, 0]
+    me.uv_layers[name].data.foreach_set("uv", uv.ravel())
+
+
+def side_panels(objs, panel, n, frames):
+    """The LED panels on the car's sides, lit with what the studio worked out they say (crates/studio/src/panels.rs): one
+    picture for each thing said during the shot, switched on its frame."""
+    files, which = panel["files"], np.array(panel["frames"][:n] + panel["frames"][-1:] * max(0, n - len(panel["frames"])))
+    if not len(which):
+        return 0
+    ext = {m.name for o in objs for m in (x.material for x in getattr(o, "material_slots", [])) if m and m.name.upper().startswith("DISPLAY_PANEL_EXT")}
+    made, dark = {}, None
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or not m.node_tree:
+                continue
+            u = m.name.upper()
+            if u.startswith("DISPLAYPANEL") and ext:         # the game's empty screen in front of the LEDs
+                if dark is None:
+                    dark = bpy.data.materials.new("lmu_panel_clear")
+                    dark.use_nodes = True
+                    nt = dark.node_tree
+                    nt.nodes.clear()
+                    nt.links.new(nt.nodes.new("ShaderNodeBsdfTransparent").outputs[0], nt.nodes.new("ShaderNodeOutputMaterial").inputs["Surface"])
+                slot.link, slot.material = "OBJECT", dark
+            elif u.startswith("DISPLAY_PANEL_EXT") or u.startswith("DISPLAYPANEL"):
+                readable_uv(o.data)
+                if m.name not in made:
+                    c = m.copy()
+                    nt, bs = c.node_tree, principled(c)
+                    if bs is None:
+                        continue
+                    last, at = None, nt.nodes.new("ShaderNodeUVMap")
+                    at.uv_map = "lmu_panel"
+                    for i in sorted(set(which.tolist())):
+                        t = nt.nodes.new("ShaderNodeTexImage")
+                        t.image = bpy.data.images.load(files[i], check_existing=True)
+                        nt.links.new(at.outputs[0], t.inputs["Vector"])
+                        if last is None:
+                            last = t.outputs["Color"]
+                            continue
+                        mx = nt.nodes.new("ShaderNodeMixRGB")
+                        nt.links.new(last, mx.inputs[1])
+                        nt.links.new(t.outputs["Color"], mx.inputs[2])
+                        on = (which == i).astype(float)
+                        for k in [0] + [int(k) for k in np.flatnonzero(np.diff(on)) + 1]:
+                            mx.inputs[0].default_value = on[k]
+                            mx.inputs[0].keyframe_insert("default_value", frame=int(frames[0]) + k)
+                        last = mx.outputs[0]
+                    ad = nt.animation_data
+                    for fc in action_curves(ad.action) if ad and ad.action else []:
+                        if "MixRGB" in fc.data_path or "Mix" in fc.data_path:
+                            for kp in fc.keyframe_points:
+                                kp.interpolation = "CONSTANT"
+                    nt.links.new(last, bs.inputs["Emission Color"])
+                    # full brightness by day (the game: 25 by day, 5 at night), so that it reads in the sun
+                    bs.inputs["Emission Strength"].default_value = float(os.environ.get("LMU_PANEL", "14" if DAYLIGHT > 0.5 else "3"))
+                    made[m.name] = c
+                slot.link, slot.material = "OBJECT", made[m.name]
+    return len(made)
+
+
+_PLAIN_ALC = re.compile(r"^(720|C8GT3|ARM_V_GT3|bmwm4gt3)_Alc_alb", re.I)
+
+
+def alcantara(objs):
+    """The dash top of the McLaren, Corvette, Vantage, BMW: the game puts one smooth, scratched picture over the whole of it,
+    a metre wide, which from the driver's eye is a blurred grey sheet. The same studio's Ferrari 296 has a real close-up of
+    the cloth: that, at its true size (a 25 cm piece, repeated), with the old picture's wear left faintly on top."""
+    base = os.path.expanduser(os.path.join(os.environ.get("LMU_ASSETS", "~/lmu-analysis"), "batch_output", "Vehicles"))
+    pic = next(iter(sorted(glob.glob(os.path.join(base, "Ferrari_296GT3_2023", "Textures", "*__car", "files", "F296LMGT3_Alc_Alb__color.png")))), None)
+    if pic is None:
+        return 0
+    done = set()
+    for o in objs:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or not m.node_tree or m.name in done:
+                continue
+            nt = m.node_tree
+            old = next((n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image and _PLAIN_ALC.match(n.image.name)), None)
+            bs = principled(m)
+            if old is None or bs is None or not old.outputs["Color"].links or m.get("lmu_alcantara"):
+                continue                                      # (cars of one kind share the material)
+            m["lmu_alcantara"] = True
+            done.add(m.name)
+            N, L = nt.nodes.new, nt.links.new
+            tc, mp = N("ShaderNodeTexCoord"), N("ShaderNodeMapping")
+            mp.inputs["Scale"].default_value = (3.2, 3.2, 3.2)
+            L(tc.outputs["Object"], mp.inputs["Vector"])
+            t = N("ShaderNodeTexImage")
+            t.image = bpy.data.images.load(pic, check_existing=True)
+            t.projection, t.projection_blend = "BOX", 0.25
+            L(mp.outputs[0], t.inputs["Vector"])
+            to = [l.to_socket for l in old.outputs["Color"].links]
+            rough = N("ShaderNodeBrightContrast")             # the weave stands out: deep between the tufts
+            rough.inputs["Bright"].default_value, rough.inputs["Contrast"].default_value = -0.05, 1.3
+            L(t.outputs["Color"], rough.inputs["Color"])
+            # the nap lies one way here and another there, a hand's stroke wide: lighter and darker patches with soft edges
+            nap = []
+            for size, detail, squash, lo, hi in ((9.0, 5.0, (1.0, 0.35, 1.0), 0.5, 1.45), (38.0, 4.0, (1.0, 1.0, 1.0), 0.65, 1.35), (900.0, 2.0, (1.0, 1.0, 1.0), 0.3, 1.7)):
+                w_, z_, v_ = N("ShaderNodeMapping"), N("ShaderNodeTexNoise"), N("ShaderNodeMapRange")
+                w_.inputs["Scale"].default_value = squash
+                L(tc.outputs["Object"], w_.inputs["Vector"])
+                L(w_.outputs[0], z_.inputs["Vector"])
+                z_.inputs["Scale"].default_value, z_.inputs["Detail"].default_value = size, detail
+                v_.inputs["From Min"].default_value, v_.inputs["From Max"].default_value = 0.33, 0.67
+                v_.inputs["To Min"].default_value, v_.inputs["To Max"].default_value = lo, hi
+                L(z_.outputs[0], v_.inputs["Value"])
+                nap.append(v_.outputs[0])
+            for k_ in nap[1:]:
+                x_ = N("ShaderNodeMath")
+                x_.operation = "MULTIPLY"
+                L(nap[0], x_.inputs[0])
+                L(k_, x_.inputs[1])
+                nap[0] = x_.outputs[0]
+            wear = N("ShaderNodeMixRGB")
+            wear.blend_type = "OVERLAY"
+            wear.inputs[0].default_value = 0.35
+            L(rough.outputs["Color"], wear.inputs[1])
+            L(old.outputs["Color"], wear.inputs[2])
+            dark = N("ShaderNodeMixRGB")                      # near black, as race cars have it against reflections
+            dark.blend_type = "MULTIPLY"
+            dark.inputs[0].default_value = 1.0
+            tint = N("ShaderNodeMixRGB")
+            tint.blend_type = "MULTIPLY"
+            tint.inputs[0].default_value = 1.0
+            tint.inputs[1].default_value = (0.27, 0.265, 0.26, 1.0)
+            L(nap[0], tint.inputs[2])
+            L(tint.outputs[0], dark.inputs[2])
+            L(wear.outputs[0], dark.inputs[1])
+            for k in to:
+                L(dark.outputs[0], k)
+            bump = N("ShaderNodeBump")
+            bump.inputs["Strength"].default_value = 0.1        # (deeper looks like leather)
+            bump.inputs["Distance"].default_value = 0.0006
+            L(t.outputs["Color"], bump.inputs["Height"])
+            L(bump.outputs[0], bs.inputs["Normal"])
+            for l in list(bs.inputs["Roughness"].links) + list(bs.inputs["Metallic"].links):
+                nt.links.remove(l)
+            bs.inputs["Roughness"].default_value, bs.inputs["Metallic"].default_value = 1.0, 0.0
+            if "Specular IOR Level" in bs.inputs:             # cloth has no shine of its own: that made it plastic
+                bs.inputs["Specular IOR Level"].default_value = 0.0
+            if "Sheen Weight" in bs.inputs:                   # the soft light short fibres catch: nearly all you see of black cloth
+                k_ = N("ShaderNodeMath")
+                k_.operation, k_.inputs[1].default_value = "MULTIPLY", 0.055
+                L(nap[0], k_.inputs[0])
+                L(k_.outputs[0], bs.inputs["Sheen Weight"])
+                bs.inputs["Sheen Roughness"].default_value = 0.6
+    if done:
+        print(f"alcantara: {sorted(done)}", flush=True)
+    return len(done)
+
+
 def solid_rims(objs):
     """Sharp rims / spokes are solid: some (McLaren front rims) carry other data
     in alpha, which made them see-through."""
@@ -5475,13 +5867,23 @@ def lift_decals(objs):
         print(f"decal layers lifted off their surfaces: {n} meshes", flush=True)
 
 
+_JSON = {}
+
+
+def json_file(p):
+    """A json file, read once (every car asks for the same telemetry)."""
+    if p not in _JSON:
+        _JSON[p] = json.load(open(p))
+    return _JSON[p]
+
+
 def telemetry_vert_g(shot, car, times):
     """The player's car vertical G (LMU telemetry, models/telemetry/<replay>.json)
     at `times` (session seconds), if this is that car; else None."""
     try:
         stem = os.path.splitext(shot.get("replay", ""))[0]
         p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "telemetry", stem + ".json")
-        j = json.load(open(p))
+        j = json_file(p)
         who = (j.get("driver") or "").split("#")[0].strip().lower()
         name = (car.get("name") or "").split("#")[0].strip().lower()
         if not who or not name or (who not in name and name not in who):
@@ -6099,6 +6501,12 @@ def _smoke_dir():
     return d
 
 
+def _baked_billows():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import native
+    return native.lib("air") is not None
+
+
 def _smoke_material():
     m = bpy.data.materials.get("lmu_fx_smoke")
     if m:
@@ -6113,6 +6521,10 @@ def _smoke_material():
     # light tan gravel dust (renders turn on volume bounces when there's dust)
     vol.inputs["Color"].default_value = (0.88, 0.80, 0.68, 1.0)
     vol.inputs["Anisotropy"].default_value = 0.25
+    if _baked_billows():        # (the fine detail is in the grid already: _smoke_cloud)
+        vol.inputs["Density"].default_value = float(os.environ.get("LMU_DUST_DENSITY", "4.0"))
+        L(vol.outputs[0], out.inputs["Volume"])
+        return m
     # gentle fine detail on top of the simulated billows (no hard thresholds)
     geo = N("ShaderNodeNewGeometry")
     nz = N("ShaderNodeTexNoise")
@@ -6169,6 +6581,9 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6,
     except Exception:  # noqa: BLE001
         return None
     from concurrent.futures import ThreadPoolExecutor
+    import ctypes
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import native
     rng = np.random.default_rng(1000 + seed)
     parts = []                     # (frame offsets k, centres (L,3), sigma (L,), mass (L,))
     for tr in tracks:
@@ -6215,11 +6630,15 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6,
     lo = allc.min(0) - 3.0 * smax
     hi = allc.max(0) + 3.0 * smax
     ext = hi - lo
-    vs = max(0.1, float((ext[0] * ext[1] * ext[2] / 2.5e6) ** (1 / 3)))
+    vs = max(0.1, float((ext[0] * ext[1] * ext[2] / 5e6) ** (1 / 3)))
     dims = np.maximum(1, np.ceil(ext / vs).astype(int))
     d = os.path.join(_smoke_dir(), f"c{_SMOKE_N[0]:03d}")
     _SMOKE_N[0] += 1
     os.makedirs(d, exist_ok=True)
+    billow = None
+    if native.lib("air") is not None:
+        billow, lo_ = np.empty(tuple(dims), np.float32), np.asarray(lo, np.float64)
+        native.lib("air").billow(ctypes.c_void_p(lo_.ctypes.data), ctypes.c_double(vs), *(int(x_) for x_ in dims), ctypes.c_void_p(billow.ctypes.data), native.THREADS)
     if car_box:
         gx = (lo[0] + (np.arange(dims[0]) + 0.5) * vs).astype(np.float32)[:, None, None]
         gy = (lo[1] + (np.arange(dims[1]) + 0.5) * vs).astype(np.float32)[None, :, None]
@@ -6236,6 +6655,11 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6,
             b0 = np.clip(np.floor((q - r_).min(0)).astype(int), 0, dims - 1)
             b1 = np.clip(np.ceil((q + r_).max(0)).astype(int) + 2, b0 + 1, dims)
         grid = np.zeros(tuple(b1 - b0), dtype=np.float32)
+        lib_ = native.lib("air")
+        if lib_ is not None and len(q):
+            q_, sv_, mm_ = (np.ascontiguousarray(x_, np.float32) for x_ in (q - b0, sv, mm))
+            lib_.splat(ctypes.c_long(len(q_)), *(ctypes.c_void_p(x_.ctypes.data) for x_ in (q_, sv_, mm_, grid)), *(int(x_) for x_ in grid.shape))
+            q = q[:0]
         # puffs of about one size together: put down as points, then blurred once to that size
         size = np.round(np.log(sv / 0.5) / math.log(1.18)).astype(int)
         for z in np.unique(size) if len(q) else ():
@@ -6280,6 +6704,8 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6,
             inside = (np.clip((2.5 - lf) / 0.4, 0, 1) * np.clip((1.1 - ls) / 0.3, 0, 1)
                       * np.clip((1.35 - h) / 0.3, 0, 1))
             grid *= (1.0 - inside).astype(np.float32)
+        if billow is not None:
+            grid *= billow[tuple(slice(*x_) for x_ in zip(b0, b1))]
         if air is not None:
             air.bodies(lo, vs, b0, grid, f0 - 1 + k)
         fg = vdb.FloatGrid()
@@ -6290,7 +6716,7 @@ def _smoke_cloud(f0, tracks, seed=0, car_box=None, mat=None, subs=8, dilute=1.6,
                                                          [float(lo[0]), float(lo[1]), float(lo[2]), 1]])
         vdb.write(os.path.join(d, f"dust_{k + 1:04d}.vdb"), grids=[fg])
 
-    with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as ex:
+    with ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         list(ex.map(one_frame, range(n_fr)))
     vol = bpy.data.volumes.new(f"fx_smoke_{f0}")
     vol.filepath = os.path.join(d, "dust_0001.vdb")
@@ -6656,6 +7082,7 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     # cloud that billows, grows and hangs (Portimao night reference)
     kdu = shake_setting("dust", 1.0)
     n_du = 0
+    clouds = []
     ggrid = kerb_grid(track_objs, GRAVEL_WORDS) if kdu > 0 else {}
     if ggrid:
         for c, path in enumerate(car_paths):
@@ -6698,14 +7125,36 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                 if group and end:
                     FX_EVENTS.append(("dust", g_start + 1, c))
                     bits = car_air.carry(air, c, *(np.concatenate([g_[q] for g_ in group]) for q in range(5)), seed=n_du)
-                    _smoke_cloud(g_start + 1, [], n_du, bits=[(b_ - g_start, *x_) for b_, *x_ in bits], air=air)
+                    clouds.append((g_start, bits))
                     n_du += 1
                     if n_du > 40:
                         break
                     group, g_start = [], None
                 if n_du > 60:
                     break
-    print(f"gravel dust: {n_du} clouds (x{kdu:.2f}), {sum(len(v) for v in ggrid.values())} gravel cells", flush=True)
+    # dust that hangs in the same place at the same time is one cloud: rays go through one grid instead of five
+    boxes = []
+    for a_, bits in clouds:
+        al = np.concatenate([x_[1] for x_ in bits]) if bits else None
+        if al is not None:
+            boxes.append([a_, max(b_ + len(c_) for b_, c_, *_r in bits), al.min(0) - 5, al.max(0) + 5, bits])
+    merged = True
+    while merged:
+        merged = False
+        for i_ in range(len(boxes)):
+            for j_ in range(i_ + 1, len(boxes)):
+                A_, B_ = boxes[i_], boxes[j_]
+                lo_, hi_ = np.minimum(A_[2], B_[2]), np.maximum(A_[3], B_[3])
+                if A_[0] < B_[1] and B_[0] < A_[1] and (A_[2] < B_[3]).all() and (B_[2] < A_[3]).all() and (hi_ - lo_).max() < 260:
+                    boxes[i_] = [min(A_[0], B_[0]), max(A_[1], B_[1]), lo_, hi_, A_[4] + B_[4]]
+                    del boxes[j_]
+                    merged = True
+                    break
+            if merged:
+                break
+    for i_, (a_, _e, _lo, _hi, bits) in enumerate(boxes):
+        _smoke_cloud(a_ + 1, [], i_, bits=[(b_ - a_, *x_) for b_, *x_ in bits], air=air)
+    print(f"gravel dust: {n_du} stretches in {len(boxes)} clouds (x{kdu:.2f}), {sum(len(v) for v in ggrid.values())} gravel cells", flush=True)
     # rubber bits: marbles are so light that a car running over them at speed
     # flicks them up and its wake throws them about before they settle
     kr = shake_setting("rubber", 1.0)
@@ -7158,6 +7607,15 @@ def car_motion_jolts(shot, cl, cr, car_paths):
     return out_l, out_r
 
 
+def rest_scatter(on):
+    """on: the trees, grass and ferns (hundreds of thousands of copies) stay out of the scene Blender keeps up to date while
+    it's being built (renders have them either way): with them every small update took half a second. off: back in, for the file."""
+    for o in bpy.data.objects:
+        for m in o.modifiers:
+            if m.type == "NODES" and o.name.startswith("lmu_"):
+                m.show_viewport = not on
+
+
 def build(shot):
     scene = bpy.context.scene
     for o in list(bpy.data.objects):
@@ -7173,6 +7631,12 @@ def build(shot):
     scene.render.resolution_y = shot["height"]
     scene.render.resolution_percentage = 100
 
+    if shot.get("track", {}).get("model"):
+        say("STAGE", "reading car models")
+        try:
+            preload_cars(shot)
+        except Exception as e:  # noqa: BLE001
+            print(f"cars will be read later: {e}", flush=True)
     # Track.
     say("STAGE", "loading track")
     CUR_TRACK[0] = shot.get("track_name") or ""
@@ -7272,6 +7736,7 @@ def build(shot):
         import traceback
         traceback.print_exc()
         print(f"tree replacement failed: {e}", flush=True)
+    rest_scatter(True)
     LIGHTS.clear()
     LIGHTS.update(shot.get("lights") or {})
     SHOT_CARS[:] = shot.get("cars") or []
@@ -7310,6 +7775,7 @@ def build(shot):
             car_paint(objs)
         templates[path] = [o for o in objs if o.parent is None]
     bpy.context.view_layer.layer_collection.children["templates"].exclude = True
+    template_kids = child_map()
 
     block_mesh = None
 
@@ -7320,7 +7786,7 @@ def build(shot):
         if new.animation_data:
             new.animation_data_clear()
         mapping.setdefault(base_name(obj.name), new)
-        for c in obj.children:
+        for c in template_kids.get(obj.name, ()):
             copy_tree(c, new, mapping)
         return new
 
@@ -7492,7 +7958,9 @@ def build(shot):
             animate(obj, "rotation_quaternion", [[q[k] for q in nr] for k in range(4)], frames)
             animate(obj, "scale", [[v[k] for v in node_scl[i]] for k in range(3)], frames)
 
-        if car.get("hands"):
+        cam_at = shot.get("camera") or []
+        away_ = min(((Vector(cv(cam_at[i][0:3])) - locs[i]).length for i in range(min(len(locs), len(cam_at)))), default=0.0)
+        if car.get("hands") and away_ < 15.0:              # (nobody sees hands on a wheel from further away)
             try:
                 rig_hands(scene, root, mapping, car["hands"], frames)
             except Exception as e:  # never let the hands break a render
@@ -7507,6 +7975,7 @@ def build(shot):
             solid_rims(copied)
             try:
                 standin_materials(copied)
+                alcantara(copied)
                 button_glow(copied)
                 led_glow(copied)
                 smooth_glass(copied)
@@ -7518,6 +7987,11 @@ def build(shot):
             apply_livery(copied, car)
             if car.get("plate"):
                 apply_plate(copied, car["plate"])
+            if car.get("panel"):
+                try:
+                    side_panels(copied, car["panel"], n, frames)
+                except Exception as e:  # noqa: BLE001
+                    print(f"side panels failed: {e}", flush=True)
             if car.get("dash"):
                 apply_dash(copied, car, shot["out_dir"], n)
             bake_car_lights(copied, light_series(car, n, shot["fps"]), frames)
@@ -7548,6 +8022,7 @@ def build(shot):
                     animate(d, "hide_render", [hidden], frames, "CONSTANT")
                     animate(d, "hide_viewport", [hidden], frames, "CONSTANT")
 
+    bpy.context.view_layer.update()
     # Camera.
     say("STAGE", "camera and lighting")
     cam_data = bpy.data.cameras.new("studio_cam")
@@ -7870,6 +8345,25 @@ def build(shot):
         cyc = scene.cycles
         cyc.samples = shot["samples"]
         want = shot.get("denoise", False)
+        small = 100
+        if shot.get("still_frame") is None:
+            lines = int(shot.get("camera_lines") or 648)
+            if shot.get("real_camera") and lines < shot["height"]:
+                # a car's own camera holds this many lines and no more: what's rendered beyond them is thrown away after
+                import camera_finish
+                if all(k_ == "car" for k_ in camera_finish.kinds(shot)):
+                    small = max(40, math.ceil(100 * lines / shot["height"]))
+            speed = os.environ.get("LMU_SPEED") or shot.get("speed") or "normal"        # full, normal, fast
+            if speed == "fast":
+                small = min(small, 60)
+                cyc.samples, want = min(cyc.samples, 14), True
+            elif speed == "normal" and want and cyc.samples <= 64:
+                # (four fifths of the size with four fifths of the samples costs what 70 % with all of them did, and is sharper)
+                small = min(small, 80)
+                cyc.samples = max(12, round(cyc.samples * 0.8))
+        if small < 100:
+            scene.render.resolution_percentage = small
+            print(f"rendered at {small} % ({shot['width'] * small // 100} x {shot['height'] * small // 100}), {cyc.samples} samples, made full size after", flush=True)
         cyc.use_denoising = bool(want) and denoise_available()
         if cyc.use_denoising:
             cyc.denoiser = "OPENIMAGEDENOISE"
@@ -7887,16 +8381,17 @@ def build(shot):
         # max 185 samples (adaptive, 0.01 noise threshold), 12 bounces total with
         # 4 diffuse / 4 glossy (reflections) / 12 transmission / 8 transparent,
         # indirect clamp 10, caustics on, light tree on, AgX at +2 exposure.
-        cyc.use_adaptive_sampling = True
-        cyc.adaptive_threshold = 0.01
+        # with few samples, stopping early saves next to nothing and leaves grain that flickers from frame to frame
+        cyc.use_adaptive_sampling = shot["samples"] > 32
+        cyc.adaptive_threshold = float(os.environ.get("LMU_NOISE", "0.05"))     # (the denoiser does the rest)
         for k, v in (("use_camera_cull", True), ("camera_cull_margin", 0.25),
                      ("use_distance_cull", True), ("distance_cull_margin", 300.0)):
             if hasattr(cyc, k):
                 setattr(cyc, k, v)
-        cyc.adaptive_min_samples = 0
+        cyc.adaptive_min_samples = min(6, shot["samples"])
         cyc.max_bounces = 12
         for k, v in (("diffuse_bounces", 4), ("glossy_bounces", 4), ("transmission_bounces", 12),
-                     ("volume_bounces", 0), ("transparent_max_bounces", 8), ("sample_clamp_direct", 0.0),
+                     ("volume_bounces", 0), ("transparent_max_bounces", 48), ("sample_clamp_direct", 0.0),
                      ("sample_clamp_indirect", 10.0), ("blur_glossy", 1.0), ("caustics_reflective", True),
                      ("caustics_refractive", True), ("use_light_tree", True), ("light_sampling_threshold", 0.01),
                      ("use_auto_tile", True), ("tile_size", 2048), ("pixel_filter_type", "BLACKMAN_HARRIS"),
@@ -7906,14 +8401,44 @@ def build(shot):
                      ("texture_limit_render", os.environ.get("LMU_TEXTURE_LIMIT", "2048"))):
             if hasattr(cyc, k):
                 setattr(cyc, k, v)
+        # by day there's one light that matters. The light tree sorts through every glowing triangle of 30 cars
+        # (300000) for each ray: a quarter of a frame's time for nothing you can see. At night it earns its keep.
+        if DAYLIGHT > 0.5 and os.environ.get("LMU_LIGHT_TREE") != "1":
+            cyc.use_light_tree = False
+            # and every light sample goes to the sun: glowing parts are still seen glowing, but aren't lamps, and
+            # the cars' own lamps (180 on a full grid) can't be made out in daylight
+            for m in bpy.data.materials:
+                m.cycles.emission_sampling = "NONE"
+            off = 0
+            for o in bpy.data.objects:
+                if o.type == "LIGHT" and o.data.type != "SUN" and not o.hide_render:
+                    if o.animation_data:
+                        o.animation_data_clear()
+                    o.hide_render = True
+                    off += 1
+            print(f"daylight: the sun is the only lamp ({off} car and track lamps left out)", flush=True)
+        if DAYLIGHT > 0.5 and os.environ.get("LMU_LONG_BOUNCES") != "1":
+            # (the Spa two-lap video's: outdoors in the sun the rest changes nothing)
+            cyc.max_bounces, cyc.diffuse_bounces, cyc.glossy_bounces, cyc.transmission_bounces = 4, 1, 2, 4
+            cyc.caustics_reflective = cyc.caustics_refractive = False
+        if scene.world:
+            # the sky is smooth: where its light comes from is known well enough at 512 (4096 took 0.5 s a frame)
+            scene.world.cycles.sampling_method, scene.world.cycles.sample_map_resolution = "MANUAL", 512
         # scanned trees: looking through a forest crosses many leaf/card
         # cutouts; past the limit Cycles paints black blocks
         if bpy.data.objects.get("lmu_trees"):
-            cyc.transparent_max_bounces = int(os.environ.get("LMU_TREE_ALPHA_BOUNCES", "24"))
+            cyc.transparent_max_bounces = int(os.environ.get("LMU_TREE_ALPHA_BOUNCES", "64"))
         # gravel dust smoke needs multiple scattering to look like bright dust
         # (single scattering turns a dense cloud grey); only when there is some
         if any(o.type == "VOLUME" and o.name.startswith("fx_smoke") for o in bpy.data.objects):
-            cyc.volume_bounces = int(os.environ.get("LMU_DUST_BOUNCES", "2"))
+            cyc.volume_bounces = int(os.environ.get("LMU_DUST_BOUNCES", "1"))
+            # walked through in even steps: how much a thin veil hides then comes out exact. By chance hits (the other
+            # way) the sky behind it is speckled at few samples
+            if hasattr(cyc, "volume_biased") and shot["samples"] <= 64:
+                cyc.volume_biased = True
+                # three cells of the cloud at a time (its billows are far bigger): with the camera in the dust, going through
+                # it cell by cell took two thirds of the frame
+                cyc.volume_step_rate, cyc.volume_max_steps = 3.0, 160
         # LMU_VOLUME_STEP=k: coarser ray-marching through smoke volumes (k x faster-ish; soft smoke hides it)
         if os.environ.get("LMU_VOLUME_STEP") and hasattr(cyc, "volume_step_rate"):
             cyc.volume_step_rate = float(os.environ["LMU_VOLUME_STEP"])
@@ -7931,11 +8456,11 @@ def build(shot):
         r.threads_mode = "FIXED"
         r.threads = int(os.environ.get("LMU_BLENDER_THREADS") or max(4, (os.cpu_count() or 4) - 2))
         prefs = bpy.context.preferences.addons["cycles"].preferences
-        # HIP-RT (hardware ray tracing) fails on the RX 6600 ("Failed to create
-        # hiprt Global Stack Buffer") and pushes work back onto the CPU
-        # (LMU_HIPRT=1 turns it on: it does work in 5.3 when the scene fits)
+        # HIP-RT (hardware ray tracing): a third off a frame on the RX 6600. It needs
+        # room on the card; if it can't build its tree the render restarts without it
+        # (gpu_crash_restart). LMU_HIPRT=0 leaves it off.
         if hasattr(prefs, "use_hiprt"):
-            prefs.use_hiprt = os.environ.get("LMU_HIPRT") == "1"
+            prefs.use_hiprt = os.environ.get("LMU_HIPRT", "1") == "1"
         device = "CPU"
         kinds = () if shot.get("cycles_cpu") or os.environ.get("LMU_CYCLES_CPU") else ("HIP", "OPTIX", "CUDA", "ONEAPI", "METAL")
         for kind in kinds:
@@ -8352,7 +8877,7 @@ def estimate_vram(limit):
         if o.type != "MESH" or o.hide_render:
             continue
         me = o.data
-        tris += sum(len(p.vertices) - 2 for p in me.polygons) if len(me.polygons) < 2_000_000 else len(me.polygons) * 2
+        tris += len(me.loops) - 2 * len(me.polygons)
         for slot in o.material_slots:
             m = slot.material
             if m and m.node_tree:
@@ -8385,6 +8910,30 @@ def fit_to_vram(scene, shot):
     budget = free - 1.2 * 2**30  # leave room for the desktop and Cycles' own buffers
     cam_pts = [cv(c[0:3]) for c in shot["camera"]]
     removed = cull_far_objects(cam_pts)
+    if os.environ.get("LMU_TEX_FIT", "1") != "0":
+        # every picture as big as this shot can show it (texture_fit.py), none streamed: streaming stopped the card
+        # ~200 times a frame, and pictures nobody can see that sharp pushed it into the computer's memory
+        say("STAGE", "fitting textures to the shot")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import texture_fit
+        for k in range(4):
+            _t, geo, _n, tris = estimate_vram(1 << 15)
+            # what's left for pictures: the shapes, the ray tracing trees and Cycles' own buffers go first
+            n, before, after = texture_fit.fit(scene, shot["frame_count"], max(600.0, float(os.environ.get("LMU_TEX_BUDGET", 0)) or (free - 1.6 * geo - 2.6 * 2**30) / 1e6))
+            print(f"textures fitted: {n} shrunk, {before:.0f} -> {after:.0f} MB; geometry ~{geo / 2**30:.1f} GB ({tris / 1e6:.1f} M tris), "
+                  f"{free / 2**30:.1f} GB free, far objects hidden {removed}", flush=True)
+            if after * 1e6 + geo < budget:
+                break
+            texture_fit.SHARP *= 0.6
+        scene.render.use_simplify = False
+        if hasattr(scene.render, "use_texture_cache"):
+            scene.render.use_texture_cache = False
+        cyc.texture_limit_render = "OFF"
+        if hasattr(cyc, "denoising_use_gpu"):
+            cyc.denoising_use_gpu = os.environ.get("LMU_GPU_DENOISE", "1") != "0" and after * 1e6 + geo < budget - 0.5 * 2**30
+            print(f"denoising on the {'graphics card' if cyc.denoising_use_gpu else 'CPU (the card is full)'}", flush=True)
+        say("STAGE", f"fits the GPU ({(after * 1e6 + geo) / 2**30:.1f} GB)")
+        return True
     say("STAGE", "fitting textures to the GPU")
     shrink_far_textures(cam_pts, shot["frame_count"])
     for limit in ("2048", "1024", "512", "256"):
@@ -9001,6 +9550,42 @@ def still_things_no_blur(scene):
     print(f"motion blur: off on {off} still objects, kept on {kept}", flush=True)
 
 
+def rest_materials():
+    """Materials whose keyframes hold one value all through the shot (lamps that stay off, discs that stay cold): the value
+    stays, the keyframes go. Cycles works out every keyframed material again for every frame."""
+    gone = kept = 0
+    for m in bpy.data.materials:
+        ad = m.node_tree.animation_data if m.node_tree else None
+        if not ad or not ad.action or len(ad.drivers) or len(ad.nla_tracks):
+            continue
+        still = []
+        for fc in action_curves(ad.action):
+            v = np.empty(2 * len(fc.keyframe_points), np.float32)
+            fc.keyframe_points.foreach_get("co", v)
+            v = v[1::2]
+            still.append((fc, float(v[0]) if len(v) else None, not len(v) or v.max() - v.min() <= 1e-3 * max(1e-6, abs(v).max())))
+        if not all(x[2] for x in still):
+            kept += 1
+            continue
+        for fc, v, _ in still:
+            if v is None:
+                continue
+            try:
+                head, _dot, prop = fc.data_path.rpartition(".")
+                ob = m.node_tree.path_resolve(head) if head else m.node_tree
+                cur = getattr(ob, prop)
+                if hasattr(cur, "__len__"):
+                    cur[fc.array_index] = v
+                else:
+                    setattr(ob, prop, type(cur)(v))
+            except Exception:  # noqa: BLE001
+                break
+        else:
+            m.node_tree.animation_data_clear()
+            gone += 1
+    print(f"materials: {gone} hold still in this shot (keyframes dropped), {kept} change", flush=True)
+
+
 def merge_same_images():
     """Cars loaded from separate files bring their own copy of the same
     texture (name.001, ...): use one copy of each on the card."""
@@ -9010,7 +9595,11 @@ def merge_same_images():
         if im.source != "FILE" or im.is_dirty or not im.users or not im.packed_file:
             continue
         # (im.size would decode every texture into RAM: the file data is enough)
-        key = (hashlib.sha1(im.packed_file.data).digest(), im.colorspace_settings.name, im.alpha_mode)
+        size, data = im.packed_file.size, memoryview(im.packed_file.data)
+        h = hashlib.sha1(data[:65536])
+        h.update(data[size // 2:size // 2 + 65536])
+        h.update(data[-65536:])
+        key = (size, h.digest(), im.colorspace_settings.name, im.alpha_mode)
         if key in first:
             im.user_remap(first[key])
             mb += im.packed_file.size / 1e6
@@ -9030,6 +9619,12 @@ def gpu_crash_restart(e):
     arguments; a video keeps its finished frames) after a pause so the GPU
     can recover, without persistent data, up to LMU_GPU_RETRIES times."""
     msg = str(e)
+    if any(k in msg for k in ("BLAS", "TLAS", "hiprt", "HIPRT", "HIP RT")) and os.environ.get("LMU_HIPRT", "1") == "1":
+        os.environ["LMU_HIPRT"] = "0"
+        say("STAGE", "hardware ray tracing doesn't fit: restarting without it")
+        sys.stdout.flush()
+        time.sleep(3)
+        os.execv(bpy.app.binary_path, [bpy.app.binary_path] + sys.argv[1:])
     if not any(k in msg for k in ("HIP", "Illegal address", "hipErrorIllegal", "Launch failed")):
         return
     # a fault while uploading the scene (hipMemcpyHtoD / alloc) is the card
@@ -9070,6 +9665,8 @@ def oom_restart(why):
         sys.stdout.flush()
         os._exit(1)
     os.environ["LMU_OOM_RETRY"] = str(tries + 1)
+    os.environ["LMU_TEX_SHARP"] = str(round(float(os.environ.get("LMU_TEX_SHARP", "1.3")) * 0.5, 3))
+    os.environ["LMU_HIPRT"] = "0"
     os.environ["LMU_TEXTURE_LIMIT"] = str(nxt)
     os.environ["LMU_NO_PERSIST"] = "1"
     os.environ["LMU_CULL_DIST"] = str(int(float(os.environ.get("LMU_CULL_DIST", "1500")) * 0.6))
@@ -9125,6 +9722,7 @@ def main():
     scene0 = bpy.context.scene
     try:
         merge_same_images()
+        rest_materials()
         if scene0.render.engine == "CYCLES":
             still_things_no_blur(scene0)
     except Exception as e:  # noqa: BLE001
@@ -9133,8 +9731,8 @@ def main():
         # CPU previews: no GPU to fit, and the resized copies cost RAM
         say("STAGE", "texture fitting skipped (LMU_NO_FIT)")
     elif scene0.render.engine == "CYCLES":
-        fit_to_vram(scene0, shot)
-        stream_liveries(scene0)
+        if not fit_to_vram(scene0, shot):
+            stream_liveries(scene0)
     else:
         # EEVEE keeps every texture on the GPU too: same distance-based shrink
         say("STAGE", "fitting textures to the GPU")
@@ -9147,7 +9745,9 @@ def main():
 
     say("STAGE", "saving scene.blend")
     try:
+        rest_scatter(False)
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(out, "scene.blend"), compress=False)
+        rest_scatter(True)
     except Exception as e:  # noqa: BLE001
         print(f"couldn't save blend: {e}", flush=True)
     if os.environ.get("LMU_BUILD_ONLY"):
@@ -9389,14 +9989,21 @@ def main():
         a_idx = 2 if hud else 1
         if os.path.exists(audio):
             cmd += ["-i", audio]
+        first = next((f_ for f_ in sorted(os.listdir(os.path.join(out, frames_dir))) if f_.startswith("f_") and f_.endswith(".png")), None)
+        full = f"{shot['width']}:{shot['height']}"
+        if first and tuple(np.frombuffer(open(os.path.join(out, frames_dir, first), "rb").read(24)[16:], ">u4")) != (shot["width"], shot["height"]):
+            grow = f"scale={full}:flags=lanczos+accurate_rnd,unsharp=5:5:0.35:5:5:0"
+            chain_vf = f"{grow},{vf}" if vf else grow
+        else:
+            chain_vf = vf
         if hud:
             margin = int(24 * max(1.0, shot["width"] / 1920.0))
-            chain = f"[0:v]{vf or 'null'}[base];[base][1:v]overlay=main_w-overlay_w-{margin}:main_h-overlay_h-{margin}:format=auto[v]"
+            chain = f"[0:v]{chain_vf or 'null'}[base];[base][1:v]overlay=main_w-overlay_w-{margin}:main_h-overlay_h-{margin}:format=auto[v]"
             cmd += ["-filter_complex", chain, "-map", "[v]"]
         else:
             cmd += ["-map", "0:v:0"]
-            if vf:
-                cmd += ["-vf", vf]
+            if chain_vf:
+                cmd += ["-vf", chain_vf]
         if os.path.exists(audio):
             cmd += ["-map", f"{a_idx}:a:0?", "-c:a", "aac", "-b:a", "256k", "-shortest"]
         else:

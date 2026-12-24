@@ -18,8 +18,11 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import io  # noqa: E402
 
 import numpy as np  # noqa: E402
-from PIL import Image  # noqa: E402
-from scipy.ndimage import gaussian_filter  # noqa: E402
+try:
+    from PIL import Image  # noqa: E402
+    from scipy.ndimage import gaussian_filter  # noqa: E402
+except ImportError:          # inside Blender: only kinds() is used there
+    Image = gaussian_filter = None
 
 
 def curve(pts):
@@ -56,8 +59,9 @@ def jpeg(a, q):
     return Image.open(f).convert("RGB")
 
 
-def cabin_camera(a, lines, day):
+def cabin_camera(a, lines, day, size=None):
     h, w = a.shape[:2]
+    W, H = size or (w, h)
     if day > 0:
         L = luma(a)
         want = ROAD[L.astype(np.uint8)] + (L - wide_blur(L, 9 * h / 1080)) * 0.18
@@ -65,10 +69,10 @@ def cabin_camera(a, lines, day):
         # the road, not the sky: a pale sky turned grey
         low = np.interp(np.arange(h) / h, [0.24, 0.42], [0.3, 1.0]).astype(np.float32)[:, None]
         a = a * (1 + (k - 1) * day * low)[..., None]
-    if lines and lines < h:
-        s = np.asarray(Image.fromarray(a.clip(0, 255).astype(np.uint8)).resize((round(lines * w / h), lines), Image.BOX), np.float32)
+    if lines and lines < H:
+        s = np.asarray(Image.fromarray(a.clip(0, 255).astype(np.uint8)).resize((round(lines * w / h), lines), Image.BOX if h >= lines else Image.BICUBIC), np.float32)
         s = s + 0.6 * (s - blur(s, 1.1))                        # the camera sharpens what little it has
-        a = np.asarray(jpeg(s, 70).resize((w, h), Image.BICUBIC), np.float32)      # and the radio link squeezes it
+        a = np.asarray(jpeg(s, 70).resize((W, H), Image.BICUBIC), np.float32)      # and the radio link squeezes it
     return a
 
 
@@ -104,8 +108,8 @@ def kinds(shot):
 
 
 def one(job):
-    src, dst, kind, lines, day, i = job
-    if kind is None:
+    src, dst, kind, lines, day, i, size = job
+    if kind is None and Image.open(src).size == size:
         try:
             if os.path.exists(dst):
                 os.remove(dst)
@@ -114,7 +118,10 @@ def one(job):
             shutil.copyfile(src, dst)
         return
     a = np.asarray(Image.open(src).convert("RGB"), np.float32)
-    a = cabin_camera(a, lines, day) if kind == "car" else phone(a, i)
+    if kind != "car" and a.shape[:2] != (size[1], size[0]):      # rendered small (fast mode)
+        a = np.asarray(Image.fromarray(a.astype(np.uint8)).resize(size, Image.LANCZOS), np.float32)
+        a = a + 0.35 * (a - blur(a, 1.0))
+    a = cabin_camera(a, lines, day, size) if kind == "car" else phone(a, i) if kind else a
     Image.fromarray(a.clip(0, 255).astype(np.uint8)).save(dst, compress_level=1)
 
 
@@ -123,13 +130,13 @@ def main():
     lines = int(float(sys.argv[4])) if len(sys.argv) > 4 else 648
     os.makedirs(dst, exist_ok=True)
     day = float(np.clip((shot.get("sun_elevation", 30.0) - 2.0) / 8.0, 0, 1)) * (1 - 0.7 * min(1.0, 2 * float(shot.get("rain", 0) or 0)))
-    k = kinds(shot)
+    k, size = kinds(shot), (shot["width"], shot["height"])
     del shot
     jobs = []
     for i, kind in enumerate(k, 1):
         f = f"f_{i:05d}.png"
         if os.path.exists(os.path.join(src, f)):
-            jobs.append((os.path.join(src, f), os.path.join(dst, f), kind, lines, day, i))
+            jobs.append((os.path.join(src, f), os.path.join(dst, f), kind, lines, day, i, size))
     with ProcessPoolExecutor(max(2, min(8, (os.cpu_count() or 4) // 2))) as ex:
         list(ex.map(one, jobs, chunksize=8))
     print(f"real camera picture: {sum(j[2] == 'car' for j in jobs)} frames from a car's own camera ({lines} lines), "

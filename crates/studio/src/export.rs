@@ -87,6 +87,8 @@ pub struct ExportSettings {
     /// Finish the frames like the camera that would really be there: a car's own soft
     /// camera onboard, a fan's phone at the fence (tools/camera_finish.py). Videos only.
     pub real_camera: bool,
+    /// Cycles: 0 = every pixel rendered, 1 = at 70 % and made full size after, 2 = at 60 % with few samples
+    pub speed: u8,
     /// how much detail a car's own camera holds, in picture lines
     pub camera_lines: u32,
     /// the knobs of the custom look (saved in models/lmu/custom_look.json)
@@ -384,6 +386,7 @@ impl Default for ExportSettings {
             phone_shake: std::env::var("LMU_PHONE_SHAKE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5),
             real_camera: std::env::var("LMU_REAL_CAMERA").map_or(true, |v| v != "0"),
             camera_lines: env_num("LMU_CAMERA_LINES").unwrap_or(648),
+            speed: 1,
             wind_level: std::env::var("LMU_WIND").ok().and_then(|v| v.parse::<f32>().ok()).filter(|w| *w > 0.0).unwrap_or(1.0),
             preview_frames: false,
             telemetry_overlay: false,
@@ -495,6 +498,9 @@ struct ShotCar {
     /// placeholder "397" plate of player liveries)
     #[serde(skip_serializing_if = "Option::is_none")]
     plate: Option<String>,
+    /// the LED panels on its sides (panels.rs)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    panel: Option<crate::panels::ShotPanel>,
     /// live dash screen values (only for cars the camera rides in)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dash: Vec<ShotDash>,
@@ -559,6 +565,7 @@ struct Shot<'a> {
     /// iPhone look's hand-held sway strength
     phone_shake: f32,
     real_camera: bool,
+    speed: &'static str,
     camera_lines: u32,
     /// per frame, when keys set their own (blended key to key): lens f-stop
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -634,6 +641,8 @@ pub struct ExportInput<'a> {
     /// tap to focus: keep this car / point sharp (None = autofocus setting)
     pub focus_car: Option<u8>,
     pub focus_point: Option<Vec3>,
+    /// what the cars' LED panels say
+    pub boards: Option<&'a crate::panels::Boards>,
     /// the car the camera follows (headlight flashing default)
     pub light_car: Option<u8>,
     /// "fan": trackside handheld telephoto (catch fence, shallow focus, pan blur)
@@ -861,6 +870,7 @@ pub fn export_and_render(
             plate: drv
                 .and_then(|d| crate::plates::plate_file(&d.number))
                 .map(|p| p.to_string_lossy().to_string()),
+            panel: input.boards.zip(input.dash).and_then(|(b, (stats, _))| crate::panels::for_shot(b, stats, *id, &times)),
             hands: rig.filter(|r| !r.driver_names.is_empty()).and_then(|r| {
                 let w = r.nodes.iter().find(|n| matches!(n.part, crate::anim::Part::SteeringWheel))?;
                 Some(ShotHands {
@@ -934,6 +944,7 @@ pub fn export_and_render(
         car_radius: settings.car_radius,
         phone_shake: settings.phone_shake,
         real_camera: settings.real_camera && !photo,
+        speed: if photo { "full" } else { ["full", "normal", "fast"][settings.speed.min(2) as usize] },
         camera_lines: settings.camera_lines,
         aperture_frames: if !photo && input.path.has_param(|k| k.aperture) {
             times.iter().map(|&t| input.path.param_at(t, |k| k.aperture, settings.aperture_fstop)).collect()

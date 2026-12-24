@@ -66,9 +66,10 @@ def times(nt, a, b):
 
 
 def unused_pictures(nt):
-    return [n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image and n.image.size[0] and n.image.colorspace_settings.name == "sRGB"
+    # (size last: asking for it reads the whole picture)
+    return [n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image and not any(s.is_linked for s in n.outputs)
             and re.search(r"_(dca?|alba?|albr)__", n.image.name, re.I) and "palette" not in n.image.name.lower()
-            and not any(s.is_linked for s in n.outputs)]
+            and n.image.colorspace_settings.name == "sRGB" and n.image.size[0]]
 
 
 def fill(objs, track, index):

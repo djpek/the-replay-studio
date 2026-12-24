@@ -38,7 +38,8 @@ struct Placements {
 
 /// Mesh/material handles of each primitive in a LOD glb.
 fn lod_parts(assets: &AssetServer, file: &str) -> Vec<(Handle<Mesh>, Handle<StandardMaterial>)> {
-    let path = models_dir().join("pbr/trees").join(file);
+    let rel = crate::ready_made(&format!("pbr/trees/{file}"));
+    let path = models_dir().join(&rel);
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
@@ -49,7 +50,6 @@ fn lod_parts(assets: &AssetServer, file: &str) -> Vec<(Handle<Mesh>, Handle<Stan
     let Ok(g) = serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + jl]) else {
         return Vec::new();
     };
-    let rel = format!("pbr/trees/{file}");
     let mut out = Vec::new();
     if let Some(meshes) = g["meshes"].as_array() {
         for (mi, m) in meshes.iter().enumerate() {
@@ -63,6 +63,29 @@ fn lod_parts(assets: &AssetServer, file: &str) -> Vec<(Handle<Mesh>, Handle<Stan
                 };
                 out.push((mesh, mat));
             }
+        }
+    }
+    out
+}
+
+/// The in-between version of a tree (tools/fast_live.py makes it next to the quick near one), wearing the near one's materials.
+fn mid_parts(assets: &AssetServer, variant: &str) -> Vec<(Handle<Mesh>, Handle<StandardMaterial>)> {
+    let near = crate::ready_made(&format!("pbr/trees/{variant}_lod1.glb"));
+    let rel = format!("pbr/trees/{variant}_mid.glb");
+    let Ok(bytes) = std::fs::read(models_dir().join(&rel)) else { return Vec::new() };
+    if !near.contains(".fast.") || bytes.len() < 20 {
+        return Vec::new();
+    }
+    let jl = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let Ok(g) = serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + jl]) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (mi, m) in g["meshes"].as_array().into_iter().flatten().enumerate() {
+        for (pi, p) in m["primitives"].as_array().into_iter().flatten().enumerate() {
+            let i = p["extras"]["mat"].as_u64().unwrap_or(0) as usize;
+            out.push((
+                assets.load(GltfAssetLabel::Primitive { mesh: mi, primitive: pi }.from_asset(rel.clone())),
+                assets.load(GltfAssetLabel::Material { index: i, is_scale_inverted: false }.from_asset(near.clone())),
+            ));
         }
     }
     out
@@ -83,7 +106,7 @@ pub fn spawn_trees(
     assets: Res<AssetServer>,
     mut hidden: ResMut<HiddenTreeMats>,
     mut tmats: ResMut<TreeMats>,
-    mut lib: Local<HashMap<String, (Vec<(Handle<Mesh>, Handle<StandardMaterial>)>, Vec<(Handle<Mesh>, Handle<StandardMaterial>)>)>>,
+    mut lib: Local<HashMap<String, [Vec<(Handle<Mesh>, Handle<StandardMaterial>)>; 3]>>,
 ) {
     // the viewport tree settings changed: rebuild the trees on the loaded track
     let cfg = (settings.trees_viewport, settings.tree_viewport_max, settings.tree_viewport_near_m, settings.tree_viewport_far_m);
@@ -112,13 +135,20 @@ pub fn spawn_trees(
         // LOD switch and far limit (metres), with a cross-fade band
         let near = env_f("LMU_TREE_NEAR_M", settings.tree_viewport_near_m);
         let far = env_f("LMU_TREE_FAR_M", settings.tree_viewport_far_m);
-        let lod1 = VisibilityRange { start_margin: 0.0..0.0, end_margin: near..near + 20.0, use_aabb: false };
+        let lod1 = |end: f32| VisibilityRange { start_margin: 0.0..0.0, end_margin: end..end + 20.0, use_aabb: false };
+        // full trees (30000 triangles each) only where you can tell: thousands of them out to 400 m took most of a frame
+        let full = env_f("LMU_TREE_FULL_M", 90.0).min(near);
+        let mid = VisibilityRange { start_margin: full..full + 20.0, end_margin: near..near + 20.0, use_aabb: false };
         let card = VisibilityRange { start_margin: near..near + 20.0, end_margin: far..far + 200.0, use_aabb: false };
         let mut parts = Vec::new();
         for v in &pl.variants {
             let e = lib.entry(v.clone()).or_insert_with(|| {
-                let p = (lod_parts(&assets, &format!("{v}_lod1.glb")), lod_parts(&assets, &format!("{v}_lod2.glb")));
-                tmats.0.extend(p.0.iter().chain(p.1.iter()).map(|(_, m)| m.clone()));
+                let p = [
+                    lod_parts(&assets, &format!("{v}_lod1.glb")),
+                    lod_parts(&assets, &format!("{v}_lod2.glb")),
+                    if near > full + 25.0 { mid_parts(&assets, v) } else { Vec::new() },
+                ];
+                tmats.0.extend(p[0].iter().chain(p[1].iter()).map(|(_, m)| m.clone()));
                 tmats.1 = 0;
                 p
             });
@@ -130,7 +160,7 @@ pub fn spawn_trees(
         let mut n = 0;
         let mut batch = Vec::new();
         for t in pl.trees.iter().step_by(step) {
-            let Some((l1, l2)) = parts.get(t[3] as usize) else { continue };
+            let Some([l1, l2, l_mid]) = parts.get(t[3] as usize) else { continue };
             if l1.is_empty() && l2.is_empty() {
                 continue;
             }
@@ -138,7 +168,11 @@ pub fn spawn_trees(
                 .with_rotation(Quat::from_rotation_y(t[5]))
                 .with_scale(Vec3::splat(t[4]));
             for (m, mat) in l1 {
-                batch.push((Mesh3d(m.clone()), MeshMaterial3d(mat.clone()), tf, lod1.clone(), crate::SceneEntity, ScannedTree,
+                batch.push((Mesh3d(m.clone()), MeshMaterial3d(mat.clone()), tf, lod1(if l_mid.is_empty() { near } else { full }),
+                    crate::SceneEntity, ScannedTree, bevy::pbr::NotShadowCaster));
+            }
+            for (m, mat) in l_mid {
+                batch.push((Mesh3d(m.clone()), MeshMaterial3d(mat.clone()), tf, mid.clone(), crate::SceneEntity, ScannedTree,
                     bevy::pbr::NotShadowCaster));
             }
             for (m, mat) in l2 {

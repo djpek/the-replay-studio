@@ -3,6 +3,7 @@ fn main() {
     let path = std::env::args()
         .nth(1)
         .expect("usage: vcrdump <replay.Vcr>");
+    let t0 = std::time::Instant::now();
     let r = match vcr::Replay::open(&path) {
         Ok(r) => r,
         Err(e) => {
@@ -10,6 +11,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if std::env::args().any(|a| a == "--time") {
+        println!("{:?}", t0.elapsed());
+        return;
+    }
     // `vcrdump <file> --path <car id>`: CSV of that car's samples (LMU coordinates).
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--path") {

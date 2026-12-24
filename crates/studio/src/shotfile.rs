@@ -154,6 +154,11 @@ pub fn apply_shot(
             }
         }
         settings.denoise = b("denoise").unwrap_or(settings.denoise);
+        settings.speed = match j["speed"].as_str() {
+            Some("full") => 0,
+            Some("fast") => 2,
+            _ => 1,
+        };
         settings.motion_blur = b("motion_blur").unwrap_or(settings.motion_blur);
         settings.aperture_fstop = f("aperture_fstop").unwrap_or(settings.aperture_fstop);
         settings.autofocus = b("autofocus").unwrap_or(settings.autofocus);

@@ -609,8 +609,9 @@ def parent_matrix(o, root):
     return m
 
 
-def bring_to_life(scene, cars, fps, frames, ranges, near=45.0, flex_near=30.0):
-    """cars: [(root, objects)]. Wheels of cars near the camera, flex and mount shake for the car the camera rides."""
+def bring_to_life(scene, cars, fps, frames, ranges, near=45.0, flex_near=12.0):
+    """(Bodies flex by a millimetre or two: only within 12 m of the camera, as every shape that changes is sorted for the
+    ray tracing again in every frame.) cars: [(root, objects)]. Wheels of cars near the camera, flex and mount shake for the car the camera rides."""
     n, cam = len(frames), scene.camera
     if K <= 0:
         return

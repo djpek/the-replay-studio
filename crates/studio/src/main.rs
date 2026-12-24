@@ -16,6 +16,7 @@ mod liveries;
 mod hands;
 mod head;
 mod mirrors;
+mod panels;
 mod plates;
 mod live_audio;
 mod conditions;
@@ -147,6 +148,9 @@ fn main() {
     if argv.get(1).is_some_and(|a| a == "--shake-report") {
         return cams::shake_report(std::path::Path::new(&argv[2]), &argv[3]);
     }
+    if argv.get(1).is_some_and(|a| a == "--panels") {
+        return panels::report(&argv[2..], &LmuAssets::load());
+    }
     let mut args = parse_args();
     let shot_open = shotfile::PendingShot { shot: args.shot_open.take(), err: args.shot_err.take() };
     App::new()
@@ -168,7 +172,7 @@ fn main() {
                         resolution: (1600.0_f32, 900.0_f32).into(),
                         // Screenshot / export runs mustn't wait on vsync: with the
                         // monitor off the compositor never presents and frames stall.
-                        present_mode: if args.shot.is_some() || args.export {
+                        present_mode: if args.shot.is_some() || args.export || std::env::var("LMU_NO_VSYNC").is_ok() {
                             PresentMode::AutoNoVsync
                         } else {
                             PresentMode::AutoVsync
@@ -266,6 +270,8 @@ fn main() {
         .init_resource::<trackmap::TrackMap>()
         .add_systems(PostUpdate, trackmap::trackmap_system)
         .add_systems(Update, dash_hud::hud_system)
+        .init_resource::<panels::Panels>()
+        .add_systems(Update, panels::panels_system.after(apply_liveries))
         .add_systems(PostUpdate, standins::apply_standins)
         .add_systems(Update, conditions::apply_conditions.after(load_pending))
         .add_systems(EguiContextPass, conditions::conditions_ui)
@@ -292,6 +298,7 @@ fn main() {
             Update,
             (
                 fps_log,
+                make_ready,
                 track_no_shadow,
                 trees::spawn_trees,
                 trees::hide_billboard_trees,
@@ -660,6 +667,54 @@ fn snap_to_ground(
     state.done = true;
 }
 
+/// The version of a model or picture made ready for the graphics card (tools/fast_live.py), when there's an up-to-date
+/// one; otherwise the plain one, and the ready one is made in the background for the next time.
+pub fn ready_made(rel: &str) -> String {
+    let fast = match rel.strip_suffix(".glb") {
+        Some(b) => format!("{}.fast.glb", b.trim_end_matches(".lite")),
+        None => format!("{rel}.ktx2"),
+    };
+    let age = |p: &str| std::fs::metadata(models_dir().join(p)).and_then(|m| m.modified()).ok();
+    match (age(rel), age(&fast)) {
+        _ if std::env::var("LMU_PLAIN_MODELS").is_ok() => rel.into(),
+        (None, _) => rel.into(),
+        (Some(a), Some(b)) if b >= a && b >= age("../tools/fast_live.version").unwrap_or(b) => fast,
+        _ => {
+            NOT_READY.lock().unwrap().insert(rel.into());
+            rel.into()
+        }
+    }
+}
+static NOT_READY: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Makes what `ready_made` missed, once nothing new was missed for a while (never while a render runs).
+fn make_ready(time: Res<Time>, job: Res<export::RenderJob>, cap: Res<Capture>, mut seen: Local<(usize, f32, Option<std::process::Child>)>) {
+    let n = NOT_READY.lock().unwrap().len();
+    if n != seen.0 {
+        seen.0 = n;
+        seen.1 = time.elapsed_secs();
+    }
+    if let Some(c) = &mut seen.2 {
+        if matches!(c.try_wait(), Ok(None)) {
+            return;
+        }
+        seen.2 = None;
+    }
+    if n == 0 || time.elapsed_secs() - seen.1 < 20.0 || cap.path.is_some() || job.0.lock().map(|s| s.running).unwrap_or(true) {
+        return;
+    }
+    let files = std::mem::take(&mut *NOT_READY.lock().unwrap());
+    info!("making {} model(s) and picture(s) quicker to open next time", files.len());
+    seen.2 = std::process::Command::new("nice")
+        .args(["-n", "15", "python3"])
+        .arg(repo_dir().join("tools/fast_live.py"))
+        .args(files.iter().map(|f| models_dir().join(f)))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok();
+}
+
 /// Marks the spawned whole-track model.
 #[derive(Component)]
 pub struct TrackRoot;
@@ -888,7 +943,7 @@ impl LmuAssets {
             .entry(v.base.clone())
             .or_insert_with(|| {
                 assets.load_with_settings(
-                    GltfAssetLabel::Scene(0).from_asset(Self::car_lite(v)),
+                    GltfAssetLabel::Scene(0).from_asset(ready_made(&Self::car_lite(v))),
                     |s: &mut bevy::gltf::GltfLoaderSettings| {
                         s.load_materials = bevy::asset::RenderAssetUsages::RENDER_WORLD;
                     },
@@ -1324,7 +1379,9 @@ fn load_pending(
             return;
         }
     };
+    let opened = started.elapsed();
     let track = track::build(&replay);
+    info!("replay read in {opened:?}, track built in {:?}", started.elapsed() - opened);
     info!(
         "loaded {} in {:?}: {} frames, {} cars, track {}",
         path.display(),
@@ -1354,7 +1411,7 @@ fn load_pending(
     let track_model = if let Some(t) = &native {
         info!("using game track {} for {}", t.location, replay.track.scene);
         let scene = assets.load_with_settings(
-            GltfAssetLabel::Scene(0).from_asset(LmuAssets::track_lite(t)),
+            GltfAssetLabel::Scene(0).from_asset(ready_made(&LmuAssets::track_lite(t))),
             |s: &mut bevy::gltf::GltfLoaderSettings| {
                 s.load_materials = bevy::asset::RenderAssetUsages::RENDER_WORLD;
                 s.load_meshes = bevy::asset::RenderAssetUsages::RENDER_WORLD;
@@ -3360,7 +3417,16 @@ fn path_panel(
             }
             if settings.engine == export::Engine::Cycles {
                 ui.label("Denoiser").on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
-                ui.checkbox(&mut settings.denoise, "OpenImageDenoise (GPU)").on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
+                ui.add_enabled(settings.speed != 2, egui::Checkbox::new(&mut settings.denoise, "OpenImageDenoise (GPU)")).on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
+                ui.end_row();
+                let tip = "Rendering at a smaller size and making it full size afterwards is quicker: each pixel costs the same. \
+                           Needs the denoiser. Photos are always rendered in full.";
+                ui.label("Speed").on_hover_text(tip);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut settings.speed, 0, "Full").on_hover_text("Every pixel rendered. The sharpest and slowest");
+                    ui.selectable_value(&mut settings.speed, 1, "Normal").on_hover_text("At 70 % size: about twice as fast as Full, and in motion hard to tell apart");
+                    ui.selectable_value(&mut settings.speed, 2, "Fast").on_hover_text("At 60 % size with at most 14 samples: for checking a shot. Small lettering and leaves get soft");
+                });
                 ui.end_row();
             }
             ui.label("Motion blur").on_hover_text("How much moving cars and spinning wheels blur: how long the shutter stays open each frame. \
@@ -3779,6 +3845,7 @@ fn run_export(
         }
     }
     let camera_at = |t: f32| cams::path_pose(&cam_path, &l.replay, &l.odo, &l.tv_spots, &l.fan_spots, &l.onboards, t);
+    let boards = panels::boards(&l.replay, &lmu);
     let input = export::ExportInput {
         replay: &l.replay,
         replay_name: &l.name,
@@ -3801,6 +3868,7 @@ fn run_export(
         car_models: models,
         liveries,
         dash: Some((&hud.stats, &hud.car_keys)),
+        boards: Some(&boards),
         rigs: rigs.iter().map(|(c, r)| (c.0, r)).collect(),
         weather: {
             let t = playback.t - l.replay.start_time;
@@ -3966,6 +4034,7 @@ fn apply_liveries(
                         Some(p) => p.to_string(),
                         None => format!("{}/{}", pending.dir, file),
                     };
+                    let path = if path.starts_with("lmu/liveries/") { ready_made(&path) } else { path };
                     let srgb = matches!(role.as_str(), "base_color" | "emissive");
                     let h = tex_cache
                         .0
@@ -4014,7 +4083,12 @@ fn track_no_shadow(
     roots: Query<Entity, With<NativeTrack>>,
     children: Query<&Children>,
     meshes: Query<Entity, (With<Mesh3d>, Without<bevy::pbr::NotShadowCaster>)>,
+    fresh: Query<(), Added<Mesh3d>>,
 ) {
+    // only when something new came in: walking the whole track every frame costs more than drawing some of it
+    if fresh.is_empty() {
+        return;
+    }
     if std::env::var("LMU_TRACK_SHADOWS").is_ok() {
         return;
     }

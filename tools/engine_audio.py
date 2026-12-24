@@ -1386,6 +1386,31 @@ def split_sound(shot, shot_path, out_path):
     return True
 
 
+def shared_out(cars, n):
+    """The cars shared out over the processor's cores: (the ones this process does, the file its share goes to or None,
+    [(process, file)] of the others). A car's sound is worked out on its own and only added to the mix at the end."""
+    want = int(os.environ.get("LMU_AUDIO_WORKERS") or min(8, (os.cpu_count() or 2) // 2))
+    try:
+        free = int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())[1]) * 1024
+        want = min(want, int(free * 0.4 / (n * 8 * 70 + 1)))         # ~70 numbers a sound sample while a car is being made
+    except (OSError, TypeError):
+        pass
+    want = min(want, len(cars))
+    if want < 2 or not hasattr(os, "fork"):
+        return cars, None, []
+    import tempfile
+    sys.stdout.flush()
+    kids = []
+    for k in range(1, want):
+        fd, f = tempfile.mkstemp(suffix=".cars")
+        os.close(fd)
+        pid = os.fork()
+        if not pid:
+            return cars[k::want], f, []
+        kids.append((pid, f))
+    return cars[::want], None, kids
+
+
 def main():
     shot_path, out_path = sys.argv[1], sys.argv[2]
     shot = json.load(open(shot_path))
@@ -1446,7 +1471,8 @@ def main():
     cuts = camera_cuts(cam)
     if cuts:
         print(f"  camera cuts at {', '.join(f'{tf[c]:.1f}' for c in cuts)} s")
-    for car in shot["cars"]:
+    my_cars, hand_in, kids = shared_out(shot["cars"], n)
+    for car in my_cars:
         if os.environ.get("LMU_SOLO_CAR") and str(car.get("id")) != os.environ["LMU_SOLO_CAR"]:
             continue                                   # debugging: one car only
         car_dir = find_car_dir(car)
@@ -1891,6 +1917,26 @@ def main():
         inside = (dist[present] < 3.0).mean() if present.any() else 0.0
         if inside > 0.5 and (onboard_speed is None or inside > onboard_speed[0]):
             onboard_speed = (inside, np.interp(ts, tf, spd_f))
+    import pickle
+    if hand_in:                                                       # one of the helpers: hand over and stop here
+        with open(hand_in, "wb") as f:
+            pickle.dump((L, R, DIFF, used, onboard_speed, cockpit_bank, my_mic, my_rpm), f, protocol=4)
+        sys.stdout.flush()
+        os._exit(0)
+    for pid, f in kids:
+        _pid, how = os.waitpid(pid, 0)
+        if how:
+            raise RuntimeError("one of the sound helpers stopped (LMU_AUDIO_WORKERS=1 does it without them)")
+        l_, r_, d_, u_, sp_, cb_, mm_, mr_ = pickle.load(open(f, "rb"))
+        os.remove(f)
+        L += l_
+        R += r_
+        DIFF += d_
+        used += u_
+        cockpit_bank = cockpit_bank or cb_
+        my_mic, my_rpm = my_mic or mm_, my_rpm if my_rpm is not None else mr_
+        if sp_ is not None and (onboard_speed is None or sp_[0] > onboard_speed[0]):
+            onboard_speed = sp_
     mic = os.environ.get("LMU_MIC", "auto")
     onboard = onboard_speed is not None and mic != "off" or mic == "onboard"
     # inside a car there's no trackside reverb to speak of
@@ -1958,4 +2004,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    _me = os.getpid()
+    try:
+        main()
+    except BaseException:
+        if os.getpid() != _me:
+            import traceback
+            traceback.print_exc()
+            sys.stderr.flush()
+            os._exit(1)
+        raise

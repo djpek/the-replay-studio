@@ -46,12 +46,36 @@ impl TrackModel {
     }
 }
 
+/// `f` for every item on all the cores, answers in order.
+pub fn each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let cores = std::thread::available_parallelism().map_or(4, |c| c.get());
+    let mut got: Vec<(usize, R)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..cores.min(items.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(x) = items.get(i) else { return mine };
+                        mine.push((i, f(x)));
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().expect("worker")).collect()
+    });
+    got.sort_by_key(|g| g.0);
+    got.into_iter().map(|g| g.1).collect()
+}
+
 /// Finds the fastest clean lap in the replay and turns it into a track model.
 pub fn build(replay: &Replay) -> Option<TrackModel> {
-    let mut best: Option<(f32, u8, usize, usize)> = None;
-    for (id, car) in &replay.cars {
+    let cars: Vec<_> = replay.cars.iter().collect();
+    let laps = each(&cars, |(id, car)| {
+        let mut best: Option<(f32, u8, usize, usize)> = None;
         if !car.moved() {
-            continue;
+            return None;
         }
         let s = &car.samples;
         let step = (s.len() / 400).max(1);
@@ -59,10 +83,17 @@ pub fn build(replay: &Replay) -> Option<TrackModel> {
         while i < s.len() {
             if let Some((end, time)) = lap_from(s, i) {
                 if best.map_or(true, |b| time < b.0) {
-                    best = Some((time, *id, i, end));
+                    best = Some((time, **id, i, end));
                 }
             }
             i += step;
+        }
+        best
+    });
+    let mut best: Option<(f32, u8, usize, usize)> = None;
+    for l in laps.into_iter().flatten() {
+        if best.map_or(true, |b| l.0 < b.0) {
+            best = Some(l);
         }
     }
     let (lap_time, lap_car, a, b) = best?;
@@ -191,38 +222,43 @@ fn measure_edges(replay: &Replay, center: &[Vec3]) -> (Vec<f32>, Vec<f32>) {
         lap_time: 0.0,
     };
     let mut offsets: Vec<Vec<f32>> = vec![Vec::new(); n];
-    for car in replay.cars.values() {
+    let cars: Vec<_> = replay.cars.values().collect();
+    let found = each(&cars, |car| {
+        let mut out: Vec<(u32, f32)> = Vec::new();
         for s in car.samples.iter().step_by(3) {
             let p = to_bevy(s.pos);
             if let Some((i, d2)) = grid.nearest(center, p) {
                 if d2 > 20.0 * 20.0 || (p.y - center[i].y).abs() > 4.0 {
                     continue; // pit lane, garage, off on a different road
                 }
-                offsets[i].push((p - center[i]).dot(tm.right_dir(i)));
+                out.push((i as u32, (p - center[i]).dot(tm.right_dir(i))));
             }
         }
+        out
+    });
+    for (i, d) in found.into_iter().flatten() {
+        offsets[i as usize].push(d);
     }
     // Pool neighbours: one car on track only ever covers a thin line.
     let bucket = 12;
-    let mut left = vec![0.0; n];
-    let mut right = vec![0.0; n];
-    for i in 0..n {
+    let points: Vec<usize> = (0..n).collect();
+    let edges = each(&points, |&i| {
         let mut v: Vec<f32> = Vec::new();
         for k in 0..=2 * bucket {
             v.extend_from_slice(&offsets[(i + n + k - bucket) % n]);
         }
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let pick = |q: f32| {
+        let mut pick = |q: f32| {
             if v.is_empty() {
                 0.0
             } else {
-                v[((v.len() - 1) as f32 * q) as usize]
+                let k = ((v.len() - 1) as f32 * q) as usize;
+                *v.select_nth_unstable_by(k, f32::total_cmp).1
             }
         };
         // Cars sit ~1 m inside the edge; keep a sane width when data is thin.
-        left[i] = (-pick(0.02) + 2.0).clamp(5.0, 14.0);
-        right[i] = (pick(0.98) + 2.0).clamp(5.0, 14.0);
-    }
+        ((-pick(0.02) + 2.0).clamp(5.0, 14.0), (pick(0.98) + 2.0).clamp(5.0, 14.0))
+    });
+    let (left, right): (Vec<f32>, Vec<f32>) = edges.into_iter().unzip();
     (smooth_scalar(&left, 15), smooth_scalar(&right, 15))
 }
 
@@ -471,7 +507,9 @@ pub fn terrain(tm: &TrackModel, margin: f32, cell: f32) -> Mesh {
     let nz = ((max.y - min.y) / cell).ceil() as usize + 1;
     let mut pos = Vec::with_capacity(nx * nz);
     let mut uv = Vec::with_capacity(nx * nz);
-    for iz in 0..nz {
+    let rows: Vec<usize> = (0..nz).collect();
+    for (p_, u_) in each(&rows, |&iz| {
+        let (mut pos, mut uv) = (Vec::with_capacity(nx), Vec::with_capacity(nx));
         for ix in 0..nx {
             let x = min.x + ix as f32 * cell;
             let z = min.y + iz as f32 * cell;
@@ -488,6 +526,10 @@ pub fn terrain(tm: &TrackModel, margin: f32, cell: f32) -> Mesh {
             pos.push([x, hsum / wsum - sink, z]);
             uv.push([x / 50.0, z / 50.0]);
         }
+        (pos, uv)
+    }) {
+        pos.extend(p_);
+        uv.extend(u_);
     }
     let mut idx = Vec::with_capacity((nx - 1) * (nz - 1) * 6);
     for iz in 0..nz as u32 - 1 {

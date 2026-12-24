@@ -33,7 +33,7 @@ def tame(scene, frames, most=1.8):
     try:
         for f in frames or [None]:
             if f is not None:
-                r.resolution_percentage, r.use_motion_blur, scene.cycles.samples = 15, False, 8
+                r.resolution_percentage, scene.cycles.samples = 15, 8         # (motion blur stays: switching it sends every shape to the card again)
                 scene.frame_set(f)
                 bpy.ops.render.render()
             res = bpy.data.images["Render Result"]

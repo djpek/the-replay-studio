@@ -142,8 +142,8 @@ pub struct Odometers(pub HashMap<u8, Vec<f32>>);
 
 impl Odometers {
     pub fn build(replay: &vcr::Replay) -> Self {
-        let mut map = HashMap::new();
-        for (id, car) in &replay.cars {
+        let cars: Vec<_> = replay.cars.iter().collect();
+        let odos = crate::track::each(&cars, |(id, car)| {
             let mut odo = Vec::with_capacity(car.samples.len());
             let mut d = 0.0;
             for (i, s) in car.samples.iter().enumerate() {
@@ -155,9 +155,9 @@ impl Odometers {
                 }
                 odo.push(d);
             }
-            map.insert(*id, odo);
-        }
-        Self(map)
+            (**id, odo)
+        });
+        Self(odos.into_iter().collect())
     }
 
     pub fn at(&self, car: &vcr::CarTrack, t: f32) -> f32 {

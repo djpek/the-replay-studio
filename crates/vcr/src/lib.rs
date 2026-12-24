@@ -189,8 +189,24 @@ pub struct Replay {
 
 impl Replay {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, VcrError> {
+        let path = path.as_ref();
+        if let Some(r) = open_parallel(path) {
+            return Ok(r);
+        }
         let data = std::fs::read(path)?;
         Self::parse(&data)
+    }
+
+    fn take(&mut self, tab: Tables) {
+        for (class, types) in tab.counts.iter().enumerate() {
+            for (typ, &c) in types.iter().enumerate().filter(|(_, &c)| c > 0) {
+                *self.stats.counts.entry((class as u8, typ as u8)).or_default() += c;
+            }
+        }
+        for (id, samples) in tab.cars.into_iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+            let id = id as u8;
+            self.cars.entry(id).or_insert_with(|| CarTrack { id, samples: Vec::new() }).samples.extend(samples);
+        }
     }
 
     pub fn driver(&self, id: u8) -> Option<&Driver> {
@@ -227,6 +243,8 @@ impl Replay {
             d: &d[..trailer],
             p: r.p,
         };
+        // (counted and collected in plain tables: a big race has tens of millions of records)
+        let mut tab = Tables::new();
         while r.p < trailer {
             let Ok(t) = r.f32() else {
                 replay.truncated = true;
@@ -238,12 +256,13 @@ impl Replay {
             };
             first_t.get_or_insert(t);
             last_t = t;
-            if parse_frame(&mut r, t, n, &mut replay).is_err() {
+            if parse_frame(&mut r, t, n, &mut tab).is_err() {
                 replay.truncated = true;
                 break;
             }
             replay.frame_count += 1;
         }
+        replay.take(tab);
         replay.start_time = first_t.unwrap_or(0.0);
         replay.end_time = last_t;
 
@@ -343,7 +362,166 @@ pub fn summarize(path: impl AsRef<Path>) -> Result<Summary, VcrError> {
     Ok(s)
 }
 
-fn parse_frame(r: &mut Reader, t: f32, n: u16, replay: &mut Replay) -> Result<(), VcrError> {
+struct Tables {
+    counts: [[u32; 64]; 4],
+    cars: Vec<Vec<Sample>>,
+}
+
+impl Tables {
+    fn new() -> Self {
+        Tables { counts: [[0; 64]; 4], cars: (0..256).map(|_| Vec::new()).collect() }
+    }
+}
+
+/// A spot in `d` where a frame starts: one from which 40 frames in a row make sense.
+fn find_frame(d: &[u8]) -> Option<usize> {
+    'spot: for start in 0..d.len().min(4 << 20) {
+        let mut r = Reader { d, p: start };
+        let mut last: Option<f32> = None;
+        for _ in 0..40 {
+            let (Ok(t), Ok(n)) = (r.f32(), r.u16()) else { continue 'spot };
+            if !(0.01..1.0e6).contains(&t) || n > 2000 || last.is_some_and(|l| t < l || t > l + 5.0) {
+                continue 'spot;
+            }
+            for _ in 0..n {
+                let Ok(h) = r.u32() else { continue 'spot };
+                if r.bytes(1 + ((h >> 8) & 0x1ff) as usize).is_err() {
+                    continue 'spot;
+                }
+            }
+            last = Some(t);
+        }
+        return Some(start);
+    }
+    None
+}
+
+/// `job(0..k)` shared out over the cores; each core has a buffer to use.
+fn share<T: Send>(cores: usize, k: usize, job: impl Fn(usize, &mut Vec<u8>) -> Option<T> + Sync) -> Vec<Option<T>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut got: Vec<(usize, Option<T>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..cores.min(k))
+            .map(|_| {
+                s.spawn(|| {
+                    let (mut mine, mut buf) = (Vec::new(), Vec::new());
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= k {
+                            return mine;
+                        }
+                        mine.push((i, job(i, &mut buf)));
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    got.sort_by_key(|g| g.0);
+    got.into_iter().map(|g| g.1).collect()
+}
+
+/// A replay read by every core at once. First a frame's start is looked for at evenly spaced places in the file, then
+/// each core parses from one of them to the next. A piece has to end exactly where the next one starts; if one doesn't
+/// (a small or cut-off file, a spot mistaken for a frame) the answer is None and it's read in one go instead.
+fn open_parallel(path: &Path) -> Option<Replay> {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::File::open(path).ok()?;
+    let size = f.metadata().ok()?.len() as usize;
+    if size < 48 << 20 {
+        return None;
+    }
+    let mut head = vec![0u8; 4096];
+    f.read_exact_at(&mut head, 0).ok()?;
+    let nl = head.iter().position(|&b| b == b'\n')?;
+    let mut r = Reader { d: &head, p: nl + 1 };
+    if r.bytes(4).ok()? != b"IRSR" {
+        return None;
+    }
+    let format = r.u32().ok()?;
+    let trailer = r.u32().ok()? as usize;
+    r.u32().ok()?;
+    let body = r.p;
+    if trailer > size || trailer < body {
+        return None;
+    }
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let k = ((trailer - body) / (6 << 20)).max(1);
+    let mut at = share(cores, k, |i, buf| {
+        if i == 0 {
+            return Some(body);
+        }
+        let a = body + (trailer - body) / k * i;
+        let len = (2 << 20).min(trailer - a);
+        buf.resize(len, 0);
+        f.read_exact_at(buf, a as u64).ok()?;
+        find_frame(buf).map(|p| a + p)
+    });
+    at.push(Some(trailer));
+    let at: Vec<usize> = at.into_iter().flatten().collect();
+    if at.len() != k + 1 || at.windows(2).any(|w| w[1] <= w[0]) {
+        return None;
+    }
+    // first time, last time, frames, tables of each piece
+    let got = share(cores, k, |i, buf| {
+        // (one buffer per core, used again and again: fresh memory costs more than the reading)
+        let len = at[i + 1] - at[i];
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        f.read_exact_at(&mut buf[..len], at[i] as u64).ok()?;
+        let mut r = Reader { d: &buf[..len], p: 0 };
+        let mut tab = Tables::new();
+        let (mut first, mut last, mut frames) = (None, 0.0, 0);
+        while r.p < len {
+            let (t, n) = (r.f32().ok()?, r.u16().ok()?);
+            first.get_or_insert(t);
+            last = t;
+            parse_frame(&mut r, t, n, &mut tab).ok()?;
+            frames += 1;
+        }
+        Some((first?, last, frames, tab))
+    });
+    let mut rep = Replay { header: String::from_utf8_lossy(&head[..nl]).trim().to_string(), format, ..Default::default() };
+    let mut tabs = Vec::with_capacity(k);
+    for (i, p) in got.into_iter().enumerate() {
+        let (first, last, frames, tab): (f32, f32, usize, Tables) = p?;
+        if i == 0 {
+            rep.start_time = first;
+        }
+        rep.end_time = last;
+        rep.frame_count += frames;
+        tabs.push(tab);
+    }
+    // each car's samples joined up, a car per core
+    let ids: Vec<usize> = (0..256).filter(|&id| tabs.iter().any(|t| !t.cars[id].is_empty())).collect();
+    let cars = share(cores, ids.len(), |i, _| {
+        let id = ids[i];
+        let mut samples = Vec::with_capacity(tabs.iter().map(|t| t.cars[id].len()).sum());
+        for t in &tabs {
+            samples.extend_from_slice(&t.cars[id]);
+        }
+        Some(CarTrack { id: id as u8, samples })
+    });
+    for c in cars {
+        let c = c?;
+        rep.cars.insert(c.id, c);
+    }
+    for t in &tabs {
+        for (class, types) in t.counts.iter().enumerate() {
+            for (typ, &c) in types.iter().enumerate().filter(|(_, &c)| c > 0) {
+                *rep.stats.counts.entry((class as u8, typ as u8)).or_default() += c;
+            }
+        }
+    }
+    // (giving back hundreds of MB takes a moment too: not while someone waits)
+    std::thread::spawn(move || drop(tabs));
+    let mut t = vec![0u8; size - trailer];
+    f.read_exact_at(&mut t, trailer as u64).ok()?;
+    parse_trailer(&t, &mut rep);
+    Some(rep)
+}
+
+fn parse_frame(r: &mut Reader, t: f32, n: u16, tab: &mut Tables) -> Result<(), VcrError> {
     for _ in 0..n {
         let h = r.u32()?;
         let _unk = r.u8()?;
@@ -353,7 +531,7 @@ fn parse_frame(r: &mut Reader, t: f32, n: u16, replay: &mut Replay) -> Result<()
         // Bit 29 is a flag (set in race sessions), not part of the class.
         let class = (h >> 30) as u8;
         let payload = r.bytes(size)?;
-        *replay.stats.counts.entry((class, typ)).or_default() += 1;
+        tab.counts[class as usize][typ as usize] += 1;
 
         if class == 0 && (7..=16).contains(&typ) && size == 65 {
             let f = |o: usize| f32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
@@ -362,15 +540,7 @@ fn parse_frame(r: &mut Reader, t: f32, n: u16, replay: &mut Replay) -> Result<()
                 continue; // "not placed yet" sentinel (1e18)
             }
             let u = |o: usize| u32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
-            replay
-                .cars
-                .entry(drv)
-                .or_insert_with(|| CarTrack {
-                    id: drv,
-                    samples: Vec::new(),
-                })
-                .samples
-                .push(Sample {
+            tab.cars[drv as usize].push(Sample {
                     t,
                     pos,
                     rot: [f(53), f(57), f(61)],
