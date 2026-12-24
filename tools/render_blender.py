@@ -3730,6 +3730,10 @@ def cull_track(shot, track_objs):
     samples, step = view_samples(shot)
     n = len(shot["camera"])
     hidden = keyed = 0
+    sun = shot.get("sun_dir")
+    sun = cv(sun).normalized() if sun and shot.get("sun_elevation", 30.0) > 3.0 else None
+    if sun is not None and sun.z > -0.04:
+        sun = None
     for o in track_objs:
         if o.type != "MESH" or o.hide_render:
             continue
@@ -3738,7 +3742,13 @@ def cull_track(shot, track_objs):
         r = max((c - ctr).length for c in cs_)
         if r > 400.0:  # terrain, big road pieces, backdrops: keep
             continue
-        seen = [sphere_seen(v, ctr, r, CULL_NEAR, CULL_FAR) for v in samples]
+        spots = [ctr]
+        if sun is not None and r > 1.0:
+            # its shadow can fall into the picture from outside: follow it down to the ground
+            tall = max(c.z for c in cs_) - min(c.z for c in cs_) + 3.0
+            far_ = min(120.0, tall / -sun.z)
+            spots += [ctr + sun * (far_ * q) for q in (0.34, 0.67, 1.0)]
+        seen = [any(sphere_seen(v, p, r, CULL_NEAR, CULL_FAR) for p in spots) for v in samples]
         k = keyed_visibility(o, seen, samples, step, n)
         if k == 0:
             hidden += 1
@@ -5842,7 +5852,10 @@ def car_min_cam_dist(car, shot):
         if not idx:
             return 1e9
         pos = np.array([fr[i][:3] for i in idx], dtype=np.float32)
-        return float(np.linalg.norm(pos - cam[idx], axis=1).min())
+        d = np.linalg.norm(pos - cam[idx], axis=1)
+        if shot.get("still_frame"):                    # a photo's long lens brings the car as close as walking up to it
+            d = d * np.array([min(1.0, math.tan(math.radians(shot["camera"][i][7]) / 2) / 0.414) for i in idx])
+        return float(d.min())
     except Exception:  # noqa: BLE001
         return 0.0
 
@@ -8981,6 +8994,11 @@ def fit_to_vram(scene, shot):
         return
     total, free = info
     budget = free - 1.2 * 2**30  # leave room for the desktop and Cycles' own buffers
+    # the noise filter takes the whole picture at once: ~250 bytes a pixel, 3.5 GB for a 5120x2880 photo (which
+    # crashed the card with every tile already rendered)
+    px_ = scene.render.resolution_x * scene.render.resolution_y * (scene.render.resolution_percentage / 100) ** 2
+    filt = max(0.5 * 2**30, 250.0 * px_)
+    on_cpu = bool(shot.get("still_frame")) and filt > 1.0 * 2**30
     cam_pts = [cv(c[0:3]) for c in shot["camera"]]
     removed = cull_far_objects(cam_pts)
     if os.environ.get("LMU_TEX_FIT", "1") != "0":
@@ -8992,7 +9010,7 @@ def fit_to_vram(scene, shot):
         for k in range(4):
             _t, geo, _n, tris = estimate_vram(1 << 15)
             # what's left for pictures: the shapes, the ray tracing trees and Cycles' own buffers go first
-            n, before, after = texture_fit.fit(scene, shot["frame_count"], max(600.0, float(os.environ.get("LMU_TEX_BUDGET", 0)) or (free - 1.6 * geo - 2.6 * 2**30) / 1e6))
+            n, before, after = texture_fit.fit(scene, shot["frame_count"], max(600.0, float(os.environ.get("LMU_TEX_BUDGET", 0)) or (free - (1.3 if on_cpu else 1.6) * geo - (1.3 if on_cpu else 2.6) * 2**30) / 1e6))
             print(f"textures fitted: {n} shrunk, {before:.0f} -> {after:.0f} MB; geometry ~{geo / 2**30:.1f} GB ({tris / 1e6:.1f} M tris), "
                   f"{free / 2**30:.1f} GB free, far objects hidden {removed}", flush=True)
             if after * 1e6 + geo < budget:
@@ -9003,8 +9021,8 @@ def fit_to_vram(scene, shot):
             scene.render.use_texture_cache = False
         cyc.texture_limit_render = "OFF"
         if hasattr(cyc, "denoising_use_gpu"):
-            cyc.denoising_use_gpu = os.environ.get("LMU_GPU_DENOISE", "1") != "0" and after * 1e6 + geo < budget - 0.5 * 2**30
-            print(f"denoising on the {'graphics card' if cyc.denoising_use_gpu else 'CPU (the card is full)'}", flush=True)
+            cyc.denoising_use_gpu = os.environ.get("LMU_GPU_DENOISE", "1") != "0" and not on_cpu and after * 1e6 + geo < budget - filt
+            print(f"denoising on the {'graphics card' if cyc.denoising_use_gpu else 'CPU (it does not fit the card)'}", flush=True)
         say("STAGE", f"fits the GPU ({(after * 1e6 + geo) / 2**30:.1f} GB)")
         return True
     say("STAGE", "fitting textures to the GPU")

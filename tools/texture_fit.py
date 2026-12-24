@@ -253,7 +253,8 @@ def fit(scene, n, budget=None):
                 px[i] = max(v[2] for v in V) / max(far, 1.0)
         best.update(zip(names, px))
     need, front = {}, set()
-    near_px = max(v[2] for v in V) / 12.0                    # as seen from 12 m
+    # as seen from 12 m, or as big in the picture as that: a long lens brings a car 100 m away just as close
+    near_px = min(max(v[2] for v in V) / 12.0, 110.0)
     for o in obs:
         for i, s in enumerate(o.material_slots):
             m = s.material
