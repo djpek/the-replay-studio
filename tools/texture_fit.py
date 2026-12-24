@@ -220,6 +220,7 @@ def fit(scene, n, budget=None):
     V = []
     for f, v in zip(frames, views(scene, frames)):
         V.append(v)
+        scene.frame_set(f)                               # (views() has been through them all: the cars stood at the last one)
         for r in movers:
             movers[r].append(np.array(bpy.data.objects[r].matrix_world))
     scene.frame_set(1)
@@ -327,6 +328,8 @@ def fit(scene, n, budget=None):
         for _im, dst, src, ext, cap in todo:
             if dst not in first:
                 first[dst] = ex.submit(make, dst, src, ext, cap)
+    shown = sorted({(cap_of(it, k), max(it[1:3])) for it in items if it[0].name in paint}, reverse=True)
+    print(f"paint of the {len(paint)} pictures on close cars: {shown[:12]} px (kept, of); the rest at {k:.2f}", flush=True)
     shrunk = 0
     for im, dst, *_ in todo:
         try:
