@@ -8388,7 +8388,7 @@ def build(shot):
         want = shot.get("denoise", False)
         small = 100
         if shot.get("still_frame") is None:
-            lines = int(shot.get("camera_lines") or 648)
+            lines = int(1.3 * int(shot.get("camera_lines") or 540))     # (a little to spare: its lens and its shake eat into it)
             if shot.get("real_camera") and lines < shot["height"]:
                 # a car's own camera holds this many lines and no more: what's rendered beyond them is thrown away after
                 import camera_finish
@@ -10048,7 +10048,7 @@ def main():
         tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "camera_finish.py")
         fin = os.path.join(out, "frames_finished")
         r = subprocess.run(["python3", tool, shot_path, os.path.join(out, "frames"), fin,
-                            str(shot.get("camera_lines") or 648)])
+                            str(shot.get("camera_lines") or 540)])
         if r.returncode == 0 and len(os.listdir(fin)) >= len([f for f in os.listdir(os.path.join(out, "frames")) if f.startswith("f_")]):
             frames_dir = "frames_finished"
         else:

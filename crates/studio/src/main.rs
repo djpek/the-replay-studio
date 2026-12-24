@@ -3395,8 +3395,13 @@ fn path_panel(
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut settings.real_camera, "on").on_hover_text(tip);
                     ui.add_enabled(settings.real_camera, egui::Slider::new(&mut settings.camera_lines, 360..=1080).step_by(12.0).suffix(" lines"))
-                        .on_hover_text("How much detail the onboard camera holds. 648 looks like WEC, 430 like an IMSA stream, 1080 = as sharp as rendered");
+                        .on_hover_text("How much detail the onboard camera holds. 540 looks like WEC, 360 like a rough radio link, 1080 = as sharp as rendered");
                 });
+                ui.end_row();
+                let tip = "The car shakes its own camera while the picture is being read line by line: double, shimmering edges at speed, a bent picture on kerbs. \
+                           Follows the revs, the speed and the kerbs. 1 = as measured on real 720S GT3 onboards, 0 = off.";
+                ui.label("Onboard shake").on_hover_text(tip);
+                ui.add_enabled(settings.real_camera, egui::Slider::new(&mut settings.camera_shake, 0.0..=3.0).step_by(0.1).suffix("x")).on_hover_text(tip);
                 ui.end_row();
             }
             if settings.look == 4 {

@@ -3,10 +3,11 @@
   camera_finish.py SHOT.json FRAMES_IN FRAMES_OUT [LINES]
 
 - Camera riding in a car: the cars' own cameras hold far less detail than the broadcast (edges in WEC onboards
-  2026: like 500-580 lines, an IMSA stream ~360), and by day the road never comes out white.
+  2026: like 500-580 lines, an IMSA stream ~360), by day the road never comes out white, the car shakes it while it's
+  being read out (camera_shake.py; shot "camera_shake", 1 = as measured), and a radio link squeezes it all.
 - Trackside fan: a phone at full zoom. Noise filter, opened shadows, nearly white sky, hard sharpening.
 - Anything else (TV cameras, drone, chase, ...) is passed through as rendered.
-LINES = detail of the cabin camera (default 648, which measures like ~540 after the camera's own sharpening).
+LINES = detail of the cabin camera (default 540).
 """
 import json
 import os
@@ -59,9 +60,8 @@ def jpeg(a, q):
     return Image.open(f).convert("RGB")
 
 
-def cabin_camera(a, lines, day, size=None):
+def cabin_camera(a, day):
     h, w = a.shape[:2]
-    W, H = size or (w, h)
     if day > 0:
         L = luma(a)
         want = ROAD[L.astype(np.uint8)] + (L - wide_blur(L, 9 * h / 1080)) * 0.18
@@ -69,11 +69,96 @@ def cabin_camera(a, lines, day, size=None):
         # the road, not the sky: a pale sky turned grey
         low = np.interp(np.arange(h) / h, [0.24, 0.42], [0.3, 1.0]).astype(np.float32)[:, None]
         a = a * (1 + (k - 1) * day * low)[..., None]
-    if lines and lines < H:
-        s = np.asarray(Image.fromarray(a.clip(0, 255).astype(np.uint8)).resize((round(lines * w / h), lines), Image.BOX if h >= lines else Image.BICUBIC), np.float32)
-        s = s + 0.6 * (s - blur(s, 1.1))                        # the camera sharpens what little it has
-        a = np.asarray(jpeg(s, 70).resize((W, H), Image.BICUBIC), np.float32)      # and the radio link squeezes it
     return a
+
+
+def small_sensor(a, lines, seed):
+    """What the little camera hands to the radio link: soft lens, glowing highlights, colour coarser than light, some noise."""
+    h, w = a.shape[:2]
+    lines = min(lines, h) // 2 * 2
+    s = blur(a, 0.45 * h / lines) if lines < h else a
+    hot = np.clip(s - 225, 0, None)
+    if hot.any():
+        im = [Image.fromarray(hot[..., c]).resize((w // 4, h // 4), Image.BOX) for c in range(3)]
+        s = s + 1.2 * np.stack([np.asarray(Image.fromarray(gaussian_filter(np.asarray(q), 6 * h / 1080)).resize((w, h), Image.BILINEAR)) for q in im], -1)
+    size = (round(lines * w / h) // 2 * 2, lines)
+    s = np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(s[..., c], np.float32)).resize(size, Image.BOX if lines < h else Image.BICUBIC)) for c in range(3)], -1)
+    L = luma(s)
+    n = gaussian_filter(np.random.default_rng(seed).normal(0, 3.5, L.shape).astype(np.float32), 0.7)
+    out = L + n
+    out = out + 0.9 * (out - gaussian_filter(out, 1.0))
+    return np.clip(out[..., None] + blur(s - L[..., None], 1.6), 0, 255).astype(np.uint8)
+
+
+def radio_link(files, small, size, lines, fps):
+    """The frames of one stretch through a real, tight video codec, then back to full size."""
+    import subprocess
+    kb = int(1800 * (lines / 540) ** 1.8 * (fps / 30) ** 0.6)
+    w, h = Image.open(small[0]).size
+    tmp = small[0] + ".mp4"
+    p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
+                          "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-b:v", f"{kb}k", "-maxrate", f"{kb}k",
+                          "-bufsize", f"{kb // 3}k", "-g", "15", "-pix_fmt", "yuv420p", tmp], stdin=subprocess.PIPE)
+    for f in small:
+        p.stdin.write(np.asarray(Image.open(f).convert("RGB")).tobytes())
+    p.stdin.close()
+    if p.wait():
+        raise RuntimeError("ffmpeg could not squeeze the onboard picture")
+    q = subprocess.Popen(["ffmpeg", "-v", "error", "-i", tmp, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    for f in files:
+        b = q.stdout.read(w * h * 3)
+        if len(b) < w * h * 3:
+            raise RuntimeError("the squeezed onboard picture is short of frames")
+        Image.frombytes("RGB", (w, h), b).resize(size, Image.BICUBIC).save(f, compress_level=1)
+    q.stdout.close()
+    q.wait()
+
+
+def rides(shot):
+    """Per frame: which car the camera rides in (index), or -1."""
+    cam = np.array([c[:3] for c in shot["camera"]], float)
+    out, best = np.full(len(cam), -1), np.full(len(cam), 3.0)
+    for i, c in enumerate(shot["cars"]):
+        p = np.array([f[:3] if f is not None else [1e9] * 3 for f in c["frames"][:len(cam)]], float)
+        d = np.linalg.norm(p - cam[:len(p)], axis=1)
+        m = d < best[:len(p)]
+        out[:len(p)][m], best[:len(p)][m] = i, d[m]
+    return out
+
+
+def shakes(shot):
+    """car index -> its camera's shake over the shot"""
+    strength = float(shot.get("camera_shake", 1.0))
+    if strength <= 0:
+        return {}
+    from camera_shake import Shake
+    kerbs = contact = None
+    try:
+        import engine_audio
+        kerbs, contact = engine_audio.kerb_points(shot), engine_audio.kerb_contact
+    except Exception as e:  # noqa: BLE001
+        print(f"camera shake: no kerbs ({e})", flush=True)
+    out, fps = {}, shot["fps"]
+    for i in set(rides(shot).tolist()) - {-1}:
+        c = shot["cars"][i]
+        p = np.array([f[:3] if f is not None else [np.nan] * 3 for f in c["frames"]], float)
+        ok = np.isfinite(p[:, 0])
+        if ok.sum() < 3:
+            continue
+        for k in range(3):
+            p[:, k] = np.interp(np.arange(len(p)), np.flatnonzero(ok), p[ok, k])
+        v = np.gradient(p, axis=0) * fps
+        speed = np.linalg.norm(v, axis=1)
+        kerb = contact(kerbs, p, ok, np.arctan2(v[:, 0], v[:, 2])) if kerbs is not None else np.zeros(len(p))
+        eng = np.array(c.get("engine") or [[0, 0, 0]] * len(p), float)
+        if len(eng) != len(p) or (eng[:, 0] > 500).mean() < 0.5:
+            eng = np.stack([3000 + 60 * np.clip(speed, 0, 75), np.full(len(p), 0.7)], 1)
+        out[i] = Shake(fps, eng[:, 0], np.clip(eng[:, 1], 0, 1), speed, kerb, strength, seed=int(c.get("id", i)) + 1)
+        print(f"camera shake: car {c.get('number')}, on kerbs {100 * (kerb > 0.3).mean():.0f} % of the time", flush=True)
+    return out
+
+
+_SHAKE = {}
 
 
 def phone(a, seed):
@@ -108,7 +193,7 @@ def kinds(shot):
 
 
 def one(job):
-    src, dst, kind, lines, day, i, size = job
+    src, dst, kind, lines, day, i, size, car = job
     if kind is None and Image.open(src).size == size:
         try:
             if os.path.exists(dst):
@@ -121,24 +206,44 @@ def one(job):
     if kind != "car" and a.shape[:2] != (size[1], size[0]):      # rendered small (fast mode)
         a = np.asarray(Image.fromarray(a.astype(np.uint8)).resize(size, Image.LANCZOS), np.float32)
         a = a + 0.35 * (a - blur(a, 1.0))
-    a = cabin_camera(a, lines, day, size) if kind == "car" else phone(a, i) if kind else a
+    if kind == "car":
+        if car in _SHAKE:
+            a = _SHAKE[car].warp(a, i - 1)
+        Image.fromarray(small_sensor(cabin_camera(a, day), lines, i)).save(dst + ".small.png", compress_level=1)
+        return
+    a = phone(a, i) if kind else a
     Image.fromarray(a.clip(0, 255).astype(np.uint8)).save(dst, compress_level=1)
 
 
 def main():
     shot, src, dst = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
-    lines = int(float(sys.argv[4])) if len(sys.argv) > 4 else 648
+    lines = int(float(sys.argv[4])) if len(sys.argv) > 4 else 540
     os.makedirs(dst, exist_ok=True)
     day = float(np.clip((shot.get("sun_elevation", 30.0) - 2.0) / 8.0, 0, 1)) * (1 - 0.7 * min(1.0, 2 * float(shot.get("rain", 0) or 0)))
-    k, size = kinds(shot), (shot["width"], shot["height"])
+    k, size, ride, fps = kinds(shot), (shot["width"], shot["height"]), rides(shot), shot["fps"]
+    if "car" in k:
+        _SHAKE.update(shakes(shot))
     del shot
     jobs = []
     for i, kind in enumerate(k, 1):
         f = f"f_{i:05d}.png"
         if os.path.exists(os.path.join(src, f)):
-            jobs.append((os.path.join(src, f), os.path.join(dst, f), kind, lines, day, i, size))
+            jobs.append((os.path.join(src, f), os.path.join(dst, f), kind, lines, day, i, size, int(ride[i - 1])))
     with ProcessPoolExecutor(max(2, min(8, (os.cpu_count() or 4) // 2))) as ex:
-        list(ex.map(one, jobs, chunksize=8))
+        list(ex.map(one, jobs, chunksize=4))
+        # each stretch in a car goes over the link in one piece
+        runs, last = [], None
+        for j in jobs:
+            if j[2] == "car":
+                if last is None or last[5] != j[5] - 1 or last[7] != j[7]:
+                    runs.append([])
+                runs[-1].append(j[1])
+                last = j
+        small = [f + ".small.png" for r in runs for f in r]
+        for w in [ex.submit(radio_link, r, [f + ".small.png" for f in r], size, lines, fps) for r in runs]:
+            w.result()
+    for f in small + [r[0] + ".small.png.mp4" for r in runs]:
+        os.remove(f)
     print(f"real camera picture: {sum(j[2] == 'car' for j in jobs)} frames from a car's own camera ({lines} lines), "
           f"{sum(j[2] == 'fan' for j in jobs)} from a fan's phone, {sum(j[2] is None for j in jobs)} as rendered", flush=True)
 

@@ -87,6 +87,8 @@ pub struct ExportSettings {
     /// Finish the frames like the camera that would really be there: a car's own soft
     /// camera onboard, a fan's phone at the fence (tools/camera_finish.py). Videos only.
     pub real_camera: bool,
+    /// how hard the car shakes its own camera (1 = as measured on real onboards; tools/camera_shake.py)
+    pub camera_shake: f32,
     /// Cycles: 0 = every pixel rendered, 1 = at 70 % and made full size after, 2 = at 60 % with few samples
     pub speed: u8,
     /// how much detail a car's own camera holds, in picture lines
@@ -385,7 +387,8 @@ impl Default for ExportSettings {
             wind_noise: std::env::var("LMU_WIND").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|w| w > 0.0),
             phone_shake: std::env::var("LMU_PHONE_SHAKE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5),
             real_camera: std::env::var("LMU_REAL_CAMERA").map_or(true, |v| v != "0"),
-            camera_lines: env_num("LMU_CAMERA_LINES").unwrap_or(648),
+            camera_lines: env_num("LMU_CAMERA_LINES").unwrap_or(540),
+            camera_shake: std::env::var("LMU_CAMERA_SHAKE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0),
             speed: 1,
             wind_level: std::env::var("LMU_WIND").ok().and_then(|v| v.parse::<f32>().ok()).filter(|w| *w > 0.0).unwrap_or(1.0),
             preview_frames: false,
@@ -565,6 +568,7 @@ struct Shot<'a> {
     /// iPhone look's hand-held sway strength
     phone_shake: f32,
     real_camera: bool,
+    camera_shake: f32,
     speed: &'static str,
     camera_lines: u32,
     /// per frame, when keys set their own (blended key to key): lens f-stop
@@ -946,6 +950,7 @@ pub fn export_and_render(
         real_camera: settings.real_camera && !photo,
         speed: if photo { "full" } else { ["full", "normal", "fast"][settings.speed.min(2) as usize] },
         camera_lines: settings.camera_lines,
+        camera_shake: settings.camera_shake,
         aperture_frames: if !photo && input.path.has_param(|k| k.aperture) {
             times.iter().map(|&t| input.path.param_at(t, |k| k.aperture, settings.aperture_fstop)).collect()
         } else {
