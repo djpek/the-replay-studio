@@ -11,7 +11,7 @@ RATE = 6000
 
 
 class Shake:
-    def __init__(s, fps, rpm, thr, speed, kerb, strength=1.0, seed=1):
+    def __init__(s, fps, rpm, thr, speed, kerb, strength=1.0, on_kerbs=1.0, seed=1):
         n = len(rpm)
         s.fps = fps
         T = np.arange(int((n / fps + 0.1) * RATE)) / RATE
@@ -32,8 +32,8 @@ class Shake:
 
         def axis(e1, e2, r, kb):
             a, b, c = g.uniform(0, 6.28, 3)
-            return strength * (eng * wob * (e1 * np.sin(ph + a) + e2 * np.sin(2 * ph + b)) + r * road * band(80, 220)
-                               + kb * k * (0.6 * np.sin(ridge + c) + 0.35 * np.sin(2 * ridge + a) + 0.6 * band(50, 130)))
+            return (strength * (eng * wob * (e1 * np.sin(ph + a) + e2 * np.sin(2 * ph + b)) + r * road * band(80, 220))
+                    + on_kerbs * kb * k * (0.6 * np.sin(ridge + c) + 0.35 * np.sin(2 * ridge + a) + 0.6 * band(50, 130)))
         # pixels of a 1080-line picture: sideways, up and down, and roll (at the picture's edge)
         s.x, s.y, s.r = axis(1.3, 0.6, 0.35, 3.2), axis(2.6, 0.9, 0.55, 4.6), axis(0.9, 0.35, 0.25, 2.2)
 

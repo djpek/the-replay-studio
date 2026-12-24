@@ -1230,6 +1230,15 @@ fn fix_car_materials(
                 if (lower.contains("rim") || lower.contains("spoke")) && !lower.contains("blur") {
                     m.alpha_mode = AlphaMode::Opaque;
                 }
+                // the dash: near-black cloth, as on the real 720S (renders have the cloth itself, render_blender.py alcantara())
+                if lower.contains("_int_alc") || lower.contains("int_dashtile") {
+                    m.base_color = Color::srgb(0.38, 0.365, 0.375);
+                    m.normal_map_texture = None;
+                    m.metallic_roughness_texture = None;
+                    m.perceptual_roughness = 1.0;
+                    m.metallic = 0.0;
+                    m.reflectance = 0.05;
+                }
                 // converted models often default to fully metallic: grey mirrors
                 if m.metallic > 0.5
                     && m.metallic_roughness_texture.is_none()
@@ -3398,11 +3407,18 @@ fn path_panel(
                         .on_hover_text("How much detail the onboard camera holds. 540 looks like WEC, 360 like a rough radio link, 1080 = as sharp as rendered");
                 });
                 ui.end_row();
-                let tip = "The car shakes its own camera while the picture is being read line by line: double, shimmering edges at speed, a bent picture on kerbs. \
-                           Follows the revs, the speed and the kerbs. 1 = as measured on real 720S GT3 onboards, 0 = off.";
-                ui.label("Onboard shake").on_hover_text(tip);
-                ui.add_enabled(settings.real_camera, egui::Slider::new(&mut settings.camera_shake, 0.0..=3.0).step_by(0.1).suffix("x")).on_hover_text(tip);
-                ui.end_row();
+                for (name, v, tip) in [
+                    ("RPM shake", &mut settings.camera_shake,
+                     "The engine shakes the car's own camera faster than it takes a picture: double, shimmering edges that grow with the revs \
+                      (and a little road buzz with the speed). 1 = as measured on real 720S GT3 onboards, 0 = off."),
+                    ("Kerb shake", &mut settings.camera_shake_kerb,
+                     "Kerbs shake the car's own camera while the picture is being read line by line: it bends, squashes and stretches. \
+                      Only while a tyre is on one. 1 = as the hardest hits on real 720S GT3 onboards, 0 = off."),
+                ] {
+                    ui.label(name).on_hover_text(tip);
+                    ui.add_enabled(settings.real_camera, egui::Slider::new(v, 0.0..=3.0).step_by(0.1).suffix("x")).on_hover_text(tip);
+                    ui.end_row();
+                }
             }
             if settings.look == 4 {
                 ui.label("Phone shake").on_hover_text("hand-held sway of the iPhone look: 0 = steady, 1 = as measured \

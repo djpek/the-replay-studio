@@ -5693,7 +5693,7 @@ def alcantara(objs, out_dir):
             L(mp.outputs[0], t.inputs["Vector"])
             to = [l.to_socket for l in old.outputs["Color"].links]
             rough = N("ShaderNodeBrightContrast")             # the weave stands out: deep between the tufts
-            rough.inputs["Bright"].default_value, rough.inputs["Contrast"].default_value = -0.05, 1.3
+            rough.inputs["Bright"].default_value, rough.inputs["Contrast"].default_value = 0.0, 0.2
             L(t.outputs["Color"], rough.inputs["Color"])
             # whatever ran against the cloth has laid its nap: fingers, a wiping cloth, a cable, the last one over the ones
             # before (tools/alcantara_marks.py draws them). Between them it lies even, with only the grain of the fibres
@@ -5714,8 +5714,9 @@ def alcantara(objs, out_dir):
             grain = N("ShaderNodeTexNoise")
             grain.inputs["Scale"].default_value, grain.inputs["Detail"].default_value = 900.0, 2.0
             L(tc.outputs["Object"], grain.inputs["Vector"])
+            # (how strong and how dark: as on the dash of the real 720S GT3 Evo in nine onboards, nearly black and nearly even)
             nap = []
-            for src, a_, b_, lo, hi in ((hands, 0.1, 0.9, 0.05, 2.05), (grain, 0.33, 0.67, 0.55, 1.45)):
+            for src, a_, b_, lo, hi in ((hands, 0.1, 0.9, 0.5, 1.55), (grain, 0.33, 0.67, 0.84, 1.16)):
                 v_ = N("ShaderNodeMapRange")
                 v_.inputs["From Min"].default_value, v_.inputs["From Max"].default_value = a_, b_
                 v_.inputs["To Min"].default_value, v_.inputs["To Max"].default_value = lo, hi
@@ -5737,7 +5738,7 @@ def alcantara(objs, out_dir):
             tint = N("ShaderNodeMixRGB")
             tint.blend_type = "MULTIPLY"
             tint.inputs[0].default_value = 1.0
-            tint.inputs[1].default_value = (0.27, 0.265, 0.26, 1.0)
+            tint.inputs[1].default_value = (0.13, 0.122, 0.126, 1.0)
             L(nap[0], tint.inputs[2])
             L(tint.outputs[0], dark.inputs[2])
             L(wear.outputs[0], dark.inputs[1])
@@ -5755,7 +5756,7 @@ def alcantara(objs, out_dir):
                 bs.inputs["Specular IOR Level"].default_value = 0.0
             if "Sheen Weight" in bs.inputs:                   # the soft light short fibres catch: nearly all you see of black cloth
                 k_ = N("ShaderNodeMath")
-                k_.operation, k_.inputs[1].default_value = "MULTIPLY", 0.055
+                k_.operation, k_.inputs[1].default_value = "MULTIPLY", 0.024
                 L(nap[0], k_.inputs[0])
                 L(k_.outputs[0], bs.inputs["Sheen Weight"])
                 bs.inputs["Sheen Roughness"].default_value = 0.6

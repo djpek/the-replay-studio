@@ -4,7 +4,7 @@
 
 - Camera riding in a car: the cars' own cameras hold far less detail than the broadcast (edges in WEC onboards
   2026: like 500-580 lines, an IMSA stream ~360), by day the road never comes out white, the car shakes it while it's
-  being read out (camera_shake.py; shot "camera_shake", 1 = as measured), and a radio link squeezes it all.
+  being read out (camera_shake.py; shot "camera_shake" for the engine and "camera_shake_kerb", 1 = as measured), and a radio link squeezes it all.
 - Trackside fan: a phone at full zoom. Noise filter, opened shadows, nearly white sky, hard sharpening.
 - Anything else (TV cameras, drone, chase, ...) is passed through as rendered.
 LINES = detail of the cabin camera (default 540).
@@ -129,7 +129,8 @@ def rides(shot):
 def shakes(shot):
     """car index -> its camera's shake over the shot"""
     strength = float(shot.get("camera_shake", 1.0))
-    if strength <= 0:
+    on_kerbs = float(shot.get("camera_shake_kerb", 1.0))
+    if strength <= 0 and on_kerbs <= 0:
         return {}
     from camera_shake import Shake
     kerbs = contact = None
@@ -153,7 +154,7 @@ def shakes(shot):
         eng = np.array(c.get("engine") or [[0, 0, 0]] * len(p), float)
         if len(eng) != len(p) or (eng[:, 0] > 500).mean() < 0.5:
             eng = np.stack([3000 + 60 * np.clip(speed, 0, 75), np.full(len(p), 0.7)], 1)
-        out[i] = Shake(fps, eng[:, 0], np.clip(eng[:, 1], 0, 1), speed, kerb, strength, seed=int(c.get("id", i)) + 1)
+        out[i] = Shake(fps, eng[:, 0], np.clip(eng[:, 1], 0, 1), speed, kerb, strength, on_kerbs, seed=int(c.get("id", i)) + 1)
         print(f"camera shake: car {c.get('number')}, on kerbs {100 * (kerb > 0.3).mean():.0f} % of the time", flush=True)
     return out
 
