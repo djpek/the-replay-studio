@@ -229,7 +229,8 @@ def one(job):
         a = a + 0.35 * (a - blur(a, 1.0))
     if kind == "car":
         if i in _GAIN:
-            a = a * _GAIN[i]
+            # the middle tones move by the gain, what's burnt out stays white
+            a = 255 * (a.clip(0, 255) / 255) ** (np.log(110 / 255 * _GAIN[i]) / np.log(110 / 255))
         if car in _SHAKE:
             a = _SHAKE[car].warp(a, i - 1)
         Image.fromarray(small_sensor(cabin_camera(a, day), lines, i)).save(dst + ".small.png", compress_level=1)
@@ -252,7 +253,7 @@ def main():
         f = f"f_{i:05d}.png"
         if os.path.exists(os.path.join(src, f)):
             jobs.append((os.path.join(src, f), os.path.join(dst, f), kind, lines, day, i, size, int(ride[i - 1])))
-    iris = float(os.environ.get("LMU_IRIS", "0.45"))
+    iris = float(os.environ.get("LMU_IRIS", "0.3"))
     rides_ = []
     for j in jobs if iris > 0 else ():
         if j[2] == "car":

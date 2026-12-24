@@ -10073,8 +10073,11 @@ def main():
             say("STAGE", "tracing sound paths")
             subprocess.run([bpy.app.binary_path, "-b", tmodel, "--python", os.path.join(tool_dir, "acoustic_paths.py"),
                             "--", shot_path, acou], timeout=3600)
-        subprocess.run(["python3", os.path.join(tool_dir, "engine_audio.py"),
-                        shot_path, audio], timeout=1800)
+        done = subprocess.run(["python3", os.path.join(tool_dir, "engine_audio.py"), shot_path, audio], timeout=1800)
+        if done.returncode:                                        # (its helpers ran out of memory next to the scene)
+            print("engine audio: once more, without helpers", flush=True)
+            subprocess.run(["python3", os.path.join(tool_dir, "engine_audio.py"), shot_path, audio], timeout=3600,
+                           env=dict(os.environ, LMU_AUDIO_WORKERS="1"))
     except Exception as e:  # noqa: BLE001
         print(f"engine audio failed: {e}", flush=True)
     say("STAGE", "encoding video")
