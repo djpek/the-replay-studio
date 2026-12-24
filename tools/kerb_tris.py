@@ -15,9 +15,10 @@ from align_track2 import node_matrix
 
 DIR = Path(__file__).resolve().parent.parent / "models/lmu/tracks"
 KEYS = ("rmbl", "curb", "kerb", "rumbl")
+LOOSE = ("grvl", "gravel", "sand", "trap")         # -> <location>.loose, for the render time estimate
 
 
-def triangles(path):
+def triangles(path, keys=KEYS):
     d = open(path, "rb").read()
     n = struct.unpack_from("<I", d, 12)[0]
     j = json.loads(d[20:20 + n])
@@ -39,7 +40,7 @@ def triangles(path):
         m = m @ node_matrix(nd)
         todo += [(c, m) for c in nd.get("children", [])]
         for p in j["meshes"][nd["mesh"]]["primitives"] if "mesh" in nd else ():
-            if "material" in p and any(k in mats[p["material"]] for k in KEYS):
+            if "material" in p and any(k in mats[p["material"]] for k in keys):
                 v = arr(p["attributes"]["POSITION"], 3, "<f4").astype(float) @ m[:3, :3].T + m[:3, 3]
                 dt = {5121: "<u1", 5123: "<u2", 5125: "<u4"}[j["accessors"][p["indices"]]["componentType"]]
                 out.append(v[arr(p["indices"], 1, dt).reshape(-1, 3)])
@@ -50,12 +51,13 @@ if __name__ == "__main__":
     want = sys.argv[1:]
     for f in sorted(DIR.glob("*.lite.glb")):
         loc = f.name[:-9]
-        o = DIR / f"{loc}.kerbs"
-        if want and loc not in want or not want and o.exists() and o.stat().st_mtime > f.stat().st_mtime:
-            continue
-        t = triangles(f)
-        n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])                 # leave out the vertical sides
-        ln = np.linalg.norm(n, axis=1)
-        t = t[(ln > 1e-6) & (np.abs(n[:, 1]) > 0.5 * np.maximum(ln, 1e-9))]
-        o.write_bytes(t[:, :, [0, 2]].astype("<f4").tobytes())
-        print(f"{loc:24s} {len(t):7d} kerb triangles", flush=True)
+        for kind, keys in (("kerbs", KEYS), ("loose", LOOSE)):
+            o = DIR / f"{loc}.{kind}"
+            if want and loc not in want or o.exists() and o.stat().st_mtime > f.stat().st_mtime:
+                continue
+            t = triangles(f, keys)
+            n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])             # leave out the vertical sides
+            ln = np.linalg.norm(n, axis=1)
+            t = t[(ln > 1e-6) & (np.abs(n[:, 1]) > 0.5 * np.maximum(ln, 1e-9))]
+            o.write_bytes(t[:, :, [0, 2]].astype("<f4").tobytes())
+            print(f"{loc:24s} {len(t):7d} {kind} triangles", flush=True)

@@ -183,14 +183,48 @@ fn speed_curve_default() -> f32 {
     2.0
 }
 
-/// Kerb triangles on the ground plane (x, z), in 2 m cells.
-static KERBS: std::sync::RwLock<Option<std::collections::HashMap<(i32, i32), Vec<[Vec2; 3]>>>> =
-    std::sync::RwLock::new(None);
+/// Triangles on the ground plane (x, z), in 2 m cells.
+type Ground = std::collections::HashMap<(i32, i32), Vec<[Vec2; 3]>>;
+static KERBS: std::sync::RwLock<Option<Ground>> = std::sync::RwLock::new(None);
+/// gravel and sand (where cars throw up dust)
+static LOOSE: std::sync::RwLock<Option<Ground>> = std::sync::RwLock::new(None);
 
+/// Kerbs of a game track (their meshes aren't kept in memory): models/lmu/tracks/<location>.kerbs,
+/// written by tools/kerb_tris.py.
+pub fn load_kerbs(location: &str) -> usize {
+    load_ground(location, "kerbs", &KERBS)
+}
+
+/// Its gravel traps and sand, from <location>.loose.
+pub fn load_loose(location: &str) -> usize {
+    load_ground(location, "loose", &LOOSE)
+}
+
+fn load_ground(location: &str, kind: &str, into: &std::sync::RwLock<Option<Ground>>) -> usize {
+    let f = crate::models_dir().join(format!("lmu/tracks/{location}.{kind}"));
+    if !f.exists() {
+        let script = crate::models_dir().join("../tools/kerb_tris.py");
+        let _ = std::process::Command::new("python3").arg(script).arg(location).status();
+    }
+    let v: Vec<f32> = std::fs::read(&f)
+        .unwrap_or_default()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let tris = v.chunks_exact(6).map(|t| [Vec2::new(t[0], t[1]), Vec2::new(t[2], t[3]), Vec2::new(t[4], t[5])]);
+    *into.write().unwrap() = Some(grid(tris));
+    v.len() / 6
+}
+
+/// Kerbs of a track model that isn't the game's.
 pub fn set_kerbs(tris: &[[Vec3; 3]]) {
-    let mut g: std::collections::HashMap<(i32, i32), Vec<[Vec2; 3]>> = Default::default();
-    for t in tris {
-        let p = t.map(|v| Vec2::new(v.x, v.z));
+    *KERBS.write().unwrap() = Some(grid(tris.iter().map(|t| t.map(|v| Vec2::new(v.x, v.z)))));
+    *LOOSE.write().unwrap() = None;
+}
+
+fn grid(tris: impl Iterator<Item = [Vec2; 3]>) -> Ground {
+    let mut g = Ground::default();
+    for p in tris {
         let lo = p[0].min(p[1]).min(p[2]);
         let hi = p[0].max(p[1]).max(p[2]);
         if (hi - lo).max_element() > 60.0 {
@@ -202,33 +236,12 @@ pub fn set_kerbs(tris: &[[Vec3; 3]]) {
             }
         }
     }
-    *KERBS.write().unwrap() = Some(g);
+    g
 }
 
-/// Kerbs of a game track (their meshes aren't kept in memory): models/lmu/tracks/<location>.kerbs,
-/// written by tools/kerb_tris.py.
-pub fn load_kerbs(location: &str) -> usize {
-    let f = crate::models_dir().join(format!("lmu/tracks/{location}.kerbs"));
-    if !f.exists() {
-        let script = crate::models_dir().join("../tools/kerb_tris.py");
-        let _ = std::process::Command::new("python3").arg(script).arg(location).status();
-    }
-    let v: Vec<f32> = std::fs::read(&f)
-        .unwrap_or_default()
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    let tris: Vec<[Vec3; 3]> = v
-        .chunks_exact(6)
-        .map(|t| [Vec3::new(t[0], 0.0, t[1]), Vec3::new(t[2], 0.0, t[3]), Vec3::new(t[4], 0.0, t[5])])
-        .collect();
-    set_kerbs(&tris);
-    tris.len()
-}
-
-/// Is ground point `p` (x, z) on a kerb surface?
-pub fn on_kerb(p: Vec2) -> bool {
-    let g = KERBS.read().unwrap();
+/// Is ground point `p` (x, z) on that kind of ground?
+fn on_ground(ground: &std::sync::RwLock<Option<Ground>>, p: Vec2) -> bool {
+    let g = ground.read().unwrap();
     let Some(g) = g.as_ref() else { return false };
     let Some(ts) = g.get(&((p.x / 2.0).floor() as i32, (p.y / 2.0).floor() as i32)) else { return false };
     ts.iter().any(|t| {
@@ -243,6 +256,15 @@ const WHEEL_SPOTS: [(f32, f32); 4] = [(0.95, 1.35), (-0.95, 1.35), (0.95, -1.3),
 
 /// How many tyres of car `id` are on a kerb at `t`.
 pub fn tyres_on_kerb(replay: &vcr::Replay, id: u8, t: f32) -> usize {
+    tyres_on(&KERBS, replay, id, t)
+}
+
+/// ... and how many in gravel or sand.
+pub fn tyres_on_loose(replay: &vcr::Replay, id: u8, t: f32) -> usize {
+    tyres_on(&LOOSE, replay, id, t)
+}
+
+fn tyres_on(ground: &std::sync::RwLock<Option<Ground>>, replay: &vcr::Replay, id: u8, t: f32) -> usize {
     let Some(car) = replay.cars.get(&id) else { return 0 };
     let (Some(a), Some(b), Some(s)) = (car.state_at(t - 0.05), car.state_at(t + 0.05), car.state_at(t)) else { return 0 };
     let v = to_bevy(b.pos) - to_bevy(a.pos);
@@ -253,7 +275,7 @@ pub fn tyres_on_kerb(replay: &vcr::Replay, id: u8, t: f32) -> usize {
     let right = Vec2::new(-fwd.y, fwd.x);
     let c = to_bevy(s.pos);
     let c = Vec2::new(c.x, c.z);
-    WHEEL_SPOTS.iter().filter(|(r, f)| on_kerb(c + right * *r + fwd * *f)).count()
+    WHEEL_SPOTS.iter().filter(|(r, f)| on_ground(ground, c + right * *r + fwd * *f)).count()
 }
 
 impl Default for Shake {

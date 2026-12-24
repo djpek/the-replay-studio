@@ -25,6 +25,7 @@ from mathutils import Matrix, Quaternion, Vector
 
 
 _PROGRESS = None
+T_START = time.time()
 
 
 def say(kind, msg=""):
@@ -9889,6 +9890,16 @@ def main():
     t0 = time.time()
 
     previewing = [False]
+    eta, clock = None, [t0]
+    if not shot.get("still_frame"):
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import render_eta
+            have = [int(m[1]) for x in (os.listdir(os.path.join(out, "frames")) if os.path.isdir(os.path.join(out, "frames")) else ())
+                    if (m := re.match(r"f_(\d+)\.png$", x))]
+            eta = render_eta.Eta(shot, have)
+        except Exception as e:  # noqa: BLE001
+            print(f"no time estimate: {e}", flush=True)
 
     def on_write(sc, *_):
         if previewing[0]:
@@ -9899,7 +9910,16 @@ def main():
                 os.remove(path)  # so the restart renders it again
                 oom_restart(f"black frame {sc.frame_current}")
         if not shot.get("still_frame"):
-            say("FRAME", f"{sc.frame_current} {n} {time.time() - t0:.1f}")
+            now = time.time()
+            if eta is None:
+                say("FRAME", f"{sc.frame_current} {n} {now - t0:.1f}")
+                return
+            eta.add(sc.frame_current, now - clock[0])
+            clock[0] = now
+            say("FRAME", f"{len(eta.done)} {n} {now - t0:.1f}")
+            left = eta.left()
+            if left is not None:
+                say("LEFT", f"{left:.0f}")
 
     bpy.app.handlers.render_write.append(on_write)
     if scene.render.engine != "CYCLES" and scene.get("lmu_spray") and not os.environ.get("LMU_NO_WARMUP"):
@@ -10053,7 +10073,18 @@ def main():
             print(f"metering failed: {e}", flush=True)
         finally:
             previewing[0] = False
+    if eta is not None and scene.frame_step == 1 and not os.environ.get("LMU_GPU_RETRY"):
+        # a few frames from all over the video first: they show how slow the smoky parts are. They stay, the
+        # second pass skips them
+        k = render_eta.scout_step(n, len(eta.done))
+        if k:
+            scene.frame_step = k
+            clock[0] = time.time()
+            render_safely(animation=True)
+            scene.frame_step = 1
+    clock[0], all_frames = time.time(), scene.frame_step == 1
     render_safely(animation=True)
+    t_frames = time.time()
 
     # the frames are done: let go of the scene (GBs of geometry and textures)
     # before the sound steps run as children in the same memory limit (the
@@ -10150,6 +10181,11 @@ def main():
     if ok:
         jellyfin_sync(out)
         say("VIDEO", video)
+        if eta is not None and all_frames and not os.environ.get("LMU_CYCLES_CPU"):
+            try:
+                eta.note(t0 - T_START, time.time() - t_frames)
+            except Exception as e:  # noqa: BLE001
+                print(f"render time not noted: {e}", flush=True)
     else:
         say("ERROR", "ffmpeg failed (frames are in the frames/ folder)")
 

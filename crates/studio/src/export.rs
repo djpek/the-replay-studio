@@ -428,6 +428,19 @@ pub struct JobState {
     /// Seconds spent on the frames rendered so far (Blender's own clock,
     /// from the first frame: scene build and mirrors don't count).
     pub frame_secs: f32,
+    /// Seconds left, as Blender last worked it out (tools/render_eta.py), and when that was.
+    pub eta: Option<(f32, std::time::Instant)>,
+}
+
+impl JobState {
+    /// Seconds left now.
+    pub fn left(&self) -> Option<f32> {
+        if let Some((l, at)) = self.eta {
+            return Some((l - at.elapsed().as_secs_f32()).max(1.0));
+        }
+        (self.done > 0 && self.frame_secs > 0.0)
+            .then(|| self.frame_secs / self.done as f32 * self.total.saturating_sub(self.done) as f32)
+    }
 }
 
 /// Shared with the Blender reader thread.
@@ -576,6 +589,9 @@ struct Shot<'a> {
     car_radius: f32,
     /// iPhone look's hand-held sway strength
     phone_shake: f32,
+    /// Per frame, videos: how much smoke or dust is in the picture, 0..1 (estimate.rs), for the time left
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    smoke: Vec<f32>,
     real_camera: bool,
     camera_shake: f32,
     camera_shake_kerb: f32,
@@ -967,6 +983,20 @@ pub fn export_and_render(
         },
     };
 
+    let smoke = if photo {
+        Vec::new()
+    } else {
+        crate::estimate::smoke(
+            input.replay,
+            &|t| {
+                let i = ((t - times[0]) * fps as f32).round().max(0.0) as usize;
+                let c = camera[i.min(n - 1)];
+                Some((Vec3::new(c[0], c[1], c[2]), Quat::from_xyzw(c[3], c[4], c[5], c[6]), c[7]))
+            },
+            &times,
+        )
+    };
+    let expected = crate::estimate::total(settings, n as u32, &smoke).0;
     let shot = Shot {
         version: 1,
         replay: input.replay_name.to_string(),
@@ -993,6 +1023,7 @@ pub fn export_and_render(
         kerb_speed_exp: crate::cams::shake().kerb_speed - 1.0,
         car_radius: settings.car_radius,
         phone_shake: settings.phone_shake,
+        smoke: smoke.iter().map(|x| (x * 100.0).round() / 100.0).collect(),
         real_camera: settings.real_camera && !photo,
         speed: if photo { "full" } else { ["full", "normal", "fast"][settings.speed.min(2) as usize] },
         camera_lines: settings.camera_lines,
@@ -1090,6 +1121,9 @@ pub fn export_and_render(
         if photo { 1 } else { n as u32 },
         job,
     )?;
+    if !photo {
+        job.0.lock().unwrap().eta = Some((expected, std::time::Instant::now()));
+    }
     Ok(out_dir)
 }
 
@@ -1228,6 +1262,8 @@ fn launch_blender(
                         s.frame_secs = it.nth(1).and_then(|v| v.parse().ok()).unwrap_or(s.frame_secs);
                         s.mirror = None;
                         s.stage = "rendering".into();
+                    } else if let Some(rest) = line.strip_prefix("STUDIO_LEFT ") {
+                        s.eta = rest.trim().parse().ok().map(|l| (l, std::time::Instant::now()));
                     } else if let Some(rest) = line.strip_prefix("STUDIO_VIDEO ") {
                         s.video = Some(PathBuf::from(rest.trim()));
                     } else if let Some(rest) = line.strip_prefix("STUDIO_ERROR ") {
@@ -1340,7 +1376,8 @@ fn newest_png(dir: &Path) -> Option<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "png"))
-        .max()
+        // (a few frames from later on are rendered first: the newest isn't the highest number)
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
 }
 
 /// Newest portable Blender in ~/opt/blender-*/ (official builds have EEVEE

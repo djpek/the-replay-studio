@@ -23,6 +23,7 @@ mod conditions;
 mod standins;
 mod dash_hud;
 mod trackmap;
+mod estimate;
 mod export;
 mod game_cams;
 mod focus;
@@ -145,6 +146,9 @@ fn main() {
         }
         return;
     }
+    if argv.get(1).is_some_and(|a| a == "--estimate") {
+        return estimate::report(argv.get(2).map_or("", |s| s.as_str()));
+    }
     if argv.get(1).is_some_and(|a| a == "--shake-report") {
         return cams::shake_report(std::path::Path::new(&argv[2]), &argv[3]);
     }
@@ -257,6 +261,7 @@ fn main() {
         .init_resource::<dash::DashState>()
         .add_systems(Update, (dash::dash_system, dash::cockpit_visibility))
         .add_systems(Update, hands::animate_hands.after(animate_parts))
+        .add_systems(Update, estimate::watch)
         .add_systems(Update, head::animate_heads.after(animate_parts))
         .add_systems(Update, anim::hide_backfire)
         .add_systems(Startup, mirrors::setup_mirrors)
@@ -1454,6 +1459,7 @@ fn load_pending(
     let native = lmu.track(&replay.track).cloned();
     if let Some(t) = &native {
         info!("kerbs: {} triangles for kerb shake", cams::load_kerbs(&t.location));
+        cams::load_loose(&t.location);
     }
     let track_model = if let Some(t) = &native {
         info!("using game track {} for {}", t.location, replay.track.scene);
@@ -2838,10 +2844,7 @@ fn render_paused_overlay(ctx: &egui::Context, state: &export::JobState, job: &ex
                     ui.add(egui::ProgressBar::new(fraction).desired_width(w).text(text));
                     // time per frame from Blender's frame clock (scene build and the
                     // mirror pass don't count, so the estimate doesn't jump)
-                    if state.done > 0 && state.frame_secs > 0.0 {
-                        let per = state.frame_secs / state.done as f32;
-                        left = Some(per * (state.total.saturating_sub(state.done) as f32 - within).max(0.0));
-                    }
+                    left = state.left();
                 }
                 ui.horizontal(|ui| {
                     if let Some(started) = state.started {
@@ -3578,12 +3581,9 @@ fn path_panel(
         });
         if let Some((t0, t1)) = cam_path.span() {
             let frames = ((t1 - t0) * settings.fps as f32).ceil() as u32 + 1;
-            let per = match settings.engine {
-                export::Engine::Eevee => 2.0,
-                export::Engine::Cycles => 0.4 * settings.cycles_samples as f32,
-            } * (settings.width * settings.height) as f32
-                / (1920.0 * 1080.0);
-            ui.label(egui::RichText::new(format!("{frames} frames · roughly {} to render", fmt_dur(frames as f32 * per))).small().weak());
+            ui.label(egui::RichText::new(estimate::line(settings, frames)).small().weak()).on_hover_text(
+                "From how long your last renders took, these settings, and where cars throw up dust or tyre smoke near this camera",
+            );
         }
 
         let state = job.0.lock().unwrap().clone();
@@ -3599,11 +3599,9 @@ fn path_panel(
             let frac = if state.total > 0 { state.done as f32 / state.total as f32 } else { 0.0 };
             let eta = state
                 .started
-                .filter(|_| state.running && state.done > 0)
-                .map(|s| {
-                    let el = s.elapsed().as_secs_f32();
-                    format!(" · {} left", fmt_dur(el / state.done as f32 * (state.total - state.done) as f32))
-                })
+                .filter(|_| state.running)
+                .and_then(|_| state.left())
+                .map(|l| format!(" · {} left", fmt_dur(l)))
                 .unwrap_or_default();
             ui.label(format!("{}{}", state.stage, eta));
             ui.add(egui::ProgressBar::new(frac).text(format!("{}/{} frames", state.done, state.total)));
