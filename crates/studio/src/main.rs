@@ -12,10 +12,12 @@ mod browser;
 mod cams;
 mod dash;
 mod mips;
+mod life;
 mod liveries;
 mod hands;
 mod head;
 mod mirrors;
+mod moments;
 mod panels;
 mod plates;
 mod live_audio;
@@ -155,6 +157,9 @@ fn main() {
     if argv.get(1).is_some_and(|a| a == "--shake-report") {
         return cams::shake_report(std::path::Path::new(&argv[2]), &argv[3]);
     }
+    if argv.get(1).is_some_and(|a| a == "--moments") {
+        return moments::report(&argv[2..]);
+    }
     if argv.get(1).is_some_and(|a| a == "--laps") {
         return panels::laps(argv.get(2).map_or("", |s| s.as_str()));
     }
@@ -259,6 +264,9 @@ fn main() {
         .add_systems(EguiContextPass, settings::settings_ui.before(ui))
         .insert_resource(sound::SoundSettings::load())
         .add_systems(EguiContextPass, sound::sound_ui.after(settings::settings_ui))
+        .insert_resource(life::LifeSettings::load())
+        .init_resource::<moments::Moments>()
+        .add_systems(EguiContextPass, moments::moments_ui.after(ui))
         .add_systems(EguiContextPass, (ui, browser::browser_ui, liveries::liveries_ui, onboard_tuner_ui, shake_ui))
         .insert_resource(CamTweaks { t: cams::load_tweaks(), saved: true })
         .init_resource::<liveries::Liveries>()

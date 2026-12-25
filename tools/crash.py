@@ -521,9 +521,25 @@ def fly_panels(B, P_, body, D, ci, P, Q, dl, good, vel, n, fps, rng):
         h = min(good, key=lambda h: abs(h["f"] - f))
         B["ride"][len(B["ob"])] = (ci, mid, np.array([1.0, 0, 0, 0]), False)
         area = float(np.sort(half)[1:].prod() * 4)
-        add(B, e, P[f] + dl[f] + qrot(Q[f], mid), Q[f].copy(), half, .6 * area * .5 / max(1.5, 4.5 * area), f, h, vel, P, Q, mid, rng, .8)
-        B["w"][-1] = B["w"][-1] * .35
-        B["v"][-1][2] *= .42                                      # (big and light: they flap down beside the car, they don't soar)
+        kg = max(1.5, 6.0 * area)
+        add(B, e, P[f] + dl[f] + qrot(Q[f], mid), Q[f].copy(), half, .01, f, h, vel, P, Q, mid, rng, .8, sail=.6 * area / kg)
+        # as in real crashes: the bonnet is thrown up, higher than the fence, and sails back down for some seconds; doors and wings
+        # go out sideways and flap over; a bumper is torn off low down and slides along with the car
+        E = min(h["v"], 26.0)
+        across = qrot(Q[f], np.array([1.0, 0, 0]))
+        lid = name in ("bonnet", "boot lid")
+        up_ = rng.uniform(.62, .95) * E if lid else rng.uniform(.16, .36) * E if "bumper" not in name else rng.uniform(.03, .10) * E
+        V = B["v"][-1]
+        V[2] = float(np.clip(up_, .3, 17.0))
+        turn = np.sign(mid[1]) or 1.0
+        if lid:                                                   # (it comes open at the end that was hit and goes over backwards)
+            V[:2] *= .55
+            B["w"][-1] = across * turn * -rng.uniform(2.5, 7.0) + rng.normal(0, 1.1, 3)
+        else:
+            out_ = qrot(Q[f], np.array([np.sign(mid[0]), 0, 0]))
+            if "bumper" not in name and out_ @ h["nw"] > -.4:
+                V += out_ * rng.uniform(.05, .22) * E
+            B["w"][-1] = B["w"][-1] * .35 + across * rng.normal(0, 2.0)
 
 
 def _cut_with_keys(o, keep):
@@ -564,8 +580,10 @@ def crumb_mesh(rng, i, mat):
 
 
 # ------------------------------------------------------------------ flying, bouncing, skidding
-def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, ring=None):
-    """Loose boxes: positions and turns per frame. ground(x, y, z) -> height; cars: [(P, Q, hx, hy)] that kick what lies in their way."""
+def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, ring=None, sail=None):
+    """Loose boxes: positions and turns per frame. ground(x, y, z) -> height; cars: [(P, Q, hx, hy)] that kick what lies in their way.
+    sail: for sheets (bonnet, torn bodywork), how many square metres catch the air per kg (0: something compact): the air pushes across the
+    sheet, and in front of its middle, so it flutters, tumbles and sails instead of dropping like a stone."""
     m = len(x)
     X, R = np.repeat(x[None], n, 0), np.repeat(q[None], n, 0)
     x, q, v, w = x.copy(), q.copy(), v.copy(), w.copy()
@@ -574,6 +592,9 @@ def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, 
     disc = np.concatenate([np.c_[np.cos(an), np.sin(an), np.full(8, z)] for z in (-1, 1)])
     ring = np.zeros(m, bool) if ring is None else ring
     loc = np.where(ring[:, None, None], disc[None], np.concatenate([corners, corners])[None]) * half[:, None]     # (tyres roll)
+    sail = np.zeros(m) if sail is None else np.asarray(sail, float)
+    thin = np.eye(3)[half.argmin(1)]
+    size = np.where(thin > 0, 0, half)                             # (half its length each way, along the sheet)
     I = np.stack([half[:, 1] ** 2 + half[:, 2] ** 2, half[:, 0] ** 2 + half[:, 2] ** 2, half[:, 0] ** 2 + half[:, 1] ** 2], 1) / 3 + 1e-5     # per kg
     sub = max(1, int(math.ceil(480 / fps)))
     dt = 1 / fps / sub
@@ -597,6 +618,24 @@ def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, 
                 sp = np.linalg.norm(v[a], axis=1, keepdims=True)
                 v[a] += dt * (np.array([0, 0, -9.81]) - np.minimum(drag[a, None] * sp, .5 / dt) * v[a])
                 w[a] *= 1 - min(.5, dt * .25)
+                fl = a[(sail[a] > 0) & (sp[:, 0] > .3)]
+                if len(fl):                                        # a sheet in the air
+                    s_ = np.linalg.norm(v[fl], axis=1)
+                    nn = qrot(q[fl], thin[fl])
+                    vn_ = (v[fl] * nn).sum(1)
+                    k_ = .5 * 1.2 * 1.9 * sail[fl]
+                    F = -np.minimum(k_ * s_, .5 / dt)[:, None] * (vn_[:, None] * nn + .03 * v[fl])
+                    along = qrot(q[fl] * CONJ, v[fl] - vn_[:, None] * nn)
+                    al = np.linalg.norm(along, axis=1, keepdims=True)
+                    along = along / np.maximum(al, 1e-6)
+                    lead = along * (np.abs(along) * size[fl]).sum(1, keepdims=True) * (.5 * (1 - np.abs(vn_) / s_))[:, None]
+                    v[fl] += dt * F
+                    lf = np.cross(lead, qrot(q[fl] * CONJ, F)) / I[fl]
+                    wl = qrot(q[fl] * CONJ, w[fl]) + dt * lf
+                    L_ = size[fl].max(1)
+                    c_ = np.minimum(.5, dt * .30 * k_ * (s_ + L_ * np.linalg.norm(w[fl], axis=1)))[:, None]
+                    wl *= 1 - c_ * (1 - thin[fl])
+                    w[fl] = qrot(q[fl], wl)
                 r = qrot(q[a][:, None], loc[a])
                 p = x[a][:, None] + r
                 pen = gz[a][:, None] - p[..., 2]
@@ -1690,7 +1729,8 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
                 thick(pc)
                 half = np.maximum(np.ptp(l, axis=0) / 2, .004)
                 qc = np.array(tuple(Matrix(ax.T.tolist()).to_quaternion()))
-                add(B, pc, P[f] + dl[f] + qrot(Q[f], mid), qmul(Q[f], qc), half, .055, f, good[hi_], vel, P, Q, mid, rng, 1.0)
+                fa = float(np.sort(half)[1:].prod() * 4)
+                add(B, pc, P[f] + dl[f] + qrot(Q[f], mid), qmul(Q[f], qc), half, .02, f, good[hi_], vel, P, Q, mid, rng, 1.0, sail=.7 * fa / max(.03, 3.2 * fa))
         if crumbs is None:
             mat = carbon_material()
             crumbs = [crumb_mesh(rng, k, mat) for k in range(8)]
@@ -1740,7 +1780,8 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
         A = {k: np.array(B[k], float) for k in ("x", "q", "v", "w", "half", "drag")}
         born = np.clip(np.array(B["born"], int), 0, n - 2)
         kick = [(P, Q, ci if any(j[0] == ci for j in jobs) else None, 1.0, 2.35) for ci, (P, Q) in enumerate(paths)]
-        X, R = simulate(A["x"], A["q"], A["v"], A["w"], A["half"], A["drag"], born, n, fps, ground, walls, kick, ring=np.array(B["ring"], bool))
+        X, R = simulate(A["x"], A["q"], A["v"], A["w"], A["half"], A["drag"], born, n, fps, ground, walls, kick, ring=np.array(B["ring"], bool),
+                        sail=np.array((B.get("sail", []) + [0.0] * len(B["ob"]))[:len(B["ob"])]))
         for k, ob in enumerate(B["ob"]):
             if k in B["ride"]:                                     # on the car until then
                 ci, mid, qc, hide = B["ride"][k]
@@ -1755,7 +1796,7 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
     return f"crash: {len(jobs)} cars, {n_bend} parts bent, {len(B['ob'])} pieces flying"
 
 
-def add(B, ob, x, q, half, drag, born, h, vel, P, Q, at, rng, wild):
+def add(B, ob, x, q, half, drag, born, h, vel, P, Q, at, rng, wild, sail=0.0):
     """one loose piece and how it leaves the car"""
     f = h["f"]
     n = len(vel)
@@ -1768,6 +1809,8 @@ def add(B, ob, x, q, half, drag, born, h, vel, P, Q, at, rng, wild):
     e = h["v"]
     v = v + h["nw"] * abs(rng.normal(0, .16 * e)) * wild + rng.normal(0, .09 * e, 3) * wild
     v[2] = abs(rng.normal(0, .15 * e)) * wild + rng.uniform(0, 1.2)
+    S = B.setdefault("sail", [])
+    S += [0.0] * (len(B["ob"]) - len(S)) + [sail]
     B["ob"].append(ob)
     B["x"].append(np.asarray(x, float) + h["nw"] * .04)
     B["q"].append(q)

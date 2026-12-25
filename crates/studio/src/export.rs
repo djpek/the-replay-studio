@@ -1190,6 +1190,7 @@ fn launch_blender(
     // studio's own environment wins)
     let mut envs = crate::settings::AppSettings::load().render_env();
     envs.extend(crate::sound::SoundSettings::load().render_env());
+    envs.extend(crate::life::LifeSettings::load().render_env());
     for (k, v) in envs {
         if std::env::var(k).is_err() {
             cmd.env(k, v);

@@ -210,6 +210,8 @@ pub struct TrackInfo {
     pub start_minutes: Option<u16>,
     /// Session time scale (1 = real time).
     pub time_scale: Option<u8>,
+    /// The session's damage multiplier, per cent: 100 in online races, 0 in a private practice without damage.
+    pub damage: Option<u32>,
     /// eventType from the event JSON is "Hosted" (online: the local game
     /// settings don't describe it).
     pub hosted: bool,
@@ -259,6 +261,28 @@ impl Replay {
             c.discs.extend(discs);
         }
         self.touches(&tab.contacts, &tab.wings);
+    }
+
+    /// A wheel that stands still has its angle in the place of its speed (hundreds of rad/s, the same in every sample): that's 0.
+    fn still_wheels(&mut self) {
+        for c in self.cars.values_mut() {
+            let s = &mut c.samples;
+            let raw: Vec<[i16; 4]> = s.iter().map(|x| x.wheel).collect();
+            for i in 0..s.len() {
+                let stands = |a: usize, b: usize| {
+                    let (dt, d) = (s[b].t - s[a].t, (0..3).map(|k| (s[b].pos[k] - s[a].pos[k]).powi(2)).sum::<f32>().sqrt());
+                    dt < 2.0 && d < 0.4 * dt.max(0.01)
+                };
+                let (p, n) = (i.saturating_sub(1), (i + 1).min(s.len() - 1));
+                let rest = (p != i && stands(p, i)) || (n != i && stands(i, n));
+                for k in 0..4 {
+                    let same = (p != i && (raw[p][k] as i32 - raw[i][k] as i32).abs() <= 24) || (n != i && (raw[n][k] as i32 - raw[i][k] as i32).abs() <= 24);
+                    if (raw[i][k] as i32).abs() > 6400 || (rest && same && raw[i][k].abs() > 40) {
+                        s[i].wheel[k] = 0;
+                    }
+                }
+            }
+        }
     }
 
     fn touches(&mut self, contacts: &[(u8, Contact)], wings: &[(u8, Flying)]) {
@@ -332,6 +356,7 @@ impl Replay {
         replay.end_time = last_t;
 
         parse_trailer(&d[trailer..], &mut replay);
+        replay.still_wheels();
         Ok(replay)
     }
 }
@@ -608,6 +633,7 @@ fn open_parallel(path: &Path) -> Option<Replay> {
     let mut t = vec![0u8; size - trailer];
     f.read_exact_at(&mut t, trailer as u64).ok()?;
     parse_trailer(&t, &mut rep);
+    rep.still_wheels();
     Some(rep)
 }
 
@@ -731,11 +757,14 @@ fn parse_trailer(t: &[u8], replay: &mut Replay) {
         Ok(())
     })();
     if ok.is_ok() {
-        // settings block: [+2] u16 start minutes (0xFFFF = default), [+45] u8 time scale
+        // settings block: [+2] u16 start minutes (0xFFFF = default), [+4] fuel and [+8] tyre wear multipliers, [+12] damage (%),
+        // [+45] u8 time scale
         if let Some(b) = t.get(r.p..r.p + 46) {
             let m = u16::from_le_bytes([b[2], b[3]]);
             info.start_minutes = (m < 1440).then_some(m);
             info.time_scale = (1..=60).contains(&b[45]).then_some(b[45]);
+            let d = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+            info.damage = (d <= 1000).then_some(d);
         }
         info.hosted = info.event_json.contains("\"eventType\":\"Hosted\"");
         replay.track = info;

@@ -11,7 +11,7 @@ _C = {}
 
 def get(shot):
     """{car id: {off: [(frame, bits)] (the first is how the shot starts), flat: [(wheel 0-3, frame from, frame to, how much
-    smaller it rolls)], discs: frames x 4 deg C or None, stops: [(stands, goes, [[up on its jacks, down], ..], into the pit lane, out of it, what is mended)] (s of the replay)}}"""
+    smaller it rolls)], discs: frames x 4 deg C or None, stops: [(stands, goes, [[up on its jacks, down], ..], into the pit lane, out of it, what is mended, whose suspension)] (s of the replay)}}"""
     key = (shot.get("replay_path"), shot.get("start_time"), shot.get("frame_count"), shot.get("fps"))
     if key in _C:
         return _C[key]
@@ -118,9 +118,25 @@ HARD = 900.0            # a contact that bends bodywork: door to door is under 5
 
 def ends(T):
     """what the contacts [(when, to its left, up, forwards, force, ..)] have broken: {'nose': force, 'tail': force}"""
-    f = {k: max((x[4] for x in T if s * x[3] > .85), default=0.0) for k, s in (("nose", 1), ("tail", -1))}
+    f = {k: max((x[4] for x in T if s * x[3] > (.85 if x[4] < HARD else 1.25)), default=0.0) for k, s in (("nose", 1), ("tail", -1))}
     top = max(f.values())
     return [k for k, v in f.items() if v >= max(HARD, .3 * top)] or ([max(f, key=f.get)] if top > 350 else [])
+
+
+def sides(T):
+    """which sides of the car, between its wheels, took a hard knock"""
+    f = {s: max((x[4] for x in T if s * x[1] > .55 and abs(x[3]) < 1.25), default=0.0) for s in (1, -1)}
+    return [k for s, k in ((1, "left"), (-1, "right")) if f[s] >= HARD]
+
+
+def corners(T):
+    """the wheels whose suspension took a knock: contacts at a corner of the car, the worst first"""
+    f = {}
+    for x in T:
+        if x[4] >= HARD and abs(x[1]) > .75 and abs(x[3]) > 1.5:
+            k = ("L" if x[1] > 0 else "R") + ("F" if x[3] > 0 else "R")
+            f[k] = max(f.get(k, 0), x[4])
+    return sorted(f, key=lambda k: -f[k])
 
 
 def dents_of(T):
@@ -143,8 +159,9 @@ def mended(got, d, hits, t0, known=False):
     """Adds to each stop what was changed there (its sixth value): the replay has the car on its jacks far longer than new tyres
     take, and the damage is gone after that, so it's whatever was broken since the last time. known: the replay says where every
     contact was; otherwise it's worked out from how the car was knocked about. dents: what nobody has mended before the shot."""
-    if known:
-        hits = d.get("touch") or []
+    if known:                                                    # (the session's damage multiplier: at 0 % nothing breaks)
+        k_ = float(d.get("damage", 100)) / 100
+        hits = [(*x[:4], x[4] * k_, *x[5:]) for x in d.get("touch") or [] if k_ > 0]
     ev = [(h[0], 0, h) for h in hits] + [(m, 1, None) for m in d.get("moved") or []] + [(s[0] + .01, 2, s) for s in d.get("stops_all") or d.get("stops") or []]
     ev += [(x[0], 3, x[1]) for x in d.get("off") or []]
     since, wing = [], False
@@ -157,11 +174,13 @@ def mended(got, d, hits, t0, known=False):
             since, wing = [], False
         elif k == 3:
             wing = bool(x & WING) or wing and tt < 0
-        elif max((b - a for a, b in x[2]), default=0) >= MEND:
-            what = sorted(set(ends(since) if known else {side(h) for h in since}) | ({"wing"} if wing else set())) or ([] if known else ["nose"])
+        elif max((b - a for a, b in x[2]), default=0) >= MEND or known and x[1] - x[0] > 18 and (ends(since) or sides(since)) and any(b - a < 6 for a, b in x[2]):
+            # (without new tyres it stands on its wheels while it's repaired, and is only lifted when it's put in its place)
+            what = sorted(set(ends(since) + sides(since) if known else {side(h) for h in since}) | ({"wing"} if wing else set())) or ([] if known else ["nose"])
             s = keep.get(round(x[0], 2))
             if s is not None and len(s) == 5 and what:
                 s.append(what)
+                s.append(corners(since) if known else [])
             if x[1] <= t0:
                 since, wing = [], False
             else:

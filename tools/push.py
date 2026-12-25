@@ -225,7 +225,7 @@ def plan(st, hall, kinds, proto):
     s2.J, s2.T0, s2.spots, s2.gate, s2.den, s2.ups = JG, p1 - 1.7, [], None, None, [(up0, up1)]
     room = (float(hall.get("left", 2.4)), float(hall.get("right", 2.4)))
     s2.g = 1.0 if room[1] >= room[0] else -1.0
-    s2.inside = dict(wall=wall - cy, door=-cy, mid=0.0)
+    s2.inside = dict(wall=wall - cy, door=-cy, mid=0.0, side=(room[1], room[0]))
     # a place outside for each of those who do the front: beside the door, on his side
     J2 = np.linalg.inv(np.block([[_rz(np.array([a1]))[0], np.array([*way(np.array([p1 + .01]))[0][0], dz])[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]]))
     free = [tuple((J2 @ np.array([q[0], q[1], 0, 1.0]))[:2]) for q in more[8:len(more) - 6]]

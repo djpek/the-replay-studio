@@ -242,8 +242,8 @@ fn main() {
                 .collect();
             let moved: Vec<String> = moved.iter().map(|t| format!("{t:.2}")).collect();
             out.push(format!(
-                "\"{id}\":{{\"stops\":[{}],\"stops_all\":[{}],\"off\":[{}],\"hits\":[{}],\"moved\":[{}],\"touch\":[{}],\"wing\":[{}],\"roll\":[{}],\"discs\":[{}]}}",
-                stops.join(","), all.join(","), ch.join(","), hits.join(","), moved.join(","), touch.join(","), wing.join(","), roll.join(","), discs.join(",")
+                "\"{id}\":{{\"damage\":{},\"stops\":[{}],\"stops_all\":[{}],\"off\":[{}],\"hits\":[{}],\"moved\":[{}],\"touch\":[{}],\"wing\":[{}],\"roll\":[{}],\"discs\":[{}]}}",
+                r.track.damage.unwrap_or(100), stops.join(","), all.join(","), ch.join(","), hits.join(","), moved.join(","), touch.join(","), wing.join(","), roll.join(","), discs.join(",")
             ));
         }
         println!("{{{}}}", out.join(","));
@@ -255,6 +255,7 @@ fn main() {
         r.track.scene, r.track.location, r.track.version
     );
     println!("event  : {}", r.track.event_json);
+    println!("damage : {:?} %", r.track.damage);
     println!(
         "time   : {:.2} .. {:.2} s ({} frames)",
         r.start_time, r.end_time, r.frame_count
@@ -362,9 +363,16 @@ fn pit_stops(s: &[vcr::Sample], from: f32, to: f32) -> Vec<Stop> {
         let mut hs: Vec<f32> = s[a..=e].iter().map(hang).collect();
         hs.sort_by(f32::total_cmp);
         let (stand, full) = (hs[hs.len() - 1 - hs.len() / 50], hs[hs.len() / 50]);
+        // a prototype's wheels hardly hang down at all (1 cm), but the whole car goes up by 6 to 10 cm at once
+        let (low, high) = s[a..=e].iter().fold((f32::MAX, f32::MIN), |q, x| (q.0.min(x.pos[1]), q.1.max(x.pos[1])));
+        let stiff = stand - full <= 60.0 && stand - full >= 6.0 && high - low > 0.05;
         let (mut ups, mut since) = (Vec::new(), None);
         for x in &s[a..=e] {
-            let up = stand - full > 60.0 && hang(x) < stand - 0.52 * (stand - full);
+            let up = if stiff {
+                hang(x) < full + 1.0 + 0.25 * (stand - full) && x.pos[1] > (low + high) / 2.0
+            } else {
+                stand - full > 60.0 && hang(x) < stand - 0.52 * (stand - full)
+            };
             match (up, since) {
                 (true, None) => since = Some(x.t),
                 (false, Some(f)) => {

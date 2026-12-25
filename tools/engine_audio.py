@@ -1793,8 +1793,21 @@ def main():
             mono = mono + kerb_rumble(spd, kerb_f_emit, k_lvl, n, seed=int(car.get("id", 0)) + 3)
         src_mono = mono
         if os.environ.get("LMU_IMPACTS", "1") != "0":
-            imp = find_impacts(pos, present, fps)
-            if imp:
+            new_ = os.environ.get("LMU_CRASH_SOUND", "0") != "0"   # 1: the game's own crash recordings (crash_audio.py)
+            imp = None
+            if new_:
+                import crash_audio
+                imp = crash_audio.events(shot, car)
+                if imp is None:                                  # nobody knows what it hit: from how it slowed down
+                    imp = [(f, .9 * g, "wall") for f, g in find_impacts(pos, present, fps)]
+            else:
+                imp = find_impacts(pos, present, fps)
+            if imp and new_:
+                print(f"  car {car.get('id', '?')}: " + ", ".join(f"hits {w} at {f / fps:.1f} s ({v * 3.6:.0f} km/h)" for f, v, w in imp))
+                _st = np.sqrt(np.convolve(mono ** 2, np.ones(SR // 4) / (SR // 4), "same")[::SR // 10])
+                mono = mono + (crash_audio.make(imp, fps, n, SR, cockpit_bank and _rides, int(car.get("id", 0) or 0), core_sound, wav_file)
+                               * float(np.percentile(_st, 85) + 1e-9) * float(os.environ.get("LMU_IMPACT_GAIN", "1.8"))).astype(np.float32)
+            elif imp:
                 print(f"  car {car.get('id', '?')}: " + ", ".join(f"hit at {f / fps:.1f} s ({g:.0f} g)" for f, g in imp))
                 mono = mono + (impact_sound(imp, fps, n, cockpit_bank and _rides, seed=int(car.get("id", 0) or 0))
                                * float(np.sqrt(np.mean(mono ** 2)) + 1e-9) * float(os.environ.get("LMU_IMPACT_GAIN", "2.5"))).astype(np.float32)

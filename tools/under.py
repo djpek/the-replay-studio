@@ -55,7 +55,7 @@ def core():
 class Kit(Build):
     def __init__(self, seed):
         super().__init__()
-        self.rng = np.random.default_rng(seed)
+        self.rng = np.random.default_rng(int(seed) % 2**32)
         q = lambda n, *a, **k: mat("lmu_u_" + n, *a, **k)
         self.cf, self.alu, self.steel, self.blk = weave(), q("alu", (.60, .61, .63), .30, 1.0), q("steel", (.42, .42, .44), .24, 1.0), q("black", (.018, .018, .020), .5)
         self.rub, self.dark, self.bronze = q("rubber", (.022, .022, .024), .62), q("dark", (.004, .004, .005), .9), q("bronze", (.36, .235, .125), .36, 1.0)

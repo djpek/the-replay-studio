@@ -9,7 +9,7 @@ import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 import types
-import bodywork, crash, crowd_real, dress, jack, push, space, tyre_look
+import bodywork, crash, crowd_real, dress, jack, push, sides, space, suspension, tyre_look
 import performer as pf
 
 RATE = 30.0
@@ -409,6 +409,7 @@ class Stop:
         self.trip = None                                         # it's pushed into the garage meanwhile (push.py)
         self.log = dict(tracks=[], off=None, i=0)                # where everybody goes, and how far out of each other's way (space.py)
         self.cuts = {}                                           # what was cut off the car
+        self.wall, self.wall_h = None, .9                         # how far the pit wall is, where there's no garage
         self.mend, self.den, self.wing_gone = [], None, False      # what else is changed (bodywork.py), where the old one goes, no rear wing on
         self.tyres_at = self.ups[-1][0]                          # when the wheels are done
 
@@ -458,6 +459,9 @@ class Stop:
             face = [q for q in face if q[0] < home] + [(home, face[-1][1]), (end, syaw), (end + 1e6, syaw)]
             self.drop = home - 1.25
             seats = ((-1e6, go), (end + 3.0, 1e7)) if sits else ()
+        if self.wall:                                            # nobody goes through that
+            lim = self.wall - .40
+            path = [(q[0], self.g * min(q[1] * self.g, lim), q[2]) for q in path]
         path = around(path, self.discs, held)
         if DRY[0]:
             self.log["tracks"].append(dict(path=path, held=held, J=self.J))
@@ -604,11 +608,14 @@ class Stop:
         yaw = math.atan2(-way[0], way[1])
         aside = [("tail" in self.mend or "wing" in self.mend) and b - a > 14 for a, b in self.ups]      # they need the room: it stays up by itself
         far = (g * 4.6, 2.55) if not self.trip else (g * 1.6, ye + 2.4)          # (not where the car goes)
+        if self.wall:                                            # (between the car and the wall: past where the new tail waits)
+            far = (g * (self.wall - .45), 2.42)
+            wait = (g * 1.55, ye + .45)
         path = [(self.T0 - 30, *wait), (self.T0 - .9, *wait), (self.T0 + .25, *spot)]
         for (a, b), q in zip(self.ups, aside):
             if q:
                 path += [(a + .7, *spot), (a + 2.6, *far), (b - 4.4, *far), (b - 2.2, *spot)]
-        p, rig = self.man(path + [(last + .15, *spot), (last + 1.3, g * 2.5, ye + .8), (last + 60, g * 2.6, ye + .8)],
+        p, rig = self.man(path + [(last + .15, *spot), (last + 1.3, g * 2.5, ye + (.8 if not self.wall else -.2)), (last + 60, g * 2.6, ye + (.8 if not self.wall else -.2))],
                           [(self.T0 - 30, yaw), (last + 60, yaw)])
         plugged = np.zeros(len(t))
         off = np.maximum(1 - pf.ease(t, self.T0 - .8, self.T0 + .1), pf.ease(t, last + .2, last + 1.0))
@@ -634,7 +641,7 @@ class Stop:
         self.done(p, rig)
         o = _obj("lmu_air_lance", lance_mesh(), self.coll)
         key_thing(o, self.fr, X, R, self.J)
-        self.hang(o, (0, .58, 0), (g * 5.6, ye + 1.0, .02), .45, .011, "lmu_air_hose", (.02, .02, .022))
+        self.hang(o, (0, .58, 0), (g * 5.6, ye + 1.0, .02) if not self.wall else (g * (self.wall + .06), ye + .9, self.wall_h + .02), .45, .011, "lmu_air_hose", (.02, .02, .022))
 
     def fuel(self):
         t, g = self.t, self.g
@@ -695,6 +702,83 @@ class Stop:
         k = _mat("lmu_gun_black", (.02, .02, .022), .45)
         o = _obj("lmu_extinguisher", _tubes("lmu_extinguisher", [((0, 0, 0), (0, 0, .36), .075, .075, r), ((0, 0, .36), (0, 0, .40), .075, .03, r), ((0, 0, .40), (0, 0, .46), .018, .018, k), ((-.07, 0, .46), (.07, 0, .48), .011, .011, k)], 20), self.coll)
         key_thing(o, self.fr, X, pf.rz(p.yaw), self.J)
+
+    def board(self):
+        """The one with the stop board on its pole: he shows the driver where to stop, keeps it in front of him while they work, checks that
+        nothing comes along the lane, pulls it up and steps back. Where the nose comes off he's in the way: he keeps the pole upright then,
+        and takes a step out into the lane until the new one's on."""
+        t, g, y0 = self.t, self.g, self.ends[0]
+        T0, Tgo = self.T0, self.Tgo
+        T_ = self.when.get("nose") if not self.trip else None
+        busy = (self.trip["p0"] - 1.0, self.trip["q1"] + .5) if self.trip else (T_["up"][0] - .75, T_["end"] + .4) if T_ else None
+        if busy and Tgo - busy[1] < 2.2:
+            busy = (busy[0], Tgo + 1.5)
+        s0 = -g if busy else g
+        spot, aside = (lambda s: (s * 1.28, y0 - 2.15)), (-g * 2.80, y0 - 2.45)
+        w_ = self.wall
+        wait = (g * 3.2, y0 - 2.6) if not w_ else (g * (w_ - .75), y0 - (3.75 if "nose" in self.mend else 2.0))
+        end_ = (g * (3.0 if not w_ else w_ - .55), y0 - 1.75)
+        path = [(T0 - 30, *wait), (T0 - 5.6, *wait), (T0 - 3.4, *spot(s0))]
+        eyes = [(T0 - 6, np.array([-g * 2.0, 9.0, .6])), (T0 - 2.0, np.array([0, y0 + 3, .6])), (T0 + 1.0, np.array([0, y0 + 1.2, .8]))]
+        if busy:
+            b0, b1 = busy
+            path += [(b0, *spot(s0)), (b0 + .85, *aside), (b1, *aside)] + ([(b1 + 1.5, *spot(g))] if b1 < Tgo else [])
+            eyes += [(b0, np.array([0, y0 - .3, .6])), (b1, np.array([0, y0 - .3, .6]))]
+        if not busy or busy[1] < Tgo:
+            path += [(Tgo - .30, *spot(g)), (Tgo + .60, g * 2.30, y0 - 2.05), (Tgo + 2.2, *end_)]
+        eyes += [(Tgo - 5.0, np.array([0, y0 + 1.2, .8])), (Tgo - 3.6, np.array([-g * 3.0, 14.0, .8])), (Tgo - 2.4, np.array([-g * 3.0, 14.0, .8])), (Tgo - 1.8, np.array([0, y0 + 1.2, .8])), (Tgo + .8, np.array([-g * 1.5, y0 - 4.0, .7])), (Tgo + 4, np.array([-g * 2.5, y0 - 16.0, .7]))]
+        eyes = [q for i, q in enumerate(eyes) if i == 0 or q[0] > eyes[i - 1][0]]
+        yaw = lambda a, b: math.atan2(b[0] - a[0], -(b[1] - a[1]))
+        car = (0.0, y0 + .4)
+        face = [(T0 - 30, yaw(wait, car)), (T0 - 3.4, yaw(spot(s0), car))]
+        if busy:
+            face += [(busy[0], yaw(spot(s0), car)), (busy[0] + .85, yaw(aside, car)), (busy[1], yaw(aside, car))] + ([(busy[1] + 1.5, yaw(spot(g), car))] if busy[1] < Tgo else [])
+        face += [(max(Tgo - .3, face[-1][0] + .1), face[-1][1])]
+        out = [face[0]]
+        for q, a in face[1:]:
+            out.append((q, out[-1][1] + math.remainder(a - out[-1][1], 2 * math.pi)))
+        p, rig = self.man(path, out + [(Tgo + 90, out[-1][1])], until=Tgo + 2.3)
+        f, l = self.body_axes(p)
+        side = np.sign(p.xy[:, :1] + 1e-6)
+        down_ = pf.ease(t, T0 - 3.6, T0 - 2.6) * (1 - pf.ease(t, Tgo - .32, Tgo + .12)) * (0 if busy else 1)          # in front of the car
+        wave = np.exp(-((t - T0 + 1.7) / .95) ** 4)
+        z = 1.20 + wave * .13 * np.sin(2 * math.pi * 1.7 * t) - .16 * pf.ease(t, T0 - .5, T0 - .1) * (1 - pf.ease(t, T0 + .8, T0 + 2.0)) + .012 * np.sin(t * 1.1)
+        B = np.stack([.05 * side[:, 0] + .03 * np.sin(t * .8), np.full(len(t), y0 - 1.62), z], 1)
+        hold = np.c_[p.xy, 1.02 + .30 * np.exp(-((t - Tgo - .25) / .55) ** 4) * (1 if busy else 0)] + f * .30 - l * .10
+        up_ = pf.nrm(np.stack([.10 * np.sin(t * .7) + 0 * t, 0 * t + .06, 1 + 0 * t], 1))
+        k = down_[:, None]
+        d = pf.nrm(pf.nrm(B - hold) * k + up_ * (1 - k) + f * (k * (1 - k)) * .8)
+        X = hold + d * -.25 * (1 - k) + l * .06 * (1 - k)
+        n = np.tile([0.0, 1.0, 0.0], (len(t), 1))                # it looks to the driver
+        n = pf.nrm(n - (n * d).sum(1, keepdims=True) * d)
+        if busy and busy[1] < Tgo:                               # (on the other side the pole's the other way round: he turns it in his hands)
+            q_ = math.pi * (1 - pf.ease(t, busy[0] + 1.0, busy[0] + 2.2))[:, None]
+            n = n * np.cos(q_) + np.cross(d, n) * np.sin(q_)
+        R = np.stack([d, n, np.cross(d, n)], -1)
+        h2 = X + d * .52
+        lo = pf.nrm(np.array([0, 0, 1.0]) - d * d[:, 2:3] + f * .4)
+        p.work(.03, .10, np.full(len(t), .4), [dict(s="R", X=X, w=np.ones(len(t)), palm=lo, point=pf.nrm(np.cross(lo, d)), grip=.95), dict(s="L", X=h2, w=np.ones(len(t)), palm=-lo, point=pf.nrm(np.cross(-lo, d)), grip=.95)], wide=.35)
+        p.look(pf.track(t, eyes), .9)
+        self.done(p, rig)
+        if DRY[0]:
+            return
+        r, w, k_ = _mat("lmu_stop_red", (.55, .012, .012), .4), _mat("lmu_board_white", (.8, .8, .8), .45), _mat("lmu_boom", (.025, .025, .028), .4, .5)
+        L = 1.62
+        o = _obj("lmu_stop_board", _tubes("lmu_stop_board", [((-.12, 0, 0), (L - .30, 0, 0), .014, .014, k_), ((L, -.012, 0), (L, .012, 0), .315, .315, w), ((L, -.015, 0), (L, .015, 0), .285, .285, r)], 40), self.coll)
+        key_thing(o, self.fr, X, R, self.J)
+        i = int(np.clip(np.searchsorted(t, (Tgo + (busy[1] if busy and busy[1] < Tgo else T0)) / 2), 0, len(t) - 1))
+        u_ = 1.0 if R[i, 2, 2] > 0 else -1.0
+        up_ = [1.0, 0, 0] if busy else [0, 0, u_]                # (the word's the right way up the way he holds it)
+        for m_ in (1.0, -1.0):
+            fc = bpy.data.curves.new("lmu_stop_text", "FONT")
+            fc.body, fc.align_x, fc.align_y, fc.size, fc.extrude, fc.offset = "STOP", "CENTER", "CENTER", .205, .0015, .006
+            q = _obj("lmu_stop_text", fc, self.coll)
+            q.data.materials.append(w)
+            q.parent = o
+            x_ = np.cross(up_, [0, m_, 0])
+            M = np.eye(4)
+            M[:3, 0], M[:3, 1], M[:3, 2], M[:3, 3] = x_, up_, [0, m_, 0], [L, m_ * .0165, 0]
+            q.matrix_basis = Matrix(M.tolist())
 
     def screen(self):
         """someone leans over the front and wipes the windscreen while the fuel goes in"""
@@ -842,6 +926,8 @@ class Stop:
         yaw = lambda a, b: math.atan2(b[0] - a[0], -(b[1] - a[1]))
         xy = lambda q: (float(q[0]), float(q[1]))
         home = {"F": (g * 3.95, ye + .1), "R": (g * 4.15, ye + .1)}[end]
+        if self.wall:
+            home = (g * min(abs(home[0]), self.wall - .42), home[1])
         late_ = end == "F" and "nose" in self.mend and not self.trip               # nothing lies about where they come round with the new nose
         if late_:
             home = (g * 4.95, ye + 2.0)
@@ -1206,8 +1292,13 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
                     st.spots.append((v[0], v[1], w + math.atan2(I[1, 0], I[0, 0]), sits))
                 st.gate = tuple((I @ np.array([0, q, 0, 1.0]))[:2] for q in (-.5, .5))
             st.W = W
+            if not hall:                                         # a wall instead of a garage: how much room that leaves
+                w_ = beside(track_objs, J, g, *ends)
+                if w_ is not None and w_[0] > 2.0:
+                    st.wall, st.wall_h = w_
+                    print(f"pit stop: car {st.key} has a wall {w_[0]:.2f} m from its middle, {w_[1]:.2f} m high", flush=True)
             up, proto = own.ups[-1], own.proto
-            st.mend, st.four = own.mend, own.four
+            st.mend, st.four, st.sides = own.mend, own.four, own.sides
             four = st.four
             if st.mend:
                 st.wing_gone = bool(((car.get("health") or {}).get("off") or [(0, 0)])[0][1] & 32) or any(b_ & 32 and t0 + f_ / fps < up[0] for f_, b_ in (car.get("health") or {}).get("off") or [])
@@ -1237,18 +1328,36 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
                     trip[3]()
                 if st.lifts:
                     st.lance()
-                st.fuel()
-                st.screen()
+                if four or not (st.mend or st.sides):            # (a stop for repairs alone: nothing goes in)
+                    st.fuel()
+                    st.screen()
                 done_ = None
-                for j, kind in enumerate(sorted(st.mend, key=lambda q: q == "wing") if trip else st.mend):
+                for j, kind in enumerate(sorted(st.mend, key=lambda q: q == "wing") if trip else sorted(st.mend, key=lambda q: q != "nose") if st.wall else st.mend):
                     if trip:
                         trip[0].seed = st.seed + 40 + 10 * j
                         late = kind == "tail" and "wing" in st.mend  # (the wing goes on when the tail's there)
                         z_ = bodywork.change(trip[0], kind, proto, trip[1] if kind != "wing" or done_ is None else done_ + .5, trip[2] - (7.5 if late else 0), .5 * (kind == "nose"), False)
                         done_ = z_ if kind == "tail" else done_
                         continue
-                    bodywork.change(st, kind, proto, own.ups[0][0] + .40, (st.tyres_at - 2.1) if four else stop[1] - 1.4, 4.5 * j, len(st.mend) > 1)
+                    bodywork.change(st, kind, proto, own.ups[0][0] + .40, (st.tyres_at - 2.1) if four else stop[1] - 1.4, (4.5 if not st.wall else 2.6) * j, len(st.mend) > 1)
+                if not trip:
+                    for j, side_ in enumerate(sorted(st.sides, key=lambda q: (q == "left") != (g > 0))):
+                        sides.change(st, side_, W, stop[0] + 1.1 + 1.2 * j, stop[1] - 1.2)
+                if bent and not trip:                            # as soon as the bodywork over it is off, and done before the new one comes
+                    T_ = st.when.get("tail" if bent[1] == "R" else "nose")
+                    end_ = (st.tyres_at - 2.5) if four else stop[1] - 1.6
+                    if T_ and bent[1] == "R" and T_["bring"][0] - T_["out"][0] > 13:
+                        suspension.mend(st, W, bent, T_["out"][0] + .55, T_["bring"][0] - .35)
+                    else:
+                        suspension.mend(st, W, bent, (T_["end"] if T_ else own.ups[0][0]) + 1.2, end_)
+                if os.environ.get("LMU_STOP_BOARD", "1") != "0":
+                    st.board()
+            bent = next((q for q in (stop[6] if len(stop) > 6 else []) if q in W or q[::-1] in W), None) if st.mend and os.environ.get("LMU_BENT", "1") != "0" else None
+            bent = bent if bent is None or bent in W else bent[::-1]
+            st.when = {}
+            st.bent_at = 0 if not bent or bent[1] != "R" else 1.0 if W[bent][1][0] > 0 else -1.0
             was = st.seed, st.k
+            crowd_real.library()                                 # (there before the rehearsal: what that makes is thrown away)
             old_ = set(bpy.data.objects)
             DRY[0], pf.DRY[0], ANIMATE[0] = True, True, lambda *a, **k: None
             try:
@@ -1279,6 +1388,49 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
     return done
 
 
+def beside(objs, J, g, y0, y1):
+    """The wall on the garage's side: (how far it is from the middle of the box, how high), or None: nothing within 6 m. Measured on the track."""
+    from mathutils.bvhtree import BVHTree
+    I = np.linalg.inv(J)
+    V, F = [], []
+    for o in objs:
+        if o.type != "MESH" or not len(o.data.polygons) or o.hide_render and not (o.animation_data and o.animation_data.action):
+            continue
+        m = I @ np.array(o.matrix_world)
+        b = np.array(o.bound_box) @ m[:3, :3].T + m[:3, 3]
+        lo, hi = b.min(0), b.max(0)
+        if hi[0] * g < .8 and lo[0] * g < .8 or min(lo[0] * g, hi[0] * g) > 6.2 or hi[1] < y0 - 5 or lo[1] > y1 + 5 or hi[2] < .3 or lo[2] > 1.0:
+            continue
+        me = o.data
+        if len(me.polygons) > 400000:
+            continue
+        v = np.empty(len(me.vertices) * 3, np.float32)
+        me.vertices.foreach_get("co", v)
+        v = v.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+        me.calc_loop_triangles()
+        t = np.empty(len(me.loop_triangles) * 3, np.int32)
+        me.loop_triangles.foreach_get("vertices", t)
+        t = t.reshape(-1, 3)
+        q = v[t]
+        a, z = q.min(1), q.max(1)
+        k = (np.maximum(a[:, 0] * g, z[:, 0] * g) > .8) & (np.minimum(a[:, 0] * g, z[:, 0] * g) < 6.5) & (z[:, 1] > y0 - 5) & (a[:, 1] < y1 + 5) & (z[:, 2] > .2) & (a[:, 2] < 2.2)
+        if k.any():
+            n = sum(len(x) for x in V)
+            V.append(q[k].reshape(-1, 3))
+            F.append(np.arange(k.sum() * 3).reshape(-1, 3) + n)
+    if not V:
+        return None
+    T = BVHTree.FromPolygons(np.concatenate(V).tolist(), np.concatenate(F).tolist())
+    D = [T.ray_cast(Vector((g * .9, y, z)), Vector((g, 0, 0)), 5.3)[3] for y in np.arange(y0 - 3.5, y1 + 3.6, .6) for z in (.40, .62)]
+    D = [q + .9 for q in D if q is not None]
+    if len(D) < 5:
+        return None
+    x = float(np.percentile(D, 12))
+    H = [T.ray_cast(Vector((g * (x + .08), y, 2.0)), Vector((0, 0, -1)), 2.0)[0] for y in np.arange(y0, y1, .5)]
+    H = [q[2] for q in H if q is not None]
+    return x, float(np.median(H)) if H else .9
+
+
 def plan_of(car, stop, pt, W, hall):
     """what's done at a stop, and when the car is up on its jacks for it. The replay has it up (for new tyres 6 s and longer, for a
     repair much longer) at the end of its stop; a crew has it up as long as they work at it.
@@ -1286,7 +1438,7 @@ def plan_of(car, stop, pt, W, hall):
     T0, Tgo = stop[0], stop[1]
     up = max(stop[2], key=lambda q: q[1] - q[0]) if stop[2] else (Tgo - .6, Tgo - .6)
     long_ = up[1] - up[0]
-    mend = list(stop[5]) if len(stop) > 5 and os.environ.get("LMU_REPAIR", "1") != "0" and long_ >= 15 else []
+    mend = list(stop[5]) if len(stop) > 5 and os.environ.get("LMU_REPAIR", "1") != "0" else []
     force = os.environ.get("LMU_FORCE_REPAIR", "")
     if force.split(":")[0] == str(car.get("id")):
         mend = force.split(":")[1].split("+")
@@ -1294,6 +1446,7 @@ def plan_of(car, stop, pt, W, hall):
     nm = str(car.get("model"))
     proto = bool(PROTO.search(nm)) or not re.search(r"gt3|gte|gt4|cup|992s|challenge|camaro|c8r|rsr|vantage", nm, re.I) and float(np.percentile(pt[np.abs(pt[:, 0]) < .5][:, 2], 99)) < 1.2
     four = long_ > (30 if mend else 6)
+    sides_ = [k for k in ("left", "right") if k in mend]
     mend = bodywork.kinds_for(mend, proto) if mend else []
     done = min(up[1], Tgo - .35)
     tyres_at = done - 10.4 if mend and four else up[0] if four else Tgo - .6
@@ -1310,7 +1463,7 @@ def plan_of(car, stop, pt, W, hall):
             lifts = [(T0 + .55, min(ready, Tgo - 1.0))]
     else:
         lifts = [(T0 + .55, done if four else Tgo - .8)]
-    return types.SimpleNamespace(mend=mend, proto=proto, four=four, trip=trip, tyres_at=tyres_at, lifts=lifts, ups=lifts or [(Tgo - .6, Tgo - .6)])
+    return types.SimpleNamespace(sides=sides_, mend=mend, proto=proto, four=four, trip=trip, tyres_at=tyres_at, lifts=lifts, ups=lifts or [(Tgo - .6, Tgo - .6)])
 
 
 def team(objs, car):

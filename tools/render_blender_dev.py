@@ -7998,6 +7998,11 @@ def crashes(shot, track_objs, cl, cam_ob=None):
     print(f"tyres that give: {k}", flush=True)
     got = crash.run(cars, shot["frame_count"], float(shot["fps"]), track_objs, lambda x, y, z: road_z(Vector((x, y, z)), z, True), animate, cam)
     print(got or "crash: nobody hit anything", flush=True)
+    if crash.HITS and shot.get("out_dir") and os.path.isdir(shot["out_dir"]):       # for the sound (crash_audio.py)
+        rail = re.compile(r"rail|armco|guard|barrier", re.I)
+        with open(os.path.join(shot["out_dir"], "crash_events.json"), "w") as f_:
+            json.dump(dict(hits=[dict(car=h["car"], frame=h["f"], speed=round(h["v"], 2), what="tyres" if h["tyres"] else "car" if h["what"] is None
+                                      else "rail" if h["soft"] or rail.search(h["what"].name) else "wall") for h in crash.HITS]), f_)
     if cam_ob is not None:                                   # a camera on the car goes into the barrier with it
         n_ = shot["frame_count"]
         for ci, (r_, _o, c) in enumerate(cars):
@@ -9039,7 +9044,8 @@ def build(shot):
             opt(ee, use_gtao=True, gtao_distance=1.5, use_bloom=True, bloom_intensity=0.03,
                 use_ssr=True, use_ssr_refraction=True, use_soft_shadows=True, shadow_cascade_size="4096")
         sh = shutter_frames(shot)
-        steps = min(16, max(2, math.ceil(sh))) if shot.get("shutter_s") else 2
+        # (its blur goes in straight lines: with few steps a turning wheel is smeared into a disc of glass)
+        steps = min(16, max(8, math.ceil(sh))) if sh > .12 else 3
         opt(ee, use_motion_blur=shot["motion_blur"], motion_blur_shutter=sh, motion_blur_steps=steps)
         opt(r, use_motion_blur=shot["motion_blur"], motion_blur_shutter=sh)
     if shot.get("shutter_s"):
