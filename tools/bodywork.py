@@ -117,10 +117,17 @@ def old_dents(cars):
             continue
         H, lo, _hi = crash.hull(S)
         F = []
-        for left, fwd, _v in L:
+        for left, fwd, _v, *place in L:
             dv = math.hypot(left, fwd)
             n = np.array([left, -fwd, 0]) / dv                   # (the car's axes: x to its left, y backwards)
             s = H @ n
+            if place:                                            # the replay says where
+                c = np.array([place[0], -place[1], 0])
+                r_ = (H - c) - np.outer((H - c) @ n, n)
+                r_[:, 2] = 0
+                ok = np.linalg.norm(r_, axis=1) < .30
+                if ok.sum() > 3:
+                    s = np.where(ok, s, 9e9)
             near = H[s < s.min() + .10]
             at = near.mean(0)
             at = at + n * (s.min() - at @ n)
@@ -155,7 +162,7 @@ def old_dents(cars):
             for x in hit:
                 scar(x)
         done += 1
-        print(f"old damage: car {car.get('id')} " + ", ".join(f"{math.hypot(a, b):.0f} m/s from {'ahead' if b < -abs(a) else 'behind' if b > abs(a) else 'the side'}" for a, b, _v in L), flush=True)
+        print(f"old damage: car {car.get('id')} " + ", ".join(f"{math.hypot(q[0], q[1]):.0f} m/s from {'ahead' if q[1] < -abs(q[0]) else 'behind' if q[1] > abs(q[0]) else 'the side'}" for q in L), flush=True)
     return done
 
 
@@ -433,9 +440,10 @@ def hold_bonnet(st, lid, t0, t1):
     hands = [X + np.einsum("kij,j->ki", Rm, np.array([g * wide * .97, d, 0])) for d in (-.30, .30)]
     z = (hands[0][:, 2])
     down = np.interp(z, [.5, .72, .95], [.20, .06, .0]) * w
-    p.crouch(down, (.12 + .30 * (1 - u)) * w + .5 * down, np.clip(w, 0, 1))
-    for i, h in enumerate("LR"):                                 # (facing the car from its left, the left hand is the forward one)
-        p.reach(h, hands[i] if g > 0 else hands[1 - i], w)
+    hands = [(h, hands[i] if g > 0 else hands[1 - i], w) for i, h in enumerate("LR")]      # (facing the car from its left, the left hand is the forward one)
+    p.crouch(down, (.12 + .30 * (1 - u)) * w + .5 * down, np.clip(w, 0, 1), hands=hands)
+    for hand_ in hands:
+        p.reach(*hand_)
     p.look(A, .5 * w)
     st.done(p, rig)
 
@@ -783,9 +791,9 @@ def change(st, kind, proto, a, b, lead, both):
         z = (hands[0][1][:, 2] + hands[1][1][:, 2]) / 2
         k_ = np.hanning(9)[1:-1]
         down = np.convolve(np.pad(np.interp(z, [.16, .34, .56, .80, 1.0], [.60, .52, .36, .12, 0.0]) * w, 3, "edge"), k_ / k_.sum(), "valid")
-        p.crouch(down, .16 + 1.15 * down, np.clip(w * 1.0, 0, 1))
-        for h, X, w_ in hands:
-            p.reach(h, X, w_)
+        p.crouch(down, .16 + 1.0 * down, np.clip(w * 1.0, 0, 1), hands=hands)
+        for hand_ in hands:
+            p.reach(*hand_)
         eye = pf.track(t, [(T["open"][0], [0, lat, zl]), (T["up"][1], [0, yc, .7])] if base["open"] else [(p0, lie + [0, yc, .5])])
         p.look(eye if len(eye) == len(t) else np.tile([0, yc, .7], (len(t), 1)), .55 * w)
         st.done(p, rig)

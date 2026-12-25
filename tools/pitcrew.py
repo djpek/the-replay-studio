@@ -11,7 +11,7 @@ from mathutils import Matrix, Quaternion, Vector
 import bodywork, crash, crowd_real, tyre_look
 import performer as pf
 
-RATE = 15.0
+RATE = 30.0
 NOT_WHEEL = re.compile(r"(^|_)(bd|dg|disc|disk|brake|caliper|cal|hub|upright|susp)(_|$|\d)|disc.?glow|brake", re.I)
 
 
@@ -162,23 +162,16 @@ I3 = np.eye(3)
 
 def follow(t, segs, fade=.28):
     """What a hand holds on to: segs [(from, to, K x 3)], going from one to the next. Returns places and how firmly."""
-    X, S = np.zeros((len(t), 3)), np.zeros(len(t))
+    segs = sorted(segs, key=lambda q: q[0])
     firm = np.zeros(len(t))
     for a, b, P in segs:
-        w = pf.ease(t, a - fade, a) * (1 - pf.ease(t, b, b + fade))
-        X += w[:, None] * P
-        S += w
-        firm = np.maximum(firm, w)
-    near = np.zeros(len(t), int)
-    d = np.full(len(t), 1e9)
-    for i, (a, b, P) in enumerate(segs):                        # between two things: on the way from the one to the other
-        q = np.maximum(a - t, t - b)
-        near = np.where(q < d, i, near)
-        d = np.minimum(d, q)
-    base = np.stack([segs[i][2][k] for k, i in enumerate(near)])
-    X = np.where(S[:, None] > 1e-3, X / np.maximum(S, 1e-3)[:, None], base)
-    for (a0, b0, _p), (a1, _b1, _q) in zip(segs[:-1], segs[1:]):
-        if a1 - b0 < 1.1:                                       # it doesn't let the arm drop in between
+        firm = np.maximum(firm, pf.ease(t, a - fade, a) * (1 - pf.ease(t, b, b + fade)))
+    X = np.array(segs[0][2], float)
+    for (_a0, b0, _p), (a1, _b1, P) in zip(segs[:-1], segs[1:]):      # there when it's time for the next one, and it lets go early if that's soon
+        near = a1 - b0 < 1.1
+        u = pf.ease(t, min(b0 - .04, a1 - .44) if near else (a1 + b0) / 2 - .3, a1 if near else (a1 + b0) / 2 + .3)[:, None]
+        X = X * (1 - u) + P * u
+        if near:                                                 # it doesn't let the arm drop in between
             firm = np.maximum(firm, ((t > b0) & (t < a1)) * 1.0)
     return X, firm
 
@@ -535,7 +528,7 @@ class Stop:
         X, d = self.laid(p, X, d, (g * 2.3, ye + 1.15, .03), (g, .15, 0), .03)
         R = pf.frame(d, self.at([.02, .05, 1.0]))[:, :, [1, 2, 0]]
         w = np.maximum(plugged, .45 * (1 - off))
-        p.crouch(.30, .72, w)
+        p.crouch(.27, .72, w, hands=(("L", X + d * .16, p.hold), ("R", X + d * .46, p.hold)))
         p.reach("L", X + d * .16, p.hold)
         p.reach("R", X + d * .46, p.hold)
         p.look(self.at(sock), .8 * (1 - off))
@@ -568,10 +561,10 @@ class Stop:
         X, d = self.laid(p, X, self.at([-g, 0, 0]), hung, (-g * .5, 0, -.8), .08)
         y_ = pf.nrm(np.cross(self.at([0, 0, 1.0]), d))
         R = np.stack([d, y_, np.cross(d, y_)], -1)
-        p.crouch(.10, .50, near)
-        for s in "LR":
-            k = (1 if s == "L" else -1) * (-g)                  # (its left is towards -g y)
-            p.reach(s, X + np.array([g * .13, k * .13, .03]), p.hold)
+        grips = [(s, X + np.array([g * .13, (1 if s == "L" else -1) * (-g) * .13, .03]), p.hold) for s in "LR"]      # (its left is towards -g y)
+        p.crouch(.10, .50, near, hands=grips)
+        for hand_ in grips:
+            p.reach(*hand_)
         p.look(self.at(port), .9)
         self.done(p, rig)
         o = _obj("lmu_fuel_nozzle", nozzle_mesh(), self.coll)
@@ -623,10 +616,10 @@ class Stop:
         fc = -g * math.pi / 2
         p, rig = self.man([(self.T0 - 30, *wait), (a - 1.8, *wait), (a, *spot), (b, *spot), (b + 1.6, *wait), (b + 90, *wait)], [(self.T0 - 30, fc), (b + 90, fc)], until=b + 1.7 if self.mend else None)
         w = pf.ease(t, a - .4, a + .2) * (1 - pf.ease(t, b - .1, b + .4))
-        p.crouch(.04, .98, w)
-        near, far = ("L", "R")
-        p.reach("R", X, w)
-        p.reach("L", self.at([g * (self.half - .28), y0 - g * .0 - .42, z0 - .16]), w)
+        both = (("R", X, w), ("L", self.at([g * (self.half - .28), y0 - .42, z0 - .16]), w))
+        p.crouch(.04, .98, w, hands=both)
+        for hand_ in both:
+            p.reach(*hand_)
         p.look(X, .6 * w)
         self.done(p, rig)
         _f, l = self.body_axes(p)
@@ -759,8 +752,7 @@ class Stop:
         new2, new2a = way([(U - 40, N2, flat)] + n2)
         down = pf.track(t, [(U - 2.0, 0.0), (U - 1.45, .46), (U - .9, .42), (U - .3, .40), (T(.9), .40), (T(1.5), .46), (T(1.8), .46), (T(2.3), .30), (T(2.65), .38), (T(2.85), .38), (T(3.05), .45), (T(3.4), .04),
                             (T(4.9), .04), (T(5.3), .46), (T(5.5), .42), (T(5.75), .20), (T(6.0), .40), (T(6.4), .40), (T(6.95), .46), (T(7.25), .46), (T(7.7), .30), (T(8.0), .38), (T(8.25), .38), (T(8.8), 0.0)])
-        p.crouch(down, .30 + 1.25 * down, np.clip(down / .15, 0, 1))
-        both = {"L": 1.0, "R": -1.0}
+        both, hands = {"L": 1.0, "R": -1.0}, []
         seg = [(max(self.T0 - 40, self.pick + .3), U - 1.0, new1, new1a), (T(.48), T(1.62), old1, old1a), (T(1.74), T(2.82), new1, new1a), (T(2.98), T(5.47), old1, old1a), (T(5.88), T(7.0), old2, old2a), (T(7.12), T(8.2), new2, new2a)]
         for h, sgn in both.items():
             grips = []
@@ -769,8 +761,10 @@ class Stop:
                 u = pf.nrm(np.array([0, 0, 1.0]) - A * A[:, 2:3] + f * .001)
                 low = np.clip(1 - np.abs(A[:, 2:3]) * 1.3, 0, 1)                 # upright: one hand lower than the other
                 grips.append((a, b, X + L * sgn * c1["R"] * .90 + A * c1["w2"] * .35 + u * low * (-.10 if sgn > 0 else .10) * c1["R"] * 2))
-            X, w = follow(t, grips)
-            p.reach(h, X, w)
+            hands.append((h, *follow(t, grips)))
+        p.crouch(down, .30 + 1.05 * down, np.clip(down / .15, 0, 1), hands=hands)
+        for hand_ in hands:
+            p.reach(*hand_)
         eyes = pf.track(t, [(U - 1.5, N1), (U - .3, c1["H"]), (T(1.2), c1["H"]), (T(1.6), N1), (T(2.1), c1["H"]), (T(2.9), O1), (T(5.0), D), (T(5.7), c2["H"]), (T(6.6), O2), (T(7.2), N2), (T(7.7), c2["H"])])
         p.look(eyes, pf.ease(t, U - 2.2, U - 1.6) * (1 - .9 * pf.ease(t, T(3.3), T(3.6)) * (1 - pf.ease(t, T(4.7), T(5.0)))) * (1 - .5 * pf.ease(t, Dn, Dn + 1)))
         self.done(p, rig)
@@ -800,12 +794,13 @@ class Stop:
         y_ = pf.nrm(np.cross(self.at([.02, 0, 1.0]), d))
         Rg = np.stack([d, y_, np.cross(d, y_)], -1)
         down = pf.track(t, [(U - 1.5, 0.0), (U - .8, .42), (T(3.3), .42), (T(3.65), .03), (T(5.05), .03), (T(5.4), .42), (T(8.7), .42), (T(9.05), 0.0)])
-        p.crouch(down, .25 + 1.1 * down, np.clip(down / .12, 0, 1))
-        p.reach("R", G + np.einsum("kij,j->ki", Rg, [-.105, 0, -.12]), p.hold)
         X = G + np.einsum("kij,j->ki", Rg, [.03, 0, .065])
         up = pf.ease(t, T(8.95), T(9.2)) * (1 - pf.ease(t, Dn + .5, Dn + 1.0))    # hand up: done
         hi = np.c_[p.xy, np.full(len(t), 1.95)] + f * .15 + l * .32
-        p.reach("L", X * (1 - up[:, None]) + hi * up[:, None], p.hold)
+        hands = (("R", G + np.einsum("kij,j->ki", Rg, [-.105, 0, -.12]), p.hold), ("L", X * (1 - up[:, None]) + hi * up[:, None], p.hold))
+        p.crouch(down, .25 + 1.0 * down, np.clip(down / .12, 0, 1), hands=hands)
+        for hand_ in hands:
+            p.reach(*hand_)
         eyes = pf.track(t, [(T(3.2), c1["H"]), (T(4.2), c2["H"])])
         p.look(eyes, pf.ease(t, U - 2.2, U - 1.6) * (1 - .7 * pf.ease(t, Dn, Dn + 1)))
         self.done(p, rig)

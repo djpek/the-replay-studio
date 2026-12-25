@@ -1273,6 +1273,53 @@ def loose_part(B, ci, src, root, mid, qc, f, half, drag, ring, v, w, copy):
     return e
 
 
+def recorded_wing(root, parts, path, car, P, Q, f, n, animate, moved):
+    """The replay has the way it really went: four places a second. In between it flies on smoothly."""
+    on, A = path
+    pt = []
+    for o in parts:
+        if o.animation_data and any(c.data_path == "hide_render" for c in _curves(o)):
+            o.animation_data_clear()
+        o.hide_render = o.hide_viewport = False
+        m = in_car(o, root)
+        pt += [m[:3, :3] @ np.array(c) + m[:3, 3] for c in o.bound_box]
+    pt = np.array(pt)
+    mid = (pt.min(0) + pt.max(0)) / 2
+    on = mid if on is None else on
+    B = dict(ob=[], x=[], q=[], v=[], w=[], half=[], drag=[], born=[], ring=[], ride={})
+    e = loose_part(B, 0, parts, root, mid, np.array([1.0, 0, 0, 0]), f, np.ones(3), 0, False, np.zeros(3), np.zeros(3), False)
+    i = np.arange(n, dtype=float)
+    push = np.zeros((n, 3)) if moved is None else moved
+    if f > 0:                                                    # from its place on the car
+        g = min(n - 1, f)
+        A = np.r_[[np.r_[float(f), P[g] + qrot(Q[g], on) + push[g], Q[g]]], A[A[:, 0] > f + .5]]
+    T, X, R = A[:, 0], A[:, 1:4], A[:, 4:8].copy()
+    for k in range(1, len(R)):
+        if R[k] @ R[k - 1] < 0:
+            R[k] = -R[k]
+    d = np.diff(X, axis=0) / np.maximum(np.diff(T), 1e-3)[:, None]
+    m = np.r_[d[:1], (d[1:] + d[:-1]) / 2, d[-1:] * 0]
+    still = np.linalg.norm(d, axis=1) < .004
+    m[:-1][still] = 0
+    m[1:][still] = 0
+    k = np.clip(np.searchsorted(T, i, "right") - 1, 0, len(T) - 2)
+    h = np.maximum(T[k + 1] - T[k], 1e-3)[:, None]
+    u = np.clip((i - T[k])[:, None] / h, 0, 1)
+    x = (2 * u ** 3 - 3 * u ** 2 + 1) * X[k] + (u ** 3 - 2 * u ** 2 + u) * h * m[k] + (3 * u ** 2 - 2 * u ** 3) * X[k + 1] + (u ** 3 - u ** 2) * h * m[k + 1]
+    x[:, 2] = np.maximum(x[:, 2], np.minimum(X[k, 2], X[k + 1, 2]) - .02)      # (not through the ground on a bounce)
+    c = np.clip((R[k] * R[k + 1]).sum(1), -1, 1)[:, None]
+    th = np.arccos(c)
+    s = np.sin(th)
+    q = np.where(s < 1e-3, R[k] * (1 - u) + R[k + 1] * u, (np.sin((1 - u) * th) * R[k] + np.sin(u * th) * R[k + 1]) / np.maximum(s, 1e-3))
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    x = x + qrot(q, np.repeat((mid - on)[None], n, 0))
+    b = i < f
+    x[b] = P[b] + qrot(Q[b], np.repeat(mid[None], int(b.sum()), 0)) + push[b]
+    q[b] = Q[b]
+    key_free(e, x, q, animate, None)
+    return f"rear wing off at frame {f + 1}, the way the replay has it" if f > 0 else "rear wing already off, where the replay has it"
+
+
 def come_off(B, root, objs, car, ci, P, Q, n, fps, rng, animate, moved=None):
     """The rear wing and the wheels, when the replay says they're gone; flat tyres. A line about it for the log."""
     H_ = car.get("health")
@@ -1296,7 +1343,9 @@ def come_off(B, root, objs, car, ci, P, Q, n, fps, rng, animate, moved=None):
         spin = vel[min(n - 1, f)] * .5 + vel[g] * .5
         if new & 32:
             parts = wing_parts(root, objs)
-            if parts and not flying:
+            if parts and H_.get("wing") is not None and H_["wing"][1][-1, 0] > 2:
+                said.append(recorded_wing(root, parts, H_["wing"], car, P, Q, f if flying else 0, n, animate, moved))
+            elif parts and not flying:
                 for o in parts:
                     o.animation_data_clear() if o.animation_data and any(c.data_path == "hide_render" for c in _curves(o)) else None
                     o.hide_render = True
@@ -1420,7 +1469,17 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
     jobs = []
     for ci, (root, objs, car) in enumerate(cars):
         P, Q = paths[ci]
-        hits = find_hits(P, fps)
+        hits, known = find_hits(P, fps), []
+        for c in sorted(((car.get("health") or {}).get("touch") or []), key=lambda q: -q[4]):      # the replay's own contacts, the worst first
+            if c[4] > 300 and all(abs(c[0] - q[0]) > .3 * fps for q in known) and 2 < c[0] < n - 3:
+                known.append(c)
+        for c in known:
+            if c[4] > 900 and all(abs(c[0] - q[0]) > .4 * fps for q in hits):      # one that hardly changed where it was going
+                e = float(np.clip((abs(c[3]) - 1.25) / .8, 0, 1))
+                u = np.array([-math.copysign(1 - .8 * e, c[1]), math.copysign(.12 + e, c[3]), 0])
+                f = int(c[0])
+                hits.append((f, qrot(Q[f], u / np.linalg.norm(u)) * min(c[4] / 170, 12.0), float(np.linalg.norm(P[min(n - 1, f + 1)] - P[max(0, f - 1)]) * fps / 2)))
+        hits.sort(key=lambda q: q[0])
         if not hits:
             continue
         S = skin(root, objs)
@@ -1452,6 +1511,12 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
                 out = np.linalg.norm(np.maximum(0, np.abs(rel) - [1.0, 2.35, 9]), axis=1)
                 if out.min() < .7 and (other is None or out.min() < other[0]):
                     other = (float(out.min()), cj, out, g)
+            c = min((q for q in known if abs(q[0] - f) < .25 * fps), key=lambda q: -q[4], default=None)
+            if c is not None:                                    # what it was, says the replay
+                if c[5] >= 0 and other is not None and cars[other[1]][2].get("id") == c[5]:
+                    best = None
+                elif c[5] < 0 and best is not None:
+                    other = None
             if best is None and other is None:
                 print(f"crash: car {car.get('id')} slowed hard at frame {f} but nothing was near", flush=True)
                 continue
@@ -1478,6 +1543,10 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
             nc[2] = 0
             nc /= max(1e-6, np.linalg.norm(nc))
             at = qrot(Q[g] * CONJ, at_w - P[g])
+            if c is not None:                                    # and where on the car
+                w_ = np.array([c[1], -c[3]]) - at[:2]
+                w_ -= (w_ @ nc[:2]) * nc[:2]
+                at[:2] += np.clip(w_, -1.2, 1.2)
             # the crushed plane starts at the outermost skin there
             t = np.linalg.norm(np.cross(H - at, nc)[:, :], axis=1)
             at = at + nc * (((H - at) @ nc)[t < .8].min() if (t < .8).any() else 0)

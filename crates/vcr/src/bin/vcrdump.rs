@@ -193,10 +193,28 @@ fn main() {
                 })
                 .collect();
             let hits: Vec<String> = hits.iter().map(|h| format!("[{:.2},{:.1},{:.1},{:.1}]", h[0], h[1], h[2], h[3])).collect();
+            let touch: Vec<String> = c
+                .contacts
+                .iter()
+                .filter(|x| x.t <= t1)
+                .map(|x| {
+                    let o = x.other.map_or(-1, |o| o as i32);
+                    format!("[{:.3},{:.2},{:.2},{:.2},{:.0},{o},\"{:08x}\"]", x.t, x.at[0], x.at[1], x.at[2], x.force, x.surface)
+                })
+                .collect();
+            let wing: Vec<String> = c
+                .wing
+                .iter()
+                .filter(|w| w.t >= t0 - 60.0 && w.t <= t1 + 1.0)
+                .map(|w| {
+                    let (p, q) = (w.pos, w.quat);
+                    format!("[{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.4}]", w.t, p[0], p[1], p[2], q[0], q[1], q[2], q[3])
+                })
+                .collect();
             let moved: Vec<String> = moved.iter().map(|t| format!("{t:.2}")).collect();
             out.push(format!(
-                "\"{id}\":{{\"stops\":[{}],\"stops_all\":[{}],\"off\":[{}],\"hits\":[{}],\"moved\":[{}],\"roll\":[{}],\"discs\":[{}]}}",
-                stops.join(","), all.join(","), ch.join(","), hits.join(","), moved.join(","), roll.join(","), discs.join(",")
+                "\"{id}\":{{\"stops\":[{}],\"stops_all\":[{}],\"off\":[{}],\"hits\":[{}],\"moved\":[{}],\"touch\":[{}],\"wing\":[{}],\"roll\":[{}],\"discs\":[{}]}}",
+                stops.join(","), all.join(","), ch.join(","), hits.join(","), moved.join(","), touch.join(","), wing.join(","), roll.join(","), discs.join(",")
             ));
         }
         println!("{{{}}}", out.join(","));

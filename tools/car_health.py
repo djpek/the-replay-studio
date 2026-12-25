@@ -39,7 +39,9 @@ def get(shot):
         T = np.array(d["discs"], float).reshape(-1, 5)
         discs = np.stack([np.interp(t, T[:, 0], T[:, 1 + k]) for k in range(4)], 1) if len(T) > 1 else None
         out[int(c)] = dict(off=off, flat=flats(np.array(d.get("roll") or [], float).reshape(-1, 5), d["off"], t0, t1, fps), discs=discs, stops=[x for x in d.get("stops") or [] if x[1] > t0 and x[0] < t1])
-        mended(out[int(c)], d, hard.get(c, []), t0)
+        out[int(c)]["touch"] = [((x[0] - t0) * fps, *x[1:]) for x in d.get("touch") or [] if t0 - .3 < x[0] < t1 + .3]
+        out[int(c)]["wing"] = wing_path(d.get("wing") or [], t0, fps)
+        mended(out[int(c)], d, hard.get(c, []), t0, any(x.get("touch") for x in J.values()))
     return out
 
 
@@ -67,9 +69,57 @@ def side(h):
     return "tail" if fwd > .5 * abs(left) else "nose"
 
 
-def mended(got, d, hits, t0):
+def wing_path(L, t0, fps):
+    """Where a lost rear wing went, as the replay has it (four times a second for 55 s): (its place on the car or None, rows of frame, x y z in
+    Blender's axes, w x y z), or None. The game's axes are x to the left, y up, z backwards."""
+    A = np.array(L, float).reshape(-1, 8)
+    if len(A) < 3:
+        return None
+    sat = (np.abs(A[:, 1:4]).max(1) < 4) & (A[:, 4] > .9995)     # (that's where it still sat on the car)
+    cut = np.flatnonzero((np.diff(A[:, 0]) > 3) | sat[1:]) + 1
+    best = None
+    for B in np.split(A, cut):                                   # each time it lost one
+        on = None
+        if (np.abs(B[0, 1:4]).max() < 4) and B[0, 4] > .9995:
+            on, B = B[0, [1, 3, 2]], B[1:]
+        B = B[np.abs(B[:, 1:4]).max(1) < 30000]
+        if len(B) > 2:
+            best = on, np.c_[(B[:, 0] - t0) * fps, B[:, 1], B[:, 3], B[:, 2], B[:, 4], -B[:, 5], -B[:, 7], -B[:, 6]]
+    return best
+
+
+HARD = 900.0            # a contact that bends bodywork: door to door is under 500, a wall at speed some thousands
+
+
+def ends(T):
+    """what the contacts [(when, to its left, up, forwards, force, ..)] have broken: {'nose': force, 'tail': force}"""
+    f = {k: max((x[4] for x in T if s * x[3] > .85), default=0.0) for k, s in (("nose", 1), ("tail", -1))}
+    top = max(f.values())
+    return [k for k, v in f.items() if v >= max(HARD, .3 * top)] or ([max(f, key=f.get)] if top > 350 else [])
+
+
+def dents_of(T):
+    """contacts -> [(which way it was pushed: to its left, forwards (m/s), .., where: to its left, forwards)], the worst first"""
+    out = []
+    for x in sorted(T, key=lambda q: -q[4]):
+        if x[4] < 260 or len(out) >= 5:
+            break
+        if any(np.hypot(x[1] - q[3], x[3] - q[4]) < .7 for q in out):
+            continue
+        v = float(np.clip(x[4] / 170, 2.5, 34))
+        end = np.clip((abs(x[3]) - 1.25) / .8, 0, 1)            # at the corners it's pushed in from both sides
+        n = np.array([-np.sign(x[1]) * (1 - .8 * end) * min(1, abs(x[1]) / .8), -np.sign(x[3]) * (.12 + end)])
+        n = n / np.linalg.norm(n) * v
+        out.append((float(n[0]), float(n[1]), v, x[1], x[3]))
+    return out
+
+
+def mended(got, d, hits, t0, known=False):
     """Adds to each stop what was changed there (its sixth value): the replay has the car on its jacks far longer than new tyres
-    take. dents: the knocks before the shot that nobody has mended yet [(to its left, forwards, speed)]."""
+    take, and the damage is gone after that, so it's whatever was broken since the last time. known: the replay says where every
+    contact was; otherwise it's worked out from how the car was knocked about. dents: what nobody has mended before the shot."""
+    if known:
+        hits = d.get("touch") or []
     ev = [(h[0], 0, h) for h in hits] + [(m, 1, None) for m in d.get("moved") or []] + [(s[0] + .01, 2, s) for s in d.get("stops_all") or d.get("stops") or []]
     ev += [(x[0], 3, x[1]) for x in d.get("off") or []]
     since, wing = [], False
@@ -83,9 +133,9 @@ def mended(got, d, hits, t0):
         elif k == 3:
             wing = bool(x & WING) or wing and tt < 0
         elif max((b - a for a, b in x[2]), default=0) >= MEND:
-            what = sorted({side(h) for h in since} | ({"wing"} if wing else set())) or ["nose"]
+            what = sorted(set(ends(since) if known else {side(h) for h in since}) | ({"wing"} if wing else set())) or ([] if known else ["nose"])
             s = keep.get(round(x[0], 2))
-            if s is not None and len(s) == 5:
+            if s is not None and len(s) == 5 and what:
                 s.append(what)
             if x[1] <= t0:
                 since, wing = [], False
@@ -93,7 +143,7 @@ def mended(got, d, hits, t0):
                 since = since if tt < t0 else []
         if tt <= t0:
             dents = list(since)
-    got["dents"] = [h[1:4] for h in sorted(dents, key=lambda h: -np.hypot(h[1], h[2]))[:4]]
+    got["dents"] = dents_of(dents) if known else [h[1:4] for h in sorted(dents, key=lambda h: -np.hypot(h[1], h[2]))[:4]]
 
 
 def flats(A, off, t0, t1, fps):

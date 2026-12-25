@@ -7955,6 +7955,8 @@ def crashes(shot, track_objs, cl, cam_ob=None):
         n_ = shot["frame_count"]
         for ci, (r_, o_, c) in enumerate(cars):
             P_, Q_ = crash.path_of(r_, n_)
+            if c.get("health"):                              # only what's gone by then
+                c["health"] = dict(c["health"], off=[(0, [b_ for f_, b_ in c["health"]["off"] if f_ <= int(shot["still_frame"])][-1])])
             w = crash.come_off(dict(ride={}), r_, o_, c, ci, P_, Q_, n_, float(shot["fps"]), np.random.default_rng(5), animate)
             if w:
                 print(f"damage: car {c.get('id')} {w}", flush=True)

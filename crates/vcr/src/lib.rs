@@ -72,9 +72,36 @@ impl Sample {
     }
 }
 
+/// Something a car touched, as the game recorded it (class 0, type 17).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Contact {
+    pub t: f32,
+    /// Where on the car, m from its origin: to its left, up, forwards.
+    pub at: [f32; 3],
+    /// How hard: under 100 a touch, thousands a crash.
+    pub force: f32,
+    /// The other car, or None for a wall, a kerb or a part that lies about.
+    pub other: Option<u8>,
+    /// First bytes of the id of the surface it touched.
+    pub surface: u32,
+}
+
+/// A part that came off a car, on its way (class 1, type 4): the game keeps its real path for 55 s, four times a second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flying {
+    pub t: f32,
+    /// World position like a car's.
+    pub pos: [f32; 3],
+    /// Turn as a quaternion (w, x, y, z), the game's axes.
+    pub quat: [f32; 4],
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CarTrack {
     pub id: u8,
+    pub contacts: Vec<Contact>,
+    /// The rear wing once it is off.
+    pub wing: Vec<Flying>,
     pub samples: Vec<Sample>,
     /// Brake discs, about ten times a second: time and temperature (deg C) of left front, right front, left rear, right rear.
     pub discs: Vec<(f32, [f32; 4])>,
@@ -230,6 +257,20 @@ impl Replay {
             let c = self.cars.entry(id).or_insert_with(|| CarTrack { id, ..Default::default() });
             c.samples.extend(samples);
             c.discs.extend(discs);
+        }
+        self.touches(&tab.contacts, &tab.wings);
+    }
+
+    fn touches(&mut self, contacts: &[(u8, Contact)], wings: &[(u8, Flying)]) {
+        for (id, x) in contacts {
+            if let Some(c) = self.cars.get_mut(id) {
+                c.contacts.push(*x);
+            }
+        }
+        for (id, x) in wings {
+            if let Some(c) = self.cars.get_mut(id) {
+                c.wing.push(*x);
+            }
         }
     }
 
@@ -390,11 +431,33 @@ struct Tables {
     counts: [[u32; 64]; 4],
     cars: Vec<Vec<Sample>>,
     discs: Vec<Vec<(f32, [f32; 4])>>,
+    contacts: Vec<(u8, Contact)>,
+    wings: Vec<(u8, Flying)>,
+}
+
+/// 22, 20 and 22 bits of a place, in 1/64, 1/128 and 1/64 m
+fn place(b: &[u8]) -> [f32; 3] {
+    let (p, q) = (u32::from_le_bytes(b[..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()));
+    let y = ((p >> 22) | (q >> 22) << 10) << 12;
+    [((p << 10) as i32 >> 10) as f32 / 64.0, (y as i32 >> 12) as f32 / 128.0, ((q << 10) as i32 >> 10) as f32 / 64.0]
+}
+
+/// a turn in 32 bits: which of the four is the largest (top two bits), the other three with ten bits each
+fn turn(v: u32) -> [f32; 4] {
+    let c = |k: u32| (((v >> (10 * k)) & 1023) as f32 - 511.0) / 511.0 * std::f32::consts::FRAC_1_SQRT_2;
+    let (a, b, d) = (c(0), c(1), c(2));
+    let big = (1.0 - a * a - b * b - d * d).max(0.0).sqrt();
+    match v >> 30 {
+        0 => [big, a, b, d],
+        1 => [a, big, b, d],
+        2 => [a, b, big, d],
+        _ => [a, b, d, big],
+    }
 }
 
 impl Tables {
     fn new() -> Self {
-        Tables { counts: [[0; 64]; 4], cars: (0..256).map(|_| Vec::new()).collect(), discs: (0..256).map(|_| Vec::new()).collect() }
+        Tables { counts: [[0; 64]; 4], cars: (0..256).map(|_| Vec::new()).collect(), discs: (0..256).map(|_| Vec::new()).collect(), contacts: Vec::new(), wings: Vec::new() }
     }
 }
 
@@ -526,13 +589,14 @@ fn open_parallel(path: &Path) -> Option<Replay> {
             samples.extend_from_slice(&t.cars[id]);
         }
         let discs = tabs.iter().flat_map(|t| t.discs[id].iter().copied()).collect();
-        Some(CarTrack { id: id as u8, samples, discs })
+        Some(CarTrack { id: id as u8, samples, discs, ..Default::default() })
     });
     for c in cars {
         let c = c?;
         rep.cars.insert(c.id, c);
     }
     for t in &tabs {
+        rep.touches(&t.contacts, &t.wings);
         for (class, types) in t.counts.iter().enumerate() {
             for (typ, &c) in types.iter().enumerate().filter(|(_, &c)| c > 0) {
                 *rep.stats.counts.entry((class as u8, typ as u8)).or_default() += c;
@@ -590,6 +654,21 @@ fn parse_frame(r: &mut Reader, t: f32, n: u16, tab: &mut Tables) -> Result<(), V
                         ((((u(16 + 4 * k) << 14) as i32) >> 14) + 8192).clamp(i16::MIN as i32, i16::MAX as i32) as i16
                     }),
                 });
+        }
+        if class <= 1 && typ == 17 && size == 33 {
+            let p = place(payload);
+            tab.contacts.push((drv, Contact {
+                t,
+                at: [p[0], p[1], -p[2]],
+                force: f32::from_le_bytes(payload[8..12].try_into().unwrap()),
+                other: (payload[32] < 104).then_some(payload[32]),
+                surface: u32::from_be_bytes(payload[12..16].try_into().unwrap()),
+            }));
+        }
+        // (the low bit of its number is set for a rear wing; the first of a path is where it sat on the car, the last nowhere)
+        if class == 1 && typ == 4 && size == 24 && payload[1] == 0 && payload[0] & 1 == 1 {
+            let pos = place(&payload[2..]);
+            tab.wings.push((payload[0] >> 1, Flying { t, pos, quat: turn(u32::from_le_bytes(payload[10..14].try_into().unwrap())) }));
         }
         // four wheels of 4 bytes (load, slip), then 10 bits a disc, right rear first, left front last. Against LMU's own telemetry
         // (my car, Spa, 14 Dec): r = 0.92-0.94, telemetry = 1.36 x - 230
