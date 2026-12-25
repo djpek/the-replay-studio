@@ -606,7 +606,7 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
         pos = Vec3::ZERO; // vibrations turn the camera, they don't move it
     }
     if head > 0.0 && set.head > 0.0 {
-        let (p, r) = head_pose(replay, id, t, (head / 0.04) * set.head, set.look * (head / 0.04).min(2.0));
+        let (p, r) = head_pose(replay, id, t, (head / 0.04) * set.head, set.look * (head / 0.04).min(2.0), None);
         pos += p;
         rot = r * rot;
     }
@@ -618,15 +618,21 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
 /// in corners) and turns to look where the car will be heading. `g` scales the
 /// lean, `look` the look-into-corner yaw. Used by the onboard camera and the
 /// driver's helmet (the yaw turns about the neck, a little behind the eyes).
-pub fn head_pose(replay: &vcr::Replay, id: u8, t: f32, g: f32, look: f32) -> (Vec3, Quat) {
+///
+/// How the head looks around is measured: 38 minutes of a driver's headset at
+/// Watkins Glen, lined up with the game's telemetry. He turns it with where the
+/// car will be heading a second later (r = 0.82), never much past 13 degrees,
+/// tips it into the corner by a third of that, and his eyes swing round 11 cm
+/// in front of the neck; on top of it a slow drift, and now and then a glance.
+/// `alive`: whose head it is, for the last two (None: a camera, it stays calm).
+pub fn head_pose(replay: &vcr::Replay, id: u8, t: f32, g: f32, look: f32, alive: Option<u8>) -> (Vec3, Quat) {
     let Some(car) = replay.cars.get(&id) else { return (Vec3::ZERO, Quat::IDENTITY) };
     let vel = |t: f32| -> Option<Vec3> {
         let (a, b) = (car.state_at(t - 0.05)?, car.state_at(t + 0.05)?);
         Some((to_bevy(b.pos) - to_bevy(a.pos)) / 0.1)
     };
     let Some(v_now) = vel(t) else { return (Vec3::ZERO, Quat::IDENTITY) };
-    let speed = v_now.length();
-    if speed > 150.0 {
+    if v_now.length() > 150.0 {
         return (Vec3::ZERO, Quat::IDENTITY);
     }
     let mut pos = Vec3::ZERO;
@@ -652,33 +658,57 @@ pub fn head_pose(replay: &vcr::Replay, id: u8, t: f32, g: f32, look: f32) -> (Ve
             EulerRot::YXZ,
             0.0,
             (-a.z * 0.0012 * g).clamp(-0.05, 0.05),
-            (a.x * 0.0018 * g).clamp(-0.06, 0.06),
+            (a.x * 0.0008 * g).clamp(-0.03, 0.03),
         );
     }
-    // look into the corner: where the car will be heading in ~0.6 s
-    if look > 0.0 && speed > 8.0 {
+    // how much the way it's heading changes over the next second
+    let coming = |t: f32| -> f32 {
         let heading = |v: Vec3| v.x.atan2(v.z);
-        let h0 = heading(v_now);
-        let mut ahead = 0.0;
-        let mut n = 0.0;
-        for (dt, w) in [(0.4, 0.3), (0.6, 0.4), (0.8, 0.3)] {
-            if let Some(v) = vel(t + dt) {
-                let mut d = heading(v) - h0;
-                while d > std::f32::consts::PI {
-                    d -= std::f32::consts::TAU;
-                }
-                while d < -std::f32::consts::PI {
-                    d += std::f32::consts::TAU;
-                }
-                ahead += d * w;
+        let Some(v0) = vel(t).filter(|v| v.length() > 8.0) else { return 0.0 };
+        let (h0, mut sum, mut n) = (heading(v0), 0.0, 0.0);
+        for (dt, w) in [(0.7, 0.25), (1.0, 0.5), (1.3, 0.25)] {
+            if let Some(v) = vel(t + dt).filter(|v| v.length() > 5.0) {
+                sum += (heading(v) - h0 + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) * w - std::f32::consts::PI * w;
                 n += w;
             }
         }
-        if n > 0.0 {
-            let yaw = (0.6 * ahead / n * look).clamp(-0.44, 0.44);
-            rot = Quat::from_rotation_y(yaw) * rot;
-            pos += Vec3::new(yaw.sin() * 0.06, 0.0, -(1.0 - yaw.cos()) * 0.06);
+        if n > 0.0 { sum / n } else { 0.0 }
+    };
+    if look > 0.0 {
+        const MOST: f32 = 0.30; // (a hairpin: he can't turn it much further in a helmet with the neck brace)
+        let yaw = MOST * (0.36 * coming(t) / MOST).tanh() * look;
+        rot = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(-0.45 * yaw) * rot;
+        // (the helmet turns about the neck by itself, a camera sits where the eyes are)
+        let arm = if alive.is_some() { 0.012 } else { 0.11 };
+        pos += Vec3::new(yaw.sin() * arm, 0.0, -(1.0 - yaw.cos()) * arm);
+    }
+    if let Some(who) = alive {
+        let rnd = |k: f32| ((k * 12.9898 + who as f32 * 78.233).sin() * 43758.547).rem_euclid(1.0);
+        let slow = |k: f32| -> f32 {
+            (0..3).map(|i| {
+                let i = i as f32;
+                (t * std::f32::consts::TAU / (4.5 + 7.0 * i + 4.0 * rnd(k + i)) + 6.3 * rnd(k + 9.0 + i)).sin() * (0.35 + 0.25 * i)
+            }).sum()
+        };
+        let quick = |k: f32| (t * (5.1 + 1.7 * rnd(k)) + 6.3 * rnd(k + 1.0)).sin() * (0.6 + 0.4 * (t * 0.9 + 6.3 * rnd(k + 2.0)).sin());
+        // down, to the left, over
+        let mut turn = Vec3::new(slow(1.0) * 0.017 + quick(5.0) * 0.007, slow(21.0) * 0.017 + quick(25.0) * 0.006, slow(41.0) * 0.022 + quick(45.0) * 0.009);
+        // a look at the display or into a mirror on the straights, every half a minute or so
+        let k = (t / 24.0 + rnd(3.0)).floor();
+        let at = (k - rnd(3.0) + 0.15 + 0.6 * rnd(k + 60.0)) * 24.0;
+        let long = 0.45 + 0.5 * rnd(k + 70.0);
+        let x = (t - at) / 0.26;
+        let y = (at + long - t) / 0.30;
+        if x > 0.0 && y > 0.0 && coming(at + 0.2).abs() < 0.10 {
+            let ease = |v: f32| { let v = v.clamp(0.0, 1.0); v * v * (3.0 - 2.0 * v) };
+            let w = ease(x) * ease(y);
+            turn += match (rnd(k + 80.0) * 5.0) as u32 {
+                0 | 1 => Vec3::new(0.19, 0.03, 0.0),
+                2 | 3 => Vec3::new(0.02, 0.27, 0.03),
+                _ => Vec3::new(0.02, -0.25, -0.03),
+            } * w;
         }
+        rot = Quat::from_euler(EulerRot::YXZ, turn.y, turn.x, turn.z) * rot;
     }
     (pos, rot)
 }
@@ -1079,5 +1109,21 @@ pub fn shake_report(path: &std::path::Path, location: &str) {
         }
         let rms = |s: (f32, u32)| (s.0 / s.1.max(1) as f32).sqrt();
         println!("car {id}: on kerbs {:.0}% of the time, shake {:.3} deg on, {:.3} deg off; car hits {:.3} deg, most {most:.2}", 100.0 * on.1 as f32 / (on.1 + off.1).max(1) as f32, rms(on), rms(off), rms((hits, on.1 + off.1)));
+    }
+}
+
+/// `--head-report REPLAY CAR T0 T1`: how a driver's head moves, 20 times a second (s, km/h, degrees), to hold against a recorded one.
+pub fn head_report(a: &[String]) {
+    let r = vcr::Replay::open(std::path::Path::new(&a[0])).expect("replay");
+    let (id, t0, t1): (u8, f32, f32) = (a[1].parse().unwrap(), a[2].parse().unwrap(), a[3].parse().unwrap());
+    for i in 0..((t1 - t0) * 20.0) as i32 {
+        let t = t0 + i as f32 / 20.0;
+        let v = match (r.cars.get(&id).and_then(|c| c.state_at(t - 0.05)), r.cars.get(&id).and_then(|c| c.state_at(t + 0.05))) {
+            (Some(a), Some(b)) => (to_bevy(b.pos) - to_bevy(a.pos)) / 0.1,
+            _ => continue,
+        };
+        let (p, q) = head_pose(&r, id, t, 1.0, crate::head::LOOK, Some(id));
+        let (y, x, z) = q.to_euler(EulerRot::YXZ);
+        println!("{t:.2} {:.1} {:.4} {:.2} {:.2} {:.2} {:.1} {:.1} {:.1}", v.length() * 3.6, v.x.atan2(v.z), y.to_degrees(), x.to_degrees(), z.to_degrees(), p.x * 1e3, p.y * 1e3, p.z * 1e3);
     }
 }

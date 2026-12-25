@@ -958,7 +958,7 @@ pub fn export_and_render(
                 times
                     .iter()
                     .map(|&t| {
-                        let (o, q) = crate::cams::head_pose(input.replay, *id, t, 1.0, crate::head::LOOK);
+                        let (o, q) = crate::cams::head_pose(input.replay, *id, t, 1.0, crate::head::LOOK, Some(*id));
                         [o.x, o.y, o.z, q.x, q.y, q.z, q.w]
                     })
                     .collect()

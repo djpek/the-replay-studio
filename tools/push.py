@@ -57,10 +57,10 @@ def plan(st, hall, kinds, proto):
     if q0 - p1 < 11.5:
         return None
     # ---- the ones who don't sit wait beside the door, not in its way
-    sits = [q for q in st.spots if q[3]]
+    sits = [q for q in st.spots if q[3]][1:]                     # (not on the chair by the door: the bonnet's put down there)
     ang = math.atan2(I[1, 0], I[0, 0])
     more = []
-    for j in range(22):
+    for j in range(24):
         px, py = (1 if j % 2 else -1) * (3.0 + .56 * (j // 2)), -.55 - .42 * (j // 2 % 2)
         q = I @ np.array([px, py, 0, 1.0])
         more.append((q[0], q[1], ang + (0.0 if j % 3 else .5), False))
@@ -122,6 +122,7 @@ def plan(st, hall, kinds, proto):
         trk = lambda q, f0, f1: [(float(k), *map(float, here((*q, 0))[int(np.clip(np.searchsorted(t, k), 0, len(t) - 1)), :2])) for k in np.arange(f0, f1 + .01, .2)]
         turn = lambda q, f0, f1: [(float(k), q + float(a[int(np.clip(np.searchsorted(t, k), 0, len(t) - 1))])) for k in np.arange(f0, f1 + .01, .2)]
         half = st.half
+        wide = 1.0 if float(hall.get("right", 2.4)) >= float(hall.get("left", 2.4)) else -1.0      # (the side with the chairs)
         sw = float(np.sign((I[:3, :3] @ [1.0, 0, 0])[1]) or 1.0)
 
         def man(path, face, spans, down, lean, wide=.0, knee=0.0, eyes=None, dolly=None, stays=False):
@@ -187,8 +188,10 @@ def plan(st, hall, kinds, proto):
             dn = [(d0 - .5, 0), (d0, .46), (d0 + 1.05, .44), (d0 + 1.6, 0)]
             if end == "F":
                 aside = gar((1 if (B @ np.array([*foot, 0, 1]))[0] > -99 else 1) * m * 2.2, -1.0)
-                path += [(p1 + 1.2, *gar(m * 2.35, -.75)), (q0 - 1.6, *gar(m * 2.35, -.75))] + trk(foot, q0 - .1, q1)
-                face += [(p1 + 1.2, math.pi + a1 - m * .4), (q0 - 1.0, a1 + m * .55 if True else 0)]
+                px, py = m * (3.0 + .56 * 3), -.97                       # outside: the others need the way to its nose
+                path += [(p1 + 1.0, *gar(m * 1.62, -.35)), (p1 + 2.3, *gar(px, py)), (q0 - 2.9, *gar(px, py)), (q0 - 1.5, *gar(m * 1.62, -.30))]
+                path += trk(foot, q0 - .1, q1)
+                face += [(p1 + 2.2, a1 + math.pi - m * .4), (q0 - 2.9, a1 + math.pi - m * .4), (q0 - 1.0, a1 + m * .55)]
                 back_f = m * .55
                 face += turn(back_f, q0 + .2, q1)
                 carry.append(("L" if m > 0 else "R", q0 + .1, q1 - .2, V((m * hx, wy, hz + .015)), np.tile([0, 0, -1.0], (len(t), 1)), dirn((-m * .5, -.8, 0)), .15))
@@ -196,7 +199,8 @@ def plan(st, hall, kinds, proto):
             else:                                                    # they stay in the garage, then push at its tail
                 fy = skin(m * .46, False, .70)
                 tail = (m * .50, fy + .62)
-                path += [(p1 + 1.0, *gar(m * 1.95, back - 1.6)), (q0 - 2.2, *gar(m * 1.95, back - 1.6)), (q0 - 1.0, *gar(m * 1.6, back + .5)), (q0 - .3, *trk(tail, q0, q0)[0][1:])] + trk(tail, q0, q1 + .05)
+                own = gar(2.62 * m, back - .10) if m * wide > 0 else gar(2.02 * m, back + .52)      # behind the last chair; behind the cabinets
+                path += [(p1 + 1.5, *own), (q0 - 2.2, *own), (q0 - 1.0, *gar(m * 1.6, back + .5)), (q0 - .3, *trk(tail, q0, q0)[0][1:])] + trk(tail, q0, q1 + .05)
                 face += [(p1 + 1.0, a1 + yaw), (q0 - 1.4, a1 + yaw), (q0 - .4, a1)] + turn(0.0, q0, q1)
                 for h_, d in (("L", -1.0), ("R", 1.0)):
                     carry.append((h_, q0 - .15, q1 - .1, V((m * .50 - d * .17, fy + .015, .74)), dirn((0, -1.0, 0)), dirn((0, -.15, 1.0)), .15))
@@ -222,6 +226,16 @@ def plan(st, hall, kinds, proto):
     room = (float(hall.get("left", 2.4)), float(hall.get("right", 2.4)))
     s2.g = 1.0 if room[1] >= room[0] else -1.0
     s2.inside = dict(wall=wall - cy, door=-cy, mid=0.0)
+    # a place outside for each of those who do the front: beside the door, on his side
+    J2 = np.linalg.inv(np.block([[_rz(np.array([a1]))[0], np.array([*way(np.array([p1 + .01]))[0][0], dz])[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]]))
+    free = [tuple((J2 @ np.array([q[0], q[1], 0, 1.0]))[:2]) for q in more[8:len(more) - 6]]
+    taken = {}
+
+    def park(s):
+        L_ = [q for q in free if q[0] * s > 0]
+        k = taken[s] = taken.get(s, -1) + 1
+        return tuple(float(v) for v in L_[k % len(L_)])
+    s2.park, s2.parked, s2.chain, s2.wing_next = park, taken, {}, 0 if "wing" not in kinds else 1 if st.wing_gone else 2
     st.trip = dict(p0=p0, p1=p1, q0=q0, q1=q1)
     print(f"garage: car {st.key} is pushed in {p0 - st.T0:.0f}-{p1 - st.T0:.0f} s after it stopped, its tail {back:.1f} m deep, and out again at {q0 - st.T0:.0f}-{q1 - st.T0:.0f} s", flush=True)
     return s2, p1, q0 - 1.3, crew

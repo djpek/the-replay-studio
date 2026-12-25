@@ -9,7 +9,7 @@ import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 import types
-import bodywork, crash, crowd_real, dress, jack, push, tyre_look
+import bodywork, crash, crowd_real, dress, jack, push, space, tyre_look
 import performer as pf
 
 RATE = 30.0
@@ -407,6 +407,8 @@ class Stop:
         self.spots, self.gate, self.k = [], None, 0
         self.discs = []                                          # wheels that lie on the ground: (x, y, from, to)
         self.trip = None                                         # it's pushed into the garage meanwhile (push.py)
+        self.log = dict(tracks=[], off=None, i=0)                # where everybody goes, and how far out of each other's way (space.py)
+        self.cuts = {}                                           # what was cut off the car
         self.mend, self.den, self.wing_gone = [], None, False      # what else is changed (bodywork.py), where the old one goes, no rear wing on
         self.tyres_at = self.ups[-1][0]                          # when the wheels are done
 
@@ -457,8 +459,15 @@ class Stop:
             self.drop = home - 1.25
             seats = ((-1e6, go), (end + 3.0, 1e7)) if sits else ()
         path = around(path, self.discs, held)
+        if DRY[0]:
+            self.log["tracks"].append(dict(path=path, held=held, J=self.J))
+        elif self.log["off"]:
+            i, self.log["i"] = self.log["i"], self.log["i"] + 1
+            path = space.moved(path, self.log["off"][i]) if i < len(self.log["off"]) else path
         p = pf.Performer(self.t, path, face, seed=self.seed, seats=seats, held=held)
         p.hold = pf.ease(self.t, self.pick, self.pick + .7) * (1 - pf.ease(self.t, self.drop, self.drop + .6))
+        if DRY[0]:
+            return p, None
         rig, body = crowd_real.actor("Construction_Male_03", False, self.coll)
         body.data = suit("Construction_Male_03", self.colour, self.second, self.key)
         if dress.there():
@@ -737,6 +746,8 @@ class Stop:
 
     def wheel_copy(self, c, X, A, i0, name, a, b):
         """a copy of the wheel that goes through the places X with its outer face towards A; it's on the hub at step i0. Seen from a to b (s)."""
+        if DRY[0]:
+            return
         Rm = rolls(A, i0)
         e = bpy.data.objects.new(f"lmu_wheel_{name}_{c['tag']}", None)
         self.coll.objects.link(e)
@@ -1007,10 +1018,12 @@ class Stop:
             for o in c["src"]:
                 shown(o, (1 + (a - self.t0) * self.fps, 1 + (b - self.t0) * self.fps), self.n, inside=False)
             q = lambda x: 1 + (x - self.t0) * self.fps
-            tyre_look.changed(c["src"], q(b), q(self.Tgo + 1.0), 6.0 * self.fps)
+            if not DRY[0]:
+                tyre_look.changed(c["src"], q(b), q(self.Tgo + 1.0), 6.0 * self.fps)
 
 
 BOOM = 2.95
+DRY = [False]           # only to see where everybody goes: nothing is built or keyed
 
 
 def paint(objs):
@@ -1085,6 +1098,8 @@ def hidden(o, n):
 def shown(o, span, n, inside=True):
     """visible inside (or outside) the frames of span, and never when it was out of sight anyway"""
     f = np.arange(1, n + 1)
+    if DRY[0]:
+        return
     v = (f >= round(max(-1e8, span[0]))) & (f < round(min(1e8, span[1])))
     h = ~(v if inside else ~v) | hidden(o, n)
     k = np.flatnonzero(np.r_[True, h[1:] != h[:-1]])
@@ -1181,8 +1196,12 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
                     s_ = -float(np.sign(np.mean([q[0] for q in hall["spots"][:5]])) or 1.0)       # away from the chairs
                     I = np.linalg.inv(J) @ hall["M"]
                     st.den = (s_, I, float(np.sign((I[:3, :3] @ np.array([s_, 0, 0]))[1])))
-                    for j in range(5 * len(st.mend) + 2):        # and where some more wait
-                        v = I @ np.array([-s_ * (.30 + .52 * (j % 4) + .2 * (j // 4 % 2)), 1.45 + .30 * (j % 2) + .75 * (j // 4), 0, 1.0])
+                    for i_, (x, y_, w, sits) in enumerate(hall["spots"]):          # (the way past the chairs stays free)
+                        if not sits and x * -s_ > .3:
+                            v = I @ np.array([-s_ * .30, y_, 0, 1.0])
+                            st.spots[i_] = (v[0], v[1], *st.spots[i_][2:])
+                    for j in range(5 * len(st.mend) + 2):        # and where some more wait: in the middle, two by two
+                        v = I @ np.array([-s_ * (.02 + .66 * (j % 2)), 1.55 + .22 * (j % 2) + .66 * (j // 2), 0, 1.0])
                         st.spots.append((v[0], v[1], math.pi * .98 + math.atan2(I[1, 0], I[0, 0]), False))
             trip = push.plan(st, hall, st.mend, proto) if own.trip else None
             if trip:                                             # nobody stands about where the car goes
@@ -1191,24 +1210,44 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
                         body.hide_render = body.hide_viewport = True
             st.booms()
             st.jacks()
-            if four:                                             # (they have the chairs: they wait longest)
-                for end in "FR":
-                    st.pair(end, W)
-            if trip:
-                trip[3]()
-            if st.lifts:
-                st.lance()
-            st.fuel()
-            st.screen()
-            done_ = None
-            for j, kind in enumerate(sorted(st.mend, key=lambda q: q == "wing") if trip else st.mend):
+            def crew():
+                if four:                                             # (they have the chairs: they wait longest)
+                    for end in "FR":
+                        st.pair(end, W)
                 if trip:
-                    trip[0].seed = st.seed + 40 + 10 * j
-                    late = kind == "tail" and "wing" in st.mend  # (the wing goes on when the tail's there)
-                    z_ = bodywork.change(trip[0], kind, proto, trip[1] if kind != "wing" or done_ is None else done_ + .2, trip[2] - (7.5 if late else 0), .5 * (kind == "nose"), False)
-                    done_ = z_ if kind == "tail" else done_
-                    continue
-                bodywork.change(st, kind, proto, own.ups[0][0] + .40, (st.tyres_at - 2.1) if four else stop[1] - 1.4, 4.5 * j, len(st.mend) > 1)
+                    trip[3]()
+                if st.lifts:
+                    st.lance()
+                st.fuel()
+                st.screen()
+                done_ = None
+                for j, kind in enumerate(sorted(st.mend, key=lambda q: q == "wing") if trip else st.mend):
+                    if trip:
+                        trip[0].seed = st.seed + 40 + 10 * j
+                        late = kind == "tail" and "wing" in st.mend  # (the wing goes on when the tail's there)
+                        z_ = bodywork.change(trip[0], kind, proto, trip[1] if kind != "wing" or done_ is None else done_ + .5, trip[2] - (7.5 if late else 0), .5 * (kind == "nose"), False)
+                        done_ = z_ if kind == "tail" else done_
+                        continue
+                    bodywork.change(st, kind, proto, own.ups[0][0] + .40, (st.tyres_at - 2.1) if four else stop[1] - 1.4, 4.5 * j, len(st.mend) > 1)
+            was = st.seed, st.k
+            old_ = set(bpy.data.objects)
+            DRY[0], pf.DRY[0], ANIMATE[0] = True, True, lambda *a, **k: None
+            try:
+                crew()
+            finally:
+                DRY[0], pf.DRY[0], ANIMATE[0] = False, False, animate
+            kept = {o.name for c_ in st.cuts.values() for o in c_["keep"]}
+            for o in [o for o in bpy.data.objects if o not in old_ and o.name not in kept]:
+                bpy.data.objects.remove(o)
+            st.log["off"] = space.part(st.log["tracks"], max(stop[0] - 14, st.t[0]), min(stop[1] + 8, st.t[-1]),
+                                       (J, half, ends[0], ends[1], stop[0], stop[1]) if not trip else None) if os.environ.get("LMU_SPACE", "1") != "0" else None
+            st.seed, st.k = was
+            st.discs, st.log["i"] = [], 0
+            if trip:
+                trip[0].k, trip[0].discs = was[1], []
+                trip[0].parked.clear()
+                trip[0].chain.clear()
+            crew()
             put = True
             done += 1
             print(f"pit stop: car {car.get('id')} {stop[1] - stop[0]:.0f} s, " + ("fuel and tyres" if four else "fuel only") + f", garage on its {'left' if g > 0 else 'right'}", flush=True)

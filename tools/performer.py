@@ -207,6 +207,9 @@ def track(t, keys):
     return out[:, 0] if out.shape[1] == 1 else out
 
 
+DRY = [False]           # only his way is wanted
+
+
 class Performer:
     """One person over the times t (s). path: [(time, x, y)] where they stand and walk; face: [(time, yaw)] for when they stand."""
 
@@ -624,6 +627,8 @@ class Performer:
     def reach(self, s, X, w, point=None, elbow=(0, .55, -.8), palm=None, grip=None, shut=None):
         """hand s ('L', 'R') to the places X (job's axes) by the share w. point: which way the fingers go (job's axes). palm: which way
         the palm looks, X is then what it lies against. grip: how far the fingers close round it (0 flat .. 1 a fist), shut: when (0..1)"""
+        if DRY[0]:
+            return
         S = self.S
         end = None
         if palm is not None:
@@ -670,6 +675,8 @@ class Performer:
 
     def work(self, down, lean, w, hands, **k):
         """goes down (or not) and takes hold: hands: [dict(s=.., X=.., w=.., palm=.., point=.., grip=.., shut=..)], see reach"""
+        if DRY[0]:
+            return
         L = [(h["s"], h["X"] if h.get("palm") is None else self.wrist(h["s"], h["X"], h["palm"], h.get("point"))[0], h["w"]) for h in hands]
         self.crouch(down, lean, w, hands=L, **k)
         for h in hands:
@@ -677,6 +684,8 @@ class Performer:
 
     def look(self, X, w=1.0, most=1.1, glance=.12):
         """the head turns to the places X: the eyes do a third of it. glance: how often a second he quickly looks somewhere else"""
+        if DRY[0]:
+            return
         S, t = self.S, self.t
         K = len(t)
         h = S.i["Head"]
@@ -718,6 +727,8 @@ class Performer:
     # ------------------------------------------------------------ onto a skeleton
     def key(self, rig, frames, world):
         """world: 4x4, the job's axes in the world. frames: frame number of every time."""
+        if DRY[0]:
+            return
         S = self.S
         self.fk()
         for s in "LR":                                           # (a hand turns over, it doesn't jump)

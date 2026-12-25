@@ -149,6 +149,9 @@ fn main() {
     if argv.get(1).is_some_and(|a| a == "--estimate") {
         return estimate::report(argv.get(2).map_or("", |s| s.as_str()));
     }
+    if argv.get(1).is_some_and(|a| a == "--head-report") {
+        return cams::head_report(&argv[2..]);
+    }
     if argv.get(1).is_some_and(|a| a == "--shake-report") {
         return cams::shake_report(std::path::Path::new(&argv[2]), &argv[3]);
     }

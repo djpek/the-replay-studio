@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use crate::anim::Rig;
 
 /// how far the visible head turns into corners, vs the camera's look setting
-pub const LOOK: f32 = 0.8;
+pub const LOOK: f32 = 1.0;
 
 struct Helmet {
     rest: Transform,
@@ -79,7 +79,7 @@ pub fn animate_heads(
             continue;
         }
         let car_inv = car_gt.affine().inverse();
-        let (off, rot) = crate::cams::head_pose(&l.replay, cv.0, playback.t, 1.0, LOOK);
+        let (off, rot) = crate::cams::head_pose(&l.replay, cv.0, playback.t, 1.0, LOOK, Some(cv.0));
         let m_car = Affine3A::from_translation(off) * head_about(rot, Vec3::ZERO);
         for &h in &rig.helmet {
             let Ok(tf) = tfs.get(h) else { continue };
