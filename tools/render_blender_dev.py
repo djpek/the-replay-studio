@@ -7986,6 +7986,21 @@ def crashes(shot, track_objs, cl, cam_ob=None):
         print(f"crash: dust of {len(crash.HITS)} hits", flush=True)
 
 
+def pit_stops(shot, track_objs, cl):
+    """Cars that stand in their pit box: the crew comes out (pitcrew.py), at the times the replay gives."""
+    kids = child_map()
+    cars = [(r, descendants(r, kids), c) for r, c in CAR_ROOTS if (c.get("health") or {}).get("stops")]
+    if not cars:
+        return
+    import crash, pitcrew
+    if not _ROAD_PARTS:
+        set_road_parts(track_objs)
+    n_ = shot["frame_count"]
+    cam = np.array([tuple(v) for v in cl], float)
+    pitcrew.run(cars, shot, [crash.path_of(r, n_) for r, _o, _c in cars], lambda x, y, z: road_z(Vector((x, y, z)), z, True), animate, cam,
+                pitcrew.lanes(shot), pitcrew.towers(track_objs))
+
+
 MARSHALS = [None]
 
 
@@ -8572,6 +8587,12 @@ def build(shot):
             import traceback
             traceback.print_exc()
             print(f"crash physics failed: {e}", flush=True)
+        try:
+            pit_stops(shot, track_objs, cl)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            print(f"pit crew failed: {e}", flush=True)
         try:
             put_marshals(shot, track_objs)
         except Exception as e:  # noqa: BLE001

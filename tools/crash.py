@@ -338,6 +338,160 @@ def tear(S, hits, rng):
     return out
 
 
+def panel_boxes(W, lo, hi):
+    """Where a car's panels are, from where its wheels sit: name -> (lowest corner, highest corner, how far its mounts let it be
+    pushed before it goes, which way its skin looks or None). Car axes: x across, -y forwards, z up."""
+    fr = [w for w in W.values() if w[1][1] < 0]
+    re_ = [w for w in W.values() if w[1][1] >= 0]
+    if not fr or not re_:
+        return {}
+    yf, yr = np.mean([w[1][1] for w in fr]), np.mean([w[1][1] for w in re_])
+    R = np.mean([w[2] for w in W.values()])
+    hub = np.mean([w[1][2] for w in W.values()])
+    big = 9.0
+    x = hi[0]
+    out = {
+        "front bumper": ((-big, -big, -big), (big, yf - 1.12 * R, hub + .30), .15, None),
+        "rear bumper": ((-big, yr + 1.12 * R, -big), (big, big, hub + .42), .15, None),
+        "bonnet": ((-.62 * x, yf - 1.02 * R, hub + .12), (.62 * x, yf + 1.35 * R, hub + .75), .20, "up"),
+        "boot lid": ((-.62 * x, yr + .25 * R, hub + .42), (.62 * x, big, hub + .95), .22, "up")}
+    for nm, s_ in (("left", 1), ("right", -1)):
+        a = lambda u, v: (min(s_ * u, s_ * v), max(s_ * u, s_ * v))
+        (x0, x1), (x2, x3) = a(.62 * x, big), a(.70 * x, big)
+        out[nm + " front wing"] = ((x0, yf - 1.10 * R, hub + .06), (x1, yf + 1.10 * R, hub + .75), .17, None)
+        out[nm + " door"] = ((x2, yf + 1.35 * R, hub - .12), (x3, yf + 1.35 * R + 1.05, hub + .36), .20, None)
+        out[nm + " sill"] = ((x2, yf + 1.20 * R, -big), (x3, yr - 1.20 * R, hub - .12), .16, None)
+    return out
+
+
+def panels(S, body, D, W, lo, hi, n, rng, most=5):
+    """Whole panels whose mounts gave way: cut out along straight lines. [(name, frame, [(object, cover, piece, matrix)])]"""
+    import bmesh
+    out = []
+    X = body.X0
+    for name, (a, b, give_, way) in panel_boxes(W, lo, hi).items():
+        a, b = np.array(a), np.array(b)
+        on = ((X > a - .05) & (X < b + .05)).all(1) & ~body.core
+        if on.sum() < 6:
+            continue
+        push = np.linalg.norm(D[:, on], axis=2)
+        far = np.sort(push, axis=1)[:, -max(4, on.sum() // 3):].mean(1)       # (the third of it that was hit hardest)
+        lim = give_ * rng.uniform(.85, 1.25)
+        if far.max() < lim or len(out) >= most:
+            continue
+        f = int(np.argmax(far > lim))
+        got = []
+        for o, p, m in S:
+            if re.search(r"glass|window|light|lamp|led|cage|chassis|engine|susp|floor|aerial|wiper|rwing|_wing|plate|cable|tow", o.name, re.I) or len(o.data.polygons) < 12:
+                continue
+            inside = ((p > a) & (p < b)).all(1)
+            if inside.sum() < 4:
+                continue
+            me = o.data
+            if me.users > 1:
+                me = o.data = me.copy()
+            nr = np.empty(len(me.loops) * 3, np.float32)
+            me.corner_normals.foreach_get("vector", nr)
+            at = me.attributes.new("lmu_cn", "FLOAT_VECTOR", "CORNER")
+            at.data.foreach_set("vector", nr)
+            bm = bmesh.new()
+            bm.from_mesh(me)
+            inv = np.linalg.inv(m)
+            N_ = m[:3, :3].T                                      # (a plane's normal, from the car's axes to the mesh's)
+            for ax in range(3):
+                for lim_, sg in ((a[ax], 1.0), (b[ax], -1.0)):
+                    if abs(lim_) > 8:
+                        continue
+                    q = np.zeros(3)
+                    q[ax] = lim_
+                    k = np.zeros(3)
+                    k[ax] = sg
+                    e = np.eye(3)[ax]
+                    # only faces that reach the box are cut
+                    geom = []
+                    for fc in bm.faces:
+                        c = np.array([m[:3, :3] @ np.array(v.co) + m[:3, 3] for v in fc.verts])
+                        if (c.max(0) > a).all() and (c.min(0) < b).all() and c[:, ax].min() < lim_ < c[:, ax].max():
+                            geom.append(fc)
+                    if geom:
+                        g = set(geom)
+                        for fc in geom:
+                            g.update(fc.edges)
+                            g.update(fc.verts)
+                        bmesh.ops.bisect_plane(bm, geom=list(g), dist=1e-5, plane_co=Vector((inv @ np.r_[q, 1])[:3]), plane_no=Vector(N_ @ k).normalized())
+            sel = []
+            bm.faces.ensure_lookup_table()
+            for i, fc in enumerate(bm.faces):
+                c = m[:3, :3] @ np.array(fc.calc_center_median()) + m[:3, 3]
+                if (c > a).all() and (c < b).all():
+                    if way == "up":
+                        w_ = np.linalg.inv(m[:3, :3]).T @ np.array(fc.normal)
+                        if w_[2] < .45 * np.linalg.norm(w_):
+                            continue
+                    sel.append(i)
+            bm.to_mesh(me)
+            bm.free()
+            at = me.attributes.get("lmu_cn")
+            nr = np.empty(len(me.loops) * 3, np.float32)
+            at.data.foreach_get("vector", nr)
+            me.attributes.remove(at)
+            nr = nr.reshape(-1, 3)
+            nr /= np.maximum(np.linalg.norm(nr, axis=1, keepdims=True), 1e-6)
+            me.normals_split_custom_set(nr.tolist())
+            if len(sel) < 4:
+                continue
+            sel = np.array(sel)
+            piece = _part(o, sel, f"lmu_panel_{name.replace(' ', '_')}")
+            cover = _part(o, sel, f"lmu_cover_{name.replace(' ', '_')}")
+            rest = np.ones(len(me.polygons), bool)
+            rest[sel] = False
+            _keep(o, np.flatnonzero(rest))
+            got.append((o, cover, piece, m))
+        if got and sum(len(g[2].data.polygons) for g in got) > 30:
+            out.append((name, f, got))
+            S = [(o, _car_points(o, m), m) for o, _p, m in S]
+    return out
+
+
+def _car_points(o, m):
+    v = np.empty(len(o.data.vertices) * 3, np.float32)
+    o.data.vertices.foreach_get("co", v)
+    return v.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+
+
+def fly_panels(B, P_, body, D, ci, P, Q, dl, good, vel, n, fps, rng):
+    """hangs each panel on a thing of its own, bent as it was when its mounts went"""
+    for name, f, got in P_:
+        f = int(np.clip(f, 1, n - 3))
+        pts, parts = [], []
+        for o, cover, pc, m in got:
+            _hide(cover, f, True)
+            c = _car_points(pc, m)
+            c = c + soft.spread(body, D[f], c)
+            pts.append(c)
+            parts.append((pc, c))
+        A = np.concatenate(pts)
+        mid = (A.min(0) + A.max(0)) / 2
+        half = np.maximum(np.ptp(A, axis=0) / 2, .02) * [.96, .96, .9]
+        e = bpy.data.objects.new(f"lmu_off_{name.replace(' ', '_')}", None)
+        bpy.context.scene.collection.objects.link(e)
+        for pc, c in parts:
+            pc.data.vertices.foreach_set("co", (c - mid).astype(np.float32).ravel())
+            pc.data.update()
+            pc.parent = e
+            pc.matrix_parent_inverse = Matrix.Identity(4)
+            pc.matrix_basis = Matrix.Identity(4)
+            pc.modifiers.clear()
+            thick(pc, 3)
+            _hide(pc, f, False)
+        h = min(good, key=lambda h: abs(h["f"] - f))
+        B["ride"][len(B["ob"])] = (ci, mid, np.array([1.0, 0, 0, 0]), False)
+        area = float(np.sort(half)[1:].prod() * 4)
+        add(B, e, P[f] + dl[f] + qrot(Q[f], mid), Q[f].copy(), half, .6 * area * .5 / max(1.5, 4.5 * area), f, h, vel, P, Q, mid, rng, .8)
+        B["w"][-1] = B["w"][-1] * .35
+        B["v"][-1][2] *= .42                                      # (big and light: they flap down beside the car, they don't soar)
+
+
 def _cut_with_keys(o, keep):
     """as _keep, for a mesh with shape keys (bmesh carries those along)"""
     _keep(o, np.flatnonzero(keep))
@@ -1345,8 +1499,10 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
         far = min((float(np.linalg.norm(P[min(n - 1, h["f"])] - cam[min(len(cam) - 1, h["f"])])) for h in good), default=0) if cam is not None else 0
         i = np.arange(n)
         body, D, back = soft_hits(S, good, P, Q, paths, n, fps, ground, walls)
+        off_ = panels(S, body, D, wheels(root, objs, n), lo, hi, n, rng) if far < near else []
+        S = skin(root, objs)
         torn = tear(S, good, rng) if far < near else []
-        S = skin(root, objs + [t[1] for t in torn])
+        S = skin(root, objs + [t[1] for t in torn] + [g[1] for p_ in off_ for g in p_[2]])
         n_bend += bend_soft(S, body, D, good, n, animate)
         # the replay's car is stiff and stops at the wall: let the crushed nose reach it
         inside = cam is not None and min(np.linalg.norm(P[min(n - 1, k)] - cam[min(len(cam) - 1, k)]) for k in range(0, n, max(1, n // 50))) < 3
@@ -1381,6 +1537,9 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
         # pieces
         scene = bpy.context.scene
         vel = np.gradient(P, axis=0) * fps
+        fly_panels(B, off_, body, D, ci, P, Q, dl, good, vel, n, fps, rng)
+        if off_:
+            print(f"crash: car {car.get('id')} loses " + ", ".join(f"{p_[0]} (frame {p_[1] + 1})" for p_ in off_), flush=True)
         for o, cover, hi_, pieces, m in torn:
             f = min(n - 3, good[hi_]["f"] + int(round(.035 * fps)))     # it holds for a moment
             cover.hide_render = cover.hide_viewport = False

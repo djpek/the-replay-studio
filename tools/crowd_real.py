@@ -205,7 +205,7 @@ def walkers(P, H, road, ground, fps, frames, coll, most=70):
         T = np.linspace(-secs * .5, secs * .5, max(2, int(secs * 2) + 2)) if secs > .3 else np.zeros(2)
         Q = P[i, :2] + ax * (v * T)[:, None]
         z = ground(np.c_[Q, np.full(len(Q), P[i, 2] + .5)])
-        if not np.isfinite(z).all() or np.abs(np.diff(z)).max(initial=0) > .22 or np.abs(z - P[i, 2]).max() > .8:
+        if not np.isfinite(z).all() or np.abs(np.diff(z)).max(initial=0) > .24 or np.abs(z - P[i, 2]).max() > 3.0:
             continue
         rig, body = actor(nm, True, coll)
         play(rig, [(c, secs + 3)], fps, -rng.uniform(0, 1))
@@ -360,13 +360,23 @@ def marshals(track_objs, car_at, view, fps, frames, hits, ground=None):
     mats = _suit("Construction_Male_03", (.80, .16, .02), "marshal")
     for o in list(track_objs):
         try:
-            if o.type != "MESH" or not re.search(r"(corner|flag)worker|marshal_", o.name, re.I) or o.hide_render:
+            if o.type != "MESH" or not re.search(r"(corner|flag|safety|starter)worker|marshal_(?!booth|post|light)", o.name, re.I) or o.hide_render:
                 continue
         except ReferenceError:
             continue
         b = np.array([tuple(o.matrix_world @ Vector(c)) for c in o.bound_box])
         s = b.max(0) - b.min(0)
-        if not 1.2 < s[2] < 3.2 or max(s[:2]) > 2.6:
+        if not 1.2 < s[2] < 6 or max(s[:2]) > 2.6 or not len(o.data.vertices):
+            continue
+        b = np.empty(len(o.data.vertices) * 3, np.float32)       # (some have spare flags lying two metres under the ground)
+        o.data.vertices.foreach_get("co", b)
+        M = np.array(o.matrix_world)
+        b = b.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+        z = np.sort(b[:, 2])
+        k = int(np.diff(z).argmax())
+        if z[k + 1] - z[k] > .8 and k < len(z) / 2:
+            b = b[b[:, 2] > z[k] + .01]
+        if not 1.2 < np.ptp(b[:, 2]) < 3.2:
             continue
         mid = (b.min(0) + b.max(0)) / 2
         if view(mid[None])[0] > 260:
