@@ -507,7 +507,32 @@ def _tidy(out, root):
 
 def bonnet(root, objs, y0, high):
     """The lid over the front of a GT3, from y0 to the windscreen: ([(what it was part of, the piece)], its middle, half its width,
-    how high it is at some y, where the windscreen starts), or None."""
+    how high it is at some y, where the windscreen starts), or None. It's cut out of the car as it was made: a dent bends its edges, too."""
+    back = []
+
+    def put(me, co):
+        me.vertices.foreach_set("co", np.asarray(co, np.float32).ravel())
+        me.update()
+    for o in objs:
+        new = _attr(o.data, "lmu_new") if o.type == "MESH" else None
+        if new is None or not len(new) or np.abs(new - _co(o.data)).max() < 1e-4:
+            continue
+        if o.data.users > 1:
+            o.data = o.data.copy()
+        _attr(o.data, "lmu_was", _co(o.data))
+        put(o.data, new)
+        back.append(o)
+    got = _bonnet(root, objs, y0, high)
+    for o in back + ([q for _o, q in got[0]] if got else []):
+        was = _attr(o.data, "lmu_was")
+        if was is not None:
+            _attr(o.data, "lmu_new", _co(o.data))
+            put(o.data, was)
+            o.data.attributes.remove(o.data.attributes["lmu_was"])
+    return got
+
+
+def _bonnet(root, objs, y0, high):
     glass = []
     for o, p, _m in crash.skin(root, objs):
         if any(x and re.search(r"windshield|windscreen|glass|window", x.name, re.I) for x in o.data.materials):
@@ -542,14 +567,20 @@ def bonnet(root, objs, y0, high):
             lo = np.minimum.reduceat(p_[lv], ls, axis=0)
             hi = np.maximum.reduceat(p_[lv], ls, axis=0)
             c = np.add.reduceat(p_[lv], ls, axis=0) / lt[:, None]
-            return ok[np.minimum(mi, len(names) - 1)] & (c[:, 2] > high - np.where(up, .10, .16)), lo, hi, c
+            return ok[np.minimum(mi, len(names) - 1)], high - np.where(up, .10, .16), lo, hi, c
         for ax, lim in ((0, -wide), (0, wide), (1, y0), (1, y1)):
-            on, lo, hi, _c = look()
-            x = np.flatnonzero(on & (lo[:, ax] < lim - 1e-4) & (hi[:, ax] > lim + 1e-4) & (hi[:, 1] > y0) & (lo[:, 1] < y1) & (hi[:, 0] > -wide) & (lo[:, 0] < wide))
+            on, foot, lo, hi, _c = look()
+            x = np.flatnonzero(on & (hi[:, 2] > foot) & (lo[:, ax] < lim - 1e-4) & (hi[:, ax] > lim + 1e-4) & (hi[:, 1] > y0) & (lo[:, 1] < y1) & (hi[:, 0] > -wide) & (lo[:, 0] < wide))
             if len(x):
                 _slice(o, m, x, lim, ax)
-        on, _lo, _hi, c = look()
-        take = on & (np.abs(c[:, 0]) < wide) & (c[:, 1] > y0) & (c[:, 1] < y1)
+        inside = lambda c: (np.abs(c[:, 0]) < wide) & (c[:, 1] > y0) & (c[:, 1] < y1)
+        for lim in (high - .10, high - .16):                     # and level at its foot: the walls of its air outlets go on below
+            on, foot, lo, hi, c = look()
+            x = np.flatnonzero(on & inside(c) & (np.abs(foot - lim) < 1e-6) & (lo[:, 2] < lim - 1e-4) & (hi[:, 2] > lim + 1e-4))
+            if len(x):
+                _slice(o, m, x, lim, 2)
+        on, foot, _lo, _hi, c = look()
+        take = on & (c[:, 2] > foot) & inside(c)
         if take.sum() < 2:
             continue
         piece = crash._part(o, np.flatnonzero(take), f"lmu_lid_{o.name}")
@@ -1394,25 +1425,36 @@ def change(st, kind, proto, a, b, lead, both):
             new = _attr(o.data, "lmu_new") if o.type == "MESH" and o not in here and o not in wings and not o.hide_render else None
             if new is None or not len(new):
                 continue
-            co, m = _co(o.data), crash.in_car(o, root)
+            co, m = _now(o, int(F(at_))), crash.in_car(o, root)
+            co = _co(o.data) if co is None else co
             y = co @ m[1, :3] + m[1, 3]
             w = np.clip(((edge - y) if front else (y - edge)) / .25, 0, 1)
             if np.abs((new - co) * w[:, None]).max() < 1.5e-3:
                 continue
-            h = o.copy()
-            h.name, h.data = o.name + "_mended", o.data.copy()
-            h.animation_data_clear()
-            h.data.vertices.foreach_set("co", (co + (new - co) * w[:, None]).astype(np.float32).ravel())
-            h.data.update()
-            s_ = h.data.attributes.get("lmu_scar")
+            steps = st.mended.setdefault(o, [])                  # (its nose and its tail may both be done, one after the other)
+            for _at, _w, h in steps:
+                bpy.data.objects.remove(h)
+            steps[:] = sorted([(x_, w_, None) for x_, w_, _h in steps] + [(at_, w, None)], key=lambda q_: q_[0])
+            pc.shown(o, (-1e9, F(steps[0][0])), st.n)
+            done, s_ = np.zeros(len(w)), o.data.attributes.get("lmu_scar")
             if s_:
                 v_ = np.empty(len(w), np.float32)
                 s_.data.foreach_get("value", v_)
-                _worth(h.data, "lmu_scar", v_ * (1 - w))
-            for c_ in o.users_collection:
-                c_.objects.link(h)
-            pc.shown(h, (F(at_), 1e9), st.n)
-            pc.shown(o, (-1e9, F(at_)), st.n)
+            for i_, (x_, w_, _h) in enumerate(steps):
+                done = np.maximum(done, w_)
+                h = o.copy()
+                h.name, h.data = o.name + "_mended", o.data.copy()
+                h.animation_data_clear()
+                if h.data.shape_keys:                            # (they'd win over the places set here)
+                    h.shape_key_clear()
+                h.data.vertices.foreach_set("co", (co + (new - co) * done[:, None]).astype(np.float32).ravel())
+                h.data.update()
+                if s_:
+                    _worth(h.data, "lmu_scar", v_ * (1 - done))
+                for c_ in o.users_collection:
+                    c_.objects.link(h)
+                pc.shown(h, (F(x_), F(steps[i_ + 1][0]) if i_ + 1 < len(steps) else 1e9), st.n)
+                steps[i_] = (x_, w_, h)
     for o in st.objs:                                            # no lamps without the piece they're in
         if base["open"] and here and (o.type == "LIGHT" or o.type == "MESH" and re.search(r"glo|flare|beam", o.name, re.I)):
             y = crash.in_car(o, root)[1, 3]

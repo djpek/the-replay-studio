@@ -409,6 +409,7 @@ class Stop:
         self.trip = None                                         # it's pushed into the garage meanwhile (push.py)
         self.log = dict(tracks=[], off=None, i=0)                # where everybody goes, and how far out of each other's way (space.py)
         self.cuts = {}                                           # what was cut off the car
+        self.mended = {}                                         # what stayed on it and is straightened out: {object: [(when, where, how it looks then)]}
         self.wall, self.wall_h = None, .9                         # how far the pit wall is, where there's no garage
         self.mend, self.den, self.wing_gone = [], None, False      # what else is changed (bodywork.py), where the old one goes, no rear wing on
         self.tyres_at = self.ups[-1][0]                          # when the wheels are done
