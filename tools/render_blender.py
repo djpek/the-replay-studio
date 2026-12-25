@@ -7912,9 +7912,15 @@ def lived_in(shot, car_paths, track_objs, cl):
         """The road under each place, straight down from just above it (not the bridge over it)."""
         z = np.full(len(P), np.nan)
         for i, p in enumerate(P):
-            ok, loc, nr, _i, ob_, _m = bpy.context.scene.ray_cast(dg, Vector((p[0], p[1], p[2] + 1.2)), Vector((0, 0, -1)), distance=3.0)
-            if ok and nr.z > .8 and not ob_.name.startswith(("lmu_", "car_", "fx_")):
-                z[i] = loc.z
+            top = p[2] + 1.2
+            for _ in range(6):                                  # (through leaves, banners and what else hangs over it)
+                ok, loc, nr, _i, ob_, _m = bpy.context.scene.ray_cast(dg, Vector((p[0], p[1], top)), Vector((0, 0, -1)), distance=max(.01, top - p[2] + 1.8))
+                if not ok:
+                    break
+                if abs(nr.z) > .6 and not ob_.name.startswith(("lmu_", "car_", "fx_")):
+                    z[i] = loc.z
+                    break
+                top = loc.z - .02
         return z
     # who the crowd looks at: at each moment the car nearest to what the camera sees
     n = max((len(p) for p in car_paths), default=0)
