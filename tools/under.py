@@ -39,7 +39,7 @@ def core():
     b = nt.nodes["Principled BSDF"]
     co, w, w2, mx = N("ShaderNodeTexCoord"), N("ShaderNodeTexWave"), N("ShaderNodeTexWave"), N("ShaderNodeMix")
     w.bands_direction, w2.bands_direction = "Z", "DIAGONAL"
-    w.inputs["Scale"].default_value, w2.inputs["Scale"].default_value = 28, 120
+    w.inputs["Scale"].default_value, w2.inputs["Scale"].default_value = 85, 160
     mx.data_type, mx.blend_type = "RGBA", "MULTIPLY"
     mx.inputs[0].default_value = .8
     for x, i in ((w, 6), (w2, 7)):

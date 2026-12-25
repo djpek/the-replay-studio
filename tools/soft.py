@@ -2,6 +2,7 @@
 cockpit; springs give, stay bent once pulled or pushed too far, harden as they pack together, and snap. The barrier is made of
 its own masses: tyres in strapped stacks, or a steel rail on posts. Both push on each other; the cockpit follows the replay."""
 import math
+import re
 import numpy as np
 
 H = .21                                                        # how far apart the car's masses sit
@@ -12,10 +13,67 @@ def _rot(q, v):
     return v + q[..., :1] * t + np.cross(q[..., 1:], t)
 
 
+FRONT_ENGINE = re.compile(r"mustang|vantage|m4|amg|mercedes|rc_?f|lexus", re.I)
+REAR_ENGINE = re.compile(r"porsche.*(911|992|991)|911|992|gt3r|rsr", re.I)
+
+
+def frame(lo, hi, hubs, proto=False, name=""):
+    """What a race car is built round, placed from where its wheels sit: [(from, to, half its width across, half its height, how strong,
+    never gives)]. A GT3: a cockpit with a cage in it, a frame of two legs with a crash beam at each end, radiators, the engine;
+    a prototype: a narrow carbon tub, a nose box, engine and gearbox bolted to it as one, a box behind the gearbox.
+    Car axes: x across, -y forwards, z up."""
+    yf = float(np.mean([h[1] for h in hubs if h[1] < 0]))
+    yr = float(np.mean([h[1] for h in hubs if h[1] > 0]))
+    zh = float(np.mean([h[2] for h in hubs]))
+    xh = float(np.mean([abs(h[0]) for h in hubs]))
+    z0 = lo[2]
+    M = []
+
+    def box(x, y0, y1, w, z, h, strong, solid=False):
+        M.append((np.array([x, y0, z], float), np.array([x, y1, z], float), w, h, strong, solid))
+
+    def across(y, x, z, h, strong, solid=False, d=.06):
+        M.append((np.array([-x, y, z], float), np.array([x, y, z], float), d, h, strong, solid))
+    nose, tail = yf - lo[1], hi[1] - yr
+    if proto:
+        box(0, yf - .30, yr - 1.00, .34, z0 + .30, .28, 1.0, True)       # the tub, from the driver's feet to the engine
+        box(0, yf + .75, yr - 1.00, .46, z0 + .42, .40, 1.0, True)
+        box(0, yf - .92 * nose, yf - .30, .15, z0 + .28, .13, .75)       # the nose box
+        box(0, yr - 1.00, yr + .30, .24, z0 + .30, .24, 1.0, True)       # engine and gearbox
+        box(0, yr + .30, yr + .80 * tail, .12, z0 + .30, .12, 1.1)       # the box behind it
+        for s in (-1, 1):
+            box(s * .66, yf + 1.0, yr - .75, .15, z0 + .28, .18, .20)    # radiators in the sidepods
+        box(0, yf - .9 * nose, yr + .6 * tail, .62, z0 + .05, .05, .22)  # the plank
+    else:
+        front, back = bool(FRONT_ENGINE.search(name)), bool(REAR_ENGINE.search(name)) and not FRONT_ENGINE.search(name)
+        fire, bulk = yf + (.72 if front else .40), yr - (.25 if front else .75 if not back else .55)
+        box(0, fire, bulk, .70, z0 + .40, .42, 1.0, True)                # the cockpit and its cage
+        for s in (-1, 1):
+            box(s * .38, yf - .62 * nose, fire, .07, zh + .06, .10, 1.25)      # the legs of the front frame
+            box(s * .40, bulk, yr + .60 * tail, .07, zh + .08, .10, 1.25)
+            box(s * .78, fire + .1, bulk - .1, .06, z0 + .30, .14, .55)        # what's in the doors
+        across(yf - .66 * nose, .56, zh + .05, .08, .85)                 # crash beams
+        across(yr + .66 * tail, .54, zh + .10, .08, .85)
+        box(0, yf - .60 * nose, yf - .34 * nose, .42, zh, .20, .16)      # radiators lie behind the front one
+        if front:
+            box(0, yf - .18, fire, .30, zh + .08, .26, 1.0, True)
+            box(0, yr - .25, yr + .28, .20, zh + .04, .18, 1.0, True)
+        elif back:
+            box(0, yr - .1, yr + .55 * tail, .32, zh + .08, .24, 1.0, True)
+        else:
+            box(0, bulk, yr + .26, .32, zh + .10, .28, 1.0, True)
+        for h in hubs:                                                   # a wheel's pushed back against the cockpit: that takes a lot
+            if h[1] < 0:
+                M.append((np.array([h[0], h[1] - .20, zh + .02]), np.array([h[0], fire + .10, zh + .02]), .12, .16, .55, False))
+    for h in hubs:                                                       # what the wheels hang on
+        across(h[1], xh - .28, zh + .02, .12, 1.0, True, .12)
+    return M
+
+
 class Body:
     """p: points of the car's skin in its own axes (x across, -y forwards, z up)"""
 
-    def __init__(self, p, mass=1380.0):
+    def __init__(self, p, mass=1380.0, members=None):
         lo, hi = np.percentile(p, .1, 0), np.percentile(p, 99.9, 0)
         p = p[((p >= lo) & (p <= hi)).all(1)]
         self.lo, self.hi, self.mass = lo, hi, mass
@@ -43,6 +101,23 @@ class Body:
         ease = lambda d, a, b: np.clip((d - a) / (b - a), 0, 1)
         self.stiff = np.minimum.reduce([.10 + .90 * ease(front, .10, .90), .13 + .87 * ease(rear, .10, .80), .28 + .72 * ease(sidew, .05, .45)])
         self.stiff = np.where(roof, np.maximum(self.stiff, .55), self.stiff)
+        if members:                                               # its real frame: strong there, hardly anything in between
+            s_, core = np.full(len(X), .012), np.zeros(len(X), bool)
+            s_[X[:, 2] < lo[2] + .15] = .05                       # the floor
+            for a_, b_, w_, h_, k_, solid in members:
+                d = b_ - a_
+                u = np.clip(((X - a_) @ d) / max(1e-6, d @ d), 0, 1)
+                e = np.abs(X - a_ - u[:, None] * d)
+                along = int(np.argmax(np.abs(d)))
+                r_ = np.array([w_, w_, h_])
+                r_[along] = 0
+                gap = np.max((e - r_) / self.h, 1)                # in masses
+                s_ = np.maximum(s_, k_ * np.clip(1.15 - gap, 0, 1))
+                if solid:
+                    core |= gap < .5
+            roof = X[:, 2] >= lo[2] + .85
+            self.core = core & ~roof
+            self.stiff = np.where(roof, np.maximum(s_, .5), s_)
         A, B = [], []
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
@@ -194,6 +269,9 @@ class Tyres:
         Ft[:, 2] = np.bincount(near[j], up, len(self.x))
         return Fc, Ft, float(f.sum())
 
+    def now(self):
+        return self.x.copy()
+
     def step(self, F, dt):
         self.v += dt * (self.forces() + F) / self.m[:, None]
         self.x += dt * self.v
@@ -235,6 +313,9 @@ class Rail:
         Fc[on, :2] = f[:, None] * self.nw[None, :2] - (.35 * f * np.clip(vt / .5, -1, 1))[:, None] * self.t1[None, :2]
         self.load = np.bincount(k[on], f * (1 - w[on]), len(self.s)) + np.bincount(k[on] + 1, f * w[on], len(self.s))
         return Fc, None, float(f.sum())
+
+    def now(self):
+        return self.u.copy()
 
     def step(self, F, dt):
         if self.solid:
@@ -280,6 +361,12 @@ class Car2:
         Fc[on] = f[:, None] * n
         return Fc, None, float(f.sum())
 
+    def now(self):
+        g = min(len(self.P) - 1.001, max(0, self.t * self.fps))
+        i, w = int(g), g - int(g)
+        q = self.Q[i] * (1 - w) + self.Q[i + 1] * w * (1 if self.Q[i] @ self.Q[i + 1] > 0 else -1)
+        return self.P[i] * (1 - w) + self.P[i + 1] * w, q / np.linalg.norm(q)
+
     def step(self, F, dt):
         self.t += dt
 
@@ -287,7 +374,7 @@ class Car2:
         return np.zeros((0, 3))
 
 
-def collide(body, wall, P, Q, fps, f0, f1, nw=None, free=True, dt=1.0e-4):
+def collide(body, wall, P, Q, fps, f0, f1, nw=None, free=True, dt=1.0e-4, hz=0):
     """The replay's path P, Q (all frames) from f0 to f1. Returns dict: car (frames x masses x 3: how far each has moved, in the
     car's axes), wall (frames x its masses x 3), back (frames: how far the cockpit is off the replay's path, along -nw),
     frames (the frames these are for), force."""
@@ -296,7 +383,10 @@ def collide(body, wall, P, Q, fps, f0, f1, nw=None, free=True, dt=1.0e-4):
     core, shell = body.core, body.shell
     r = float(body.h.min()) / 2
     V = np.gradient(P, axis=0) * fps
-    sub = int(math.ceil(1 / fps / dt))
+    per = max(1, int(round(hz / fps)))                           # in between the replay's frames, for the skin (sheet.py)
+    each = int(math.ceil(1 / fps / dt / per))
+    sub = each * per
+    fine = dict(d=[], p=[], q=[], wall=[], dt=1 / fps / per, per=per)
     dt = 1 / fps / sub
     nw = np.zeros(3) if nw is None else np.asarray(nw, float)
     X = body.local
@@ -319,6 +409,13 @@ def collide(body, wall, P, Q, fps, f0, f1, nw=None, free=True, dt=1.0e-4):
     p_, q_ = P[f0], U[f0] / np.linalg.norm(U[f0])
     vr_, loose = None, ~core
     most = 25 * 9.81 * dt                                        # what its own weight does to it, up to so many g; the rest is the replay's jumps
+    def note(p, q):
+        fine["d"].append((_rot((q * [1, -1, -1, -1])[None], x - p) - body.X0).astype(np.float32))
+        fine["p"].append(p.copy())
+        fine["q"].append(q.copy())
+        fine["wall"].append(wall.now())
+    if hz:
+        note(p_, q_)
     for i in range(f0, f1):
         peak = 0.0
         for s in range(sub):
@@ -361,6 +458,8 @@ def collide(body, wall, P, Q, fps, f0, f1, nw=None, free=True, dt=1.0e-4):
                 ddy = 0.0
             dy += ddy * dt
             y = float(np.clip(y + dy * dt, -.5, 1.5))
+            if hz and (s + 1) % each == 0:
+                note(p, q)
         body.local = _rot((q * [1, -1, -1, -1])[None], x - p)
         out_c.append(body.local - body.X0)
         out_w.append(wall.moved().copy())
@@ -371,7 +470,14 @@ def collide(body, wall, P, Q, fps, f0, f1, nw=None, free=True, dt=1.0e-4):
     C = np.array(out_c)                                          # what tore loose altogether doesn't drag the skin along with it
     m = np.linalg.norm(C, axis=2, keepdims=True)
     C *= np.where(m > .45, (.45 + .25 * np.tanh((m - .45) / .4)) / np.maximum(m, 1e-6), 1)
-    return dict(car=C, wall=np.array(out_w), back=np.array(out_y), force=np.array(out_f), frames=np.arange(f0, f0 + len(out_c)))
+    if hz:
+        for k in ("p", "q"):
+            fine[k] = np.array(fine[k], float)
+        if isinstance(wall, Car2):
+            fine["wall"] = tuple(np.array(z, float) for z in zip(*fine["wall"]))
+        else:
+            fine["wall"] = np.array(fine["wall"], float)
+    return dict(fine=fine if hz else None, car=C, wall=np.array(out_w), back=np.array(out_y), force=np.array(out_f), frames=np.arange(f0, f0 + len(out_c)))
 
 
 def modes(D, most=7, err=.004):

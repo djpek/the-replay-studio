@@ -19,6 +19,10 @@ pub struct LifeSettings {
     pub pit_sound: f32,
     pub crash: bool,
     pub crash_dust: bool,
+    /// bodywork worked out as sheet metal: it buckles, creases and rips
+    pub crash_metal: bool,
+    /// the frame, engine and radiators under the panels that come off
+    pub crash_frame: bool,
     pub old_dents: bool,
     /// tyres that squash and lose their air
     pub soft_tyres: bool,
@@ -41,6 +45,8 @@ impl Default for LifeSettings {
             pit_sound: 1.0,
             crash: true,
             crash_dust: true,
+            crash_metal: true,
+            crash_frame: true,
             old_dents: true,
             soft_tyres: true,
             disc_glow: 1.0,
@@ -83,6 +89,8 @@ impl LifeSettings {
             ("LMU_PIT_SOUND", format!("{:.2}", self.pit_sound)),
             ("LMU_CRASH", on(self.crash)),
             ("LMU_CRASH_DUST", on(self.crash_dust)),
+            ("LMU_SHEET", on(self.crash_metal)),
+            ("LMU_FRAME", on(self.crash_frame)),
             ("LMU_DENTS", on(self.old_dents)),
             ("LMU_TYRES", on(self.soft_tyres)),
             ("LMU_DISC_GLOW", format!("{:.2}", self.disc_glow)),
@@ -121,6 +129,12 @@ pub fn life_ui(ui: &mut egui::Ui, life: &mut LifeSettings) {
     ui.checkbox(&mut life.crash, "Crash physics").on_hover_text("Barriers and bodywork that bend, parts that fly off. The car itself stays exactly where the replay has it");
     ui.add_enabled_ui(life.crash, |ui| {
         ui.indent("crash", |ui| {
+            ui.checkbox(&mut life.crash_metal, "Calculated damage").on_hover_text("Works the bodywork, wheels and frame out as metal and carbon: panels buckle, crease, rip and let go at their gaps. Takes about a minute per crash. Off: simpler dents");
+            ui.add_enabled_ui(life.crash_metal, |ui| {
+                ui.indent("metal", |ui| {
+                    ui.checkbox(&mut life.crash_frame, "Frame and engine underneath").on_hover_text("What you see where panels are gone: crash beams, radiators, frame, engine");
+                });
+            });
             ui.checkbox(&mut life.crash_dust, "Dust and splinters");
         });
     });

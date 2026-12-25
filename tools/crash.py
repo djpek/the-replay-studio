@@ -365,9 +365,118 @@ def panel_boxes(W, lo, hi):
     return out
 
 
-def panels(S, body, D, W, lo, hi, n, rng, most=5):
+REAL = {"front bumper": r"^(nose|splitter|dive plane)", "bonnet": r"^bonnet", "rear bumper": r"^rear bumper", "boot lid": r"^rear deck", "left door": r"^door( blade)? left|^door left", "right door": r"^door( blade)? right",
+        "left front wing": r"^front fender left", "right front wing": r"^front fender right", "left sill": r"^side skirt left", "right sill": r"^side skirt right", "left rear corner": r"^rear (corner|louvre) left", "right rear corner": r"^rear (corner|louvre) right"}
+
+
+def real_panels(S, skin_, n, rng, hard=10.0, most=6):
+    """The body's own panels (carparts.py) that lost their fasteners in the crash: [(name, frame, [(object, cover, piece, matrix)])]"""
+    import carparts
+    body_ = next(((o, p, m) for o, p, m in S if re.search(r"body", o.name, re.I) and len(o.data.polygons) > 4000), None)
+    if body_ is None:
+        return None
+    o, p, m = body_
+    lab, info = carparts.panels(o, world=(p,))
+    at = skin_.wheels[:, :3].mean(0) - [0, 0, .295]               # (names go by where things are from the wheels)
+    nm = carparts.name_gt({k: (a_, l_ - at, h_ - at, c_ - at) for k, (a_, l_, h_, c_) in info.items()})
+    if not any(v.startswith("Bonnet") for v in nm.values()) or not any(v.startswith("Nose") for v in nm.values()):
+        print("crash: no telling its panels apart: " + ", ".join(sorted(nm.values())[:12]), flush=True)
+        return None                                              # (not a body whose panels can be told apart)
+    _u, inv = np.unique(lab, return_inverse=True)                # the skin counts them in this order, from 1
+    end = np.linalg.norm(skin_.last - skin_.X0, axis=1)
+    cand = []
+    for name, rx in REAL.items():
+        who = [k for k, q in enumerate(_u) if re.search(rx, nm[int(q)], re.I)]
+        if not who:
+            continue
+        on = np.isin(skin_.panel, [k + 1 for k in who])
+        if on.sum() < 12:
+            continue
+        loose, far = float((skin_.held[on] == 0).mean()), float(np.sort(end[on])[-max(4, on.sum() // 3):].mean())      # (the third of it that was hit hardest)
+        seam = skin_.seam & (on[skin_.E[:, 0]] != on[skin_.E[:, 1]])
+        open_ = float(skin_.torn[seam].mean()) if seam.any() else 1.0
+        score = loose * .9 + open_ * .6 + min(far / .24, 1.15) * .72
+        cand.append((score, name, who, on, loose, open_, far))
+    print("crash: panels " + ", ".join(f"{c[1]} {c[0]:.2f} (off its mounts {c[4]:.0%}, gap open {c[5]:.0%}, moved {c[6] * 100:.0f} cm)" for c in sorted(cand, reverse=True)[:6]), flush=True)
+    out = []
+    go = [c for c in sorted(cand, reverse=True) if c[0] > np.clip(1.0 - .037 * hard, .30, .80)][:most]      # (the harder it was hit, the less it takes)
+    if not go:
+        return out
+    if o.data.users > 1:
+        o.data = o.data.copy()
+    left = inv.ravel().copy()
+    for score, name, who, on, *_ in go:
+        mv = {f: float(np.median(np.linalg.norm(x[on] - skin_.X0[on], axis=1))) for f, x in skin_.pos.items()}
+        top = max(mv.values())
+        f = min((f for f, d in mv.items() if d > .55 * top), default=max(mv)) + 1
+        sel = np.flatnonzero(np.isin(left, who))
+        if len(sel) < 8:
+            continue
+        a, b = p[_corners(o, sel)].min(0), p[_corners(o, sel)].max(0)
+        piece, cover = _part(o, sel, f"lmu_panel_{name.replace(' ', '_')}"), _part(o, sel, f"lmu_cover_{name.replace(' ', '_')}")
+        rest = np.ones(len(o.data.polygons), bool)
+        rest[sel] = False
+        _keep(o, np.flatnonzero(rest))
+        left = left[rest]
+        got = [(o, cover, piece, m)]
+        S2 = [(q, _car_points(q, k), k) for q, _p, k in S]
+        got += _bits_in(S2, a, b, name)
+        out.append((name, int(np.clip(f, 1, n - 3)), got))
+        p = _car_points(o, m)
+    return out
+
+
+def _corners(o, faces):
+    from bodywork import _polys
+    ls, lt, _m, lv = _polys(o.data)
+    k = np.zeros(len(ls), bool)
+    k[faces] = True
+    return lv[np.repeat(k, lt)]
+
+
+def _bits_in(S, a, b, name):
+    """what's fixed to a panel goes with it: lamps, grilles, tow loops, stickers: whole pieces that lie inside it"""
+    from bodywork import _islands, _polys
+    out = []
+    a, b = np.asarray(a) - .02, np.asarray(b) + .02
+    for o, p, m in S:
+        if not len(o.data.polygons) or re.search(r"glass|window|cage|engine|susp|int_|rwing|_wing|frame|wiper|driver|belt|seat", o.name, re.I) or re.search(r"body", o.name, re.I) and len(o.data.polygons) > 4000:
+            continue
+        if not ((p > a) & (p < b)).all(1).any():
+            continue
+        ls, lt, _mi, lv = _polys(o.data)
+        f = np.repeat(np.arange(len(ls)), lt)
+        lab = _islands(p, ls, lt, lv, np.ones(len(ls), bool))
+        lo, hi = np.full((len(ls), 3), 99.0), np.full((len(ls), 3), -99.0)
+        np.minimum.at(lo, lab[f], p[lv])
+        np.maximum.at(hi, lab[f], p[lv])
+        if "bumper" in name:
+            on = ((lo > a) & (hi < b)).all(1)
+        else:                                                    # a lid: only what sits right on it
+            on = ((lo > a) & (hi < b)).all(1) & (hi[:, 2] - lo[:, 2] < .06)
+        sel = np.flatnonzero(on[lab])
+        if not len(sel) or len(sel) == len(ls) and len(ls) > 3000:
+            continue
+        if o.data.users > 1:
+            o.data = o.data.copy()
+        piece, cover = (_part(o, sel, f"lmu_{w}_{name.replace(' ', '_')}_bits") for w in ("panel", "cover"))
+        _keep(o, np.setdiff1d(np.arange(len(ls)), sel))
+        out.append((o, cover, piece, m))
+    return out
+
+
+def panels(S, body, D, W, lo, hi, n, rng, most=5, skin_=None, hard=10.0):
     """Whole panels whose mounts gave way: cut out along straight lines. [(name, frame, [(object, cover, piece, matrix)])]"""
     import bmesh
+    if skin_ is not None:
+        try:
+            got = real_panels(S, skin_, n, rng, hard)
+            if got is not None:
+                return got
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            print(f"crash: real panels: {type(e).__name__} {e}", flush=True)
     out = []
     X = body.X0
     for name, (a, b, give_, way) in panel_boxes(W, lo, hi).items():
@@ -491,7 +600,7 @@ def _car_points(o, m):
     return v.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
 
 
-def fly_panels(B, P_, body, D, ci, P, Q, dl, good, vel, n, fps, rng):
+def fly_panels(B, P_, moved_, ci, P, Q, dl, good, vel, n, fps, rng):
     """hangs each panel on a thing of its own, bent as it was when its mounts went"""
     from bodywork import unplugged
     for name, f, got in P_:
@@ -500,7 +609,7 @@ def fly_panels(B, P_, body, D, ci, P, Q, dl, good, vel, n, fps, rng):
         for o, cover, pc, m in got:
             _hide(cover, f, True)
             c = _car_points(pc, m)
-            c = c + soft.spread(body, D[f], c)
+            c = c + moved_(c, f)
             pts.append(c)
             parts.append((pc, c))
         A = np.concatenate(pts)
@@ -529,6 +638,8 @@ def fly_panels(B, P_, body, D, ci, P, Q, dl, good, vel, n, fps, rng):
         across = qrot(Q[f], np.array([1.0, 0, 0]))
         lid = name in ("bonnet", "boot lid")
         up_ = rng.uniform(.62, .95) * E if lid else rng.uniform(.16, .36) * E if "bumper" not in name else rng.uniform(.03, .10) * E
+        if "bumper" in name:
+            B.setdefault("low", []).append(len(B["ob"]) - 1)
         V = B["v"][-1]
         V[2] = float(np.clip(up_, .3, 17.0))
         turn = np.sign(mid[1]) or 1.0
@@ -580,7 +691,7 @@ def crumb_mesh(rng, i, mat):
 
 
 # ------------------------------------------------------------------ flying, bouncing, skidding
-def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, ring=None, sail=None):
+def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, ring=None, sail=None, low=None):
     """Loose boxes: positions and turns per frame. ground(x, y, z) -> height; cars: [(P, Q, hx, hy)] that kick what lies in their way.
     sail: for sheets (bonnet, torn bodywork), how many square metres catch the air per kg (0: something compact): the air pushes across the
     sheet, and in front of its middle, so it flutters, tumbles and sails instead of dropping like a stone."""
@@ -593,6 +704,8 @@ def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, 
     ring = np.zeros(m, bool) if ring is None else ring
     loc = np.where(ring[:, None, None], disc[None], np.concatenate([corners, corners])[None]) * half[:, None]     # (tyres roll)
     sail = np.zeros(m) if sail is None else np.asarray(sail, float)
+    low = np.zeros(m, bool) if low is None else np.asarray(low, bool)      # a whole bumper is long and heavy: it slides and rolls over, it doesn't leap
+    up_, spin = np.where(low, 1.6, 99.0), np.where(low, 5.0, 70.0)[:, None]
     thin = np.eye(3)[half.argmin(1)]
     size = np.where(thin > 0, 0, half)                             # (half its length each way, along the sheet)
     I = np.stack([half[:, 1] ** 2 + half[:, 2] ** 2, half[:, 0] ** 2 + half[:, 2] ** 2, half[:, 0] ** 2 + half[:, 1] ** 2], 1) / 3 + 1e-5     # per kg
@@ -664,7 +777,8 @@ def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, 
                     w[a] += qrot(q[a], qrot(qi, L) / I[a])
                 x[a, 2] += np.clip(pen.max(1), 0, None) * .35
                 wn = np.linalg.norm(w[a], axis=1, keepdims=True)
-                w[a] *= np.minimum(1, 70 / np.maximum(wn, 1e-6))
+                w[a] *= np.minimum(1, spin[a] / np.maximum(wn, 1e-6))
+                v[a, 2] = np.minimum(v[a, 2], up_[a])
                 x[a] += v[a] * dt
                 q[a] += .5 * dt * qmul(np.concatenate([np.zeros((len(a), 1)), w[a]], 1), q[a])
                 q[a] /= np.linalg.norm(q[a], axis=1, keepdims=True)
@@ -1015,6 +1129,86 @@ def damage_wheel(root, tag, W, hit, n, fps, animate, known=False):
     return float(sink.max())
 
 
+def shove_wheel(root, tag, W, sim, hit, n, fps, animate, known=False):
+    """a wheel that was in the way (wheelcrash.py): shoved, turned and leant as worked out, its rim bent flat on that side, the tyre
+    off its seat there"""
+    import wheelcrash
+    t, hub, R, rim, L = W[tag]
+    f0, per, m_ = sim["f0"], sim["per"], sim["n"]
+    at = np.clip(np.arange(n) - f0, 0, m_ - 1) * per
+    at = np.clip(at, 0, len(sim["yaw"]) - 1)
+    on = (np.arange(n) >= f0)
+    u, yaw, lean = sim["u"][at] * on[:, None], sim["yaw"][at] * on, sim["lean"][at] * on
+    bent = sim["rim"][at] * on
+    deep = float(sim["rim"][-1])
+    T = soft_tyre(root, tag, t, R, rim, n, animate)
+    flat = np.zeros(n)
+    if deep > .02 and not known or deep > .05:                    # it's off the bead: no air in it
+        flat = .75 * (R - rim) * np.clip((np.arange(n) - hit["f"]) / max(1.0, .08 * fps), 0, 1)
+    sink = np.maximum(0, flat - T["flat"])
+    T["flat"] = np.maximum(T["flat"], flat)
+    T["side"] = np.maximum(T["side"], np.minimum(sim["tyre"][at] * on, .9 * (R - rim)))
+    T["wall"] = tuple(map(float, sim["way"] / max(1e-6, np.linalg.norm(sim["way"]))))
+    qs = [Quaternion((0, 0, 1), float(a)) @ Quaternion((0, 1, 0), float(b)) for a, b in zip(yaw, lean)]
+    fr = np.arange(1, n + 1, dtype=np.float32)
+    # the rim and the tyre bend where they are at that moment of their turning
+    if deep > .004:
+        for o in L:
+            if o.type != "MESH" or not re.search(r"rim|spoke|tire|tyre", o.name, re.I) or not len(o.data.polygons):
+                continue
+            M = at_frame(o, root, hit["f"])[:3, :3]
+            if o.data.users > 1:
+                o.data = o.data.copy()
+            v = np.empty(len(o.data.vertices) * 3, np.float32)
+            o.data.vertices.foreach_get("co", v)
+            v = v.reshape(-1, 3)
+            ax = int(np.argmin(np.ptp(v, axis=0)))
+            d = np.linalg.inv(M) @ sim["way"]
+            Ro = float(np.hypot(*np.delete(v, ax, 1).T).max())
+            tyre = bool(re.search(r"tire|tyre", o.name, re.I))
+            if not tyre and not o.data.shape_keys and len(o.data.polygons) > 400:
+                gone = wheelcrash.crack(o, v, ax, d, Ro, deep, seed=hit["seed"])
+                if len(gone):
+                    keep = np.ones(len(o.data.polygons), bool)
+                    keep[gone] = False
+                    _keep(o, np.flatnonzero(keep))
+                    v = np.empty(len(o.data.vertices) * 3, np.float32)
+                    o.data.vertices.foreach_get("co", v)
+                    v = v.reshape(-1, 3)
+            D_ = wheelcrash.flatten(v, ax, d, Ro, deep + (.03 if tyre else 0), seed=hit["seed"], rim=not tyre)
+            if not o.data.shape_keys:
+                o.shape_key_add(name="Basis", from_mix=False)
+            sk = o.shape_key_add(name="lmu_bent", from_mix=False)
+            sk.data.foreach_set("co", (v + D_).astype(np.float32).ravel())
+            animate(o.data.shape_keys, 'key_blocks["lmu_bent"].value', [(bent / deep).tolist()], fr)
+    for o in L:
+        if o.parent is not None and any(o.parent == p for p in L):
+            continue
+        up = np.eye(4)
+        if o.parent:
+            up = in_car(o.parent, root) @ np.array(o.matrix_parent_inverse) if o.parent != root else np.array(o.matrix_parent_inverse)
+        B = up[:3, :3]
+        s = np.linalg.norm(B, axis=0)
+        qb = Matrix((B / s).tolist()).to_quaternion()
+        a_ = in_car(o, root)[:3, 3]
+        dl = np.array([np.array(q.to_matrix()) @ (a_ - hub) - (a_ - hub) for q in qs]) + u
+        dl[:, 2] -= .5 * sink
+        dl = dl @ np.linalg.inv(B).T
+        if o.rotation_mode != "QUATERNION":
+            q0 = o.matrix_basis.to_quaternion()
+            o.rotation_mode = "QUATERNION"
+            o.rotation_quaternion = q0
+        dq = np.array([tuple(qb.inverted() @ q @ qb) for q in qs])
+        for c in _curves(o):
+            if c.data_path == "delta_location":
+                dl[:, c.array_index] += [c.evaluate(k + 1) for k in range(n)]
+        animate(o, "delta_location", dl.T.tolist(), fr)
+        animate(o, "delta_rotation_quaternion", dq.T.tolist(), fr)
+    T["hub"] = hub_track(t, root, n)
+    set_tyre(T, n, animate)
+    return float(sink.max())
+
+
 # ------------------------------------------------------------------ the barrier
 def cut_wall(o, at, nrm, reach, only=None):
     """Cuts the metres round the hit out of the wall's mesh and makes them fine enough to bend: (object, its points in the world,
@@ -1135,13 +1329,39 @@ HITS = []
 MOVED = {}                                                      # car id -> how far it is off the replay's path, frames x 3
 
 
-def soft_hits(S, good, P, Q, paths, n, fps, ground, walls):
+def _tri(o, p):
+    me = o.data
+    me.calc_loop_triangles()
+    f = np.empty(len(me.loop_triangles) * 3, np.int32)
+    me.loop_triangles.foreach_get("vertices", f)
+    return p, f.reshape(-1, 3)
+
+
+PROTO = re.compile(r"a424|alpine|499p|963|9x8|gr010|v-?lmdh|v-?series|cadillac|bmw_?m_?hybrid|m_?lmdh|sc63|valkyrie|genesis|gmr|isotta|vanwall|glickenhaus|007|oreca|ligier|ginetta|duqueine|lmp|adess", re.I)
+
+
+def soft_hits(S, good, P, Q, paths, n, fps, ground, walls, W=None, name="", close=True, frame=None):
     """The soft bodies of one car's hits (soft.py). Returns the body, how far each of its masses has moved on every frame, and how
     far the whole car is off the replay's path."""
     pts = np.concatenate([p for _o, p, _m in S])
     if len(pts) > 300000:
         pts = pts[np.random.default_rng(1).choice(len(pts), 300000, replace=False)]
-    body = soft.Body(pts)
+    hubs = [w[1] for w in W.values()] if W and len(W) == 4 else None
+    proto = bool(PROTO.search(name))
+    body = soft.Body(pts, members=soft.frame(np.percentile(pts, .1, 0), np.percentile(pts, 99.9, 0), hubs, proto, name) if hubs else None)
+    skin_ = None
+    if close and hubs and float(os.environ.get("LMU_SHEET", "1")) > 0:      # the bodywork as sheet, worked out
+        try:
+            import native
+            import sheet
+            if native.lib("sheet") is not None:
+                half = {k: max(.12, float(np.ptp(_car_points(w[0], in_car(w[0], good[0]["root"]))[:, 0])) / 2) for k, w in W.items()}
+                skin_ = sheet.Skin(S, body, seed=good[0]["seed"], wheels=[(w[1], w[2], half[k]) for k, w in W.items()], frame=frame)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            print(f"crash: no sheet ({type(e).__name__} {e}): the simpler way", flush=True)
+            skin_ = None
     D = np.zeros((n, len(body.X0), 3), np.float32)
     back = np.zeros((n, 3))
     upto = -1
@@ -1170,7 +1390,13 @@ def soft_hits(S, good, P, Q, paths, n, fps, ground, walls):
             h["span"] = span
             wall = soft.Tyres(at, t1, h["nw"], gz, gz + min(top, 1.35), span=span) if h["tyres"] else \
                 soft.Rail(at, t1, h["nw"], gz, gz + min(top, 1.3), not h["soft"], span=span)
-        R = soft.collide(body, wall, P, Q, fps, h["f"] - max(2, int(.03 * fps)), h["f"] + int(1.3 * fps), h["nw"] if h["what"] is not None else None)
+        R = soft.collide(body, wall, P, Q, fps, h["f"] - max(2, int(.03 * fps)), h["f"] + int(1.3 * fps), h["nw"] if h["what"] is not None else None, hz=480 if skin_ is not None and h["v"] > 2.5 else 0)
+        if R.get("fine"):
+            if skin_.hit(R, wall, fps, h["at"]):
+                h["wheels"] = {k: dict(s, per=R["fine"]["per"], f0=int(R["frames"][0]), n=len(R["frames"])) for k, s in zip(W, skin_.wheel) if s["hit"]}
+            else:
+                print("crash: the sheet blew up, the simpler way", flush=True)
+                skin_ = None
         fr = R["frames"]
         D[fr] = R["car"]
         D[fr[-1]:] = R["car"][-1]
@@ -1184,7 +1410,13 @@ def soft_hits(S, good, P, Q, paths, n, fps, ground, walls):
         M_ = M_[(M_[:, 2] < .30) & (np.linalg.norm(M_, axis=1) < 1.7)]
         h["wall_in"] = float(max(0, (-(M_ @ h["nw"])).max())) if len(M_) else 0.0
         h["g"] = float(R["force"].max() / body.mass / 9.81)
-    return body, D, back
+    if skin_ is not None:
+        if skin_.pos:
+            skin_.finish(D)
+            print(f"crash: skin {len(skin_.X0)} nodes in {getattr(skin_, 'panels', 0)} panels, {int(skin_.torn.sum())} strips torn, {int((skin_.held == 0).sum())} nodes off their mounts, {skin_.seconds:.0f} s", flush=True)
+        else:
+            skin_ = None
+    return body, D, back, skin_
 
 
 def bend_soft(S, body, D, good, n, animate):
@@ -1635,7 +1867,7 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
             tyres = gives and bool(re.search(r"ty[ri]e|tire", what.name + " " + " ".join(m.name for m in what.data.materials if m), re.I))
             wall_in = 0.0 if not gives else float(np.clip(.0024 * vn ** 2, 0, .95) if tyres else np.clip(.0009 * vn ** 2, 0, .35)) * K
             depth = float(np.clip(.0022 * vn ** 2 * (.38 if tyres else .75 if gives else 1) * K, .012, .55))        # (the barrier takes its share)
-            good.append(dict(fps=fps, tyres=tyres, wall_in=wall_in, f=int(g), v=vn, dv=dv, speed=speed, n=nc, nw=nr, at=at, at_w=at_w, depth=depth, what=what, wall=wall_at, soft=gives, other=None if what is not None else cj, seed=int(car.get("id") or 0) * 13 + f))
+            good.append(dict(fps=fps, tyres=tyres, wall_in=wall_in, f=int(g), v=vn, dv=dv, speed=speed, n=nc, nw=nr, at=at, at_w=at_w, depth=depth, what=what, wall=wall_at, soft=gives, other=None if what is not None else cj, seed=int(car.get("id") or 0) * 13 + f, root=root))
         if good:
             jobs.append((ci, root, objs, car, S, good, lo, hi))
     if not jobs and not any(c.get("health") for _r, _o, c in cars):
@@ -1648,12 +1880,38 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
         P, Q = paths[ci]
         far = min((float(np.linalg.norm(P[min(n - 1, h["f"])] - cam[min(len(cam) - 1, h["f"])])) for h in good), default=0) if cam is not None else 0
         i = np.arange(n)
-        body, D, back = soft_hits(S, good, P, Q, paths, n, fps, ground, walls)
-        off_ = panels(S, body, D, wheels(root, objs, n), lo, hi, n, rng) if far < near else []
+        name = f"{car.get('vehicle') or ''} {os.path.basename(car.get('model') or '')} {car.get('model') or ''}"
+        W0 = wheels(root, objs, n)
+        fr_ = None
+        if far < near and float(os.environ.get("LMU_SHEET", "1")) > 0 and len(W0) == 4 and float(os.environ.get("LMU_FRAME", "1")) > 0:      # what's under the panels that come off
+            try:
+                import chassis
+                out_ = [_tri(o, p) for o, p, _m in S if re.search(r"body|window|chassis", o.name, re.I) and not re.search(r"int_|_in|led", o.name, re.I)]
+                pts_ = np.concatenate([p for p, _f in out_])
+                zlo_ = float(np.percentile(np.concatenate([p for _o, p, _m in S])[:, 2], .1))
+                fr_ = chassis.build(np.r_[np.percentile(pts_, .1, 0)[:2], zlo_], np.percentile(pts_, 99.9, 0), [w[1] for w in W0.values()], bool(PROTO.search(name)), name,
+                                    int(car.get("id") or 0), chassis.roof_of(pts_), out_).make("lmu_frame", bpy.context.scene.collection, Matrix.Identity(4))
+                fr_.parent = root
+                fr_.matrix_parent_inverse = Matrix.Identity(4)
+                fr_.matrix_basis = Matrix.Identity(4)
+            except Exception as e:  # noqa: BLE001
+                print(f"crash: no frame ({type(e).__name__} {e})", flush=True)
+        body, D, back, skin_ = soft_hits(S, good, P, Q, paths, n, fps, ground, walls, W0, name, far < near, None if fr_ is None else _tri(fr_, _car_points(fr_, np.eye(4))))
+        moved_ = (lambda p, f: skin_.move(p, f)) if skin_ is not None else (lambda p, f: soft.spread(body, D[f], p))
+        if fr_ is not None:
+            if skin_ is None:
+                bpy.data.objects.remove(fr_)
+            else:
+                objs.append(fr_)
+        off_ = panels(S, body, D, W0, lo, hi, n, rng, skin_=skin_, hard=max(h["v"] for h in good)) if far < near else []
         S = skin(root, objs)
         torn = tear(S, good, rng) if far < near else []
         S = skin(root, objs + [t[1] for t in torn] + [g[1] for p_ in off_ for g in p_[2]])
-        n_bend += bend_soft(S, body, D, good, n, animate)
+        if skin_ is not None:
+            import sheet
+            n_bend += sheet.follow(S, skin_, n, animate, _car_points)
+        else:
+            n_bend += bend_soft(S, body, D, good, n, animate)
         # the replay's car is stiff and stops at the wall: let the crushed nose reach it
         inside = cam is not None and min(np.linalg.norm(P[min(n - 1, k)] - cam[min(len(cam) - 1, k)]) for k in range(0, n, max(1, n // 50))) < 3
         dl, dq = np.zeros((n, 3)), np.tile([1.0, 0, 0, 0], (n, 1))
@@ -1662,7 +1920,14 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
         MOVED[car.get("id")] = back
         W = wheels(root, objs, n)
         for h in good:
-            if not W or h["v"] < 4.5:
+            for k, sim in (h.get("wheels") or {}).items():        # the ones that were hit themselves
+                if k in W:
+                    flat = shove_wheel(root, k, W, sim, h, n, fps, animate, known=health is not None)
+                    h["wheel"] = f"{h.get('wheel') or ''} {k} (back {np.linalg.norm(sim['u'][-1]) * 100:.0f} cm, rim {sim['rim'][-1] * 1000:.0f} mm)".strip()
+                    a = np.clip((i - h["f"]) / (.15 * fps), 0, 1)
+                    dl[:, 2] -= flat * .25 * a
+                    del W[k]
+            if not W or h["v"] < 4.5 or h.get("wheels"):
                 continue
             gap = {k: np.linalg.norm(np.maximum(0, np.abs((w_[1] - h["at"])[:2]) - [.15, w_[2]])) for k, w_ in W.items()}
             k = min(gap, key=gap.get)
@@ -1687,7 +1952,7 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
         # pieces
         scene = bpy.context.scene
         vel = np.gradient(P, axis=0) * fps
-        fly_panels(B, off_, body, D, ci, P, Q, dl, good, vel, n, fps, rng)
+        fly_panels(B, off_, moved_, ci, P, Q, dl, good, vel, n, fps, rng)
         if off_:
             print(f"crash: car {car.get('id')} loses " + ", ".join(f"{p_[0]} (frame {p_[1] + 1})" for p_ in off_), flush=True)
         for name, f_, _got in off_:                               # and the lamps in it light nothing any more
@@ -1709,7 +1974,7 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
                 v = np.empty(len(me.vertices) * 3, np.float32)
                 me.vertices.foreach_get("co", v)
                 c = v.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
-                c = c + soft.spread(body, D[f], c)                    # as bent as it was when it came off
+                c = c + moved_(c, f)                                  # as bent as it was when it came off
                 mid = (c.min(0) + c.max(0)) / 2
                 # its own axes along the sheet
                 ax = np.linalg.svd(c - c.mean(0), full_matrices=False)[2] if len(c) > 3 else np.eye(3)
@@ -1781,7 +2046,7 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
         born = np.clip(np.array(B["born"], int), 0, n - 2)
         kick = [(P, Q, ci if any(j[0] == ci for j in jobs) else None, 1.0, 2.35) for ci, (P, Q) in enumerate(paths)]
         X, R = simulate(A["x"], A["q"], A["v"], A["w"], A["half"], A["drag"], born, n, fps, ground, walls, kick, ring=np.array(B["ring"], bool),
-                        sail=np.array((B.get("sail", []) + [0.0] * len(B["ob"]))[:len(B["ob"])]))
+                        sail=np.array((B.get("sail", []) + [0.0] * len(B["ob"]))[:len(B["ob"])]), low=np.isin(np.arange(len(B["ob"])), B.get("low", [])))
         for k, ob in enumerate(B["ob"]):
             if k in B["ride"]:                                     # on the car until then
                 ci, mid, qc, hide = B["ride"][k]
