@@ -49,7 +49,9 @@ def plan(im, lim):
     else:
         return None
     stem = re.sub(r"[^\w.-]", "_", os.path.splitext(os.path.basename(im.filepath_raw.replace("\\", "/")) or im.name)[0])
-    return os.path.join(TEX_DIR, f"{key}_{lim}h", stem + ".png"), src, os.path.splitext(im.filepath_raw)[1].lower()
+    # alpha that isn't see-through but something else (a wall's advert mask, a road's gloss): the colour under it counts even where it's 0
+    straight = "s" if im.alpha_mode == "CHANNEL_PACKED" or re.search(r"_albr(__|\.|$)", stem, re.I) else ""
+    return os.path.join(TEX_DIR, f"{key}_{lim}h{straight}", stem + ".png"), src, os.path.splitext(im.filepath_raw)[1].lower()
 
 
 def make(dst, src, ext, lim):
@@ -65,7 +67,12 @@ def make(dst, src, ext, lim):
             f.write(src)
         src = raw
     try:
-        buf = oiio.ImageBuf(src)
+        if os.path.dirname(dst).endswith("hs"):
+            keep = oiio.ImageSpec()
+            keep.attribute("oiio:UnassociatedAlpha", 1)
+            buf = oiio.ImageBuf(src, 0, 0, keep)
+        else:
+            buf = oiio.ImageBuf(src)
         sp = buf.spec()
         if buf.has_error or not sp.width:
             return False

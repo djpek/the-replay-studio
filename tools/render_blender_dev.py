@@ -966,6 +966,99 @@ def fix_ad_layers(objs):
         print(f"ad boards: {n} materials rebuilt (ad sheet + wear overlay)", flush=True)
 
 
+def mask_adverts(shot, objs):
+    """Street circuit walls (Long Beach): concrete whose picture has white boxes, and in each box one advert from the ad
+    sheet, laid out by the wall's second texture layout. The export lost that layout; tools/track_uv_b.py saves it from the
+    game's own meshes. Colour = concrete x advert, only where the concrete picture's alpha says so."""
+    track = shot.get("track_name") or ""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "tracks", f"{track}.uvb.npz")
+    if not os.path.exists(path):
+        return
+    z = np.load(path)
+    Z = {k: z[k] for k in z.files}
+    books, n, lost = {}, 0, 0
+
+    def keys(p, uv, off):
+        q = np.floor(np.c_[p * 200.0, uv * 400.0] + off).astype(np.int64)
+        h = np.zeros(len(q), np.uint64)
+        for c in range(5):
+            h = h * np.uint64(1099511628211) ^ (q[:, c] & 0xFFFFFFFF).astype(np.uint64)
+        return h
+    for o in objs:
+        if o.type != "MESH" or not o.data.uv_layers:
+            continue
+        me = o.data
+        todo = [(i, base_name(m.name).upper()) for i, m in enumerate(me.materials) if m and base_name(m.name).upper() in z.files]
+        if not todo:
+            continue
+        co = np.empty(len(me.vertices) * 3, np.float32)
+        me.vertices.foreach_get("co", co)
+        M = np.array(o.matrix_world)
+        co = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+        vi = np.empty(len(me.loops), np.int32)
+        me.loops.foreach_get("vertex_index", vi)
+        uv = np.empty(len(me.loops) * 2, np.float32)
+        me.uv_layers[0].data.foreach_get("uv", uv)
+        uv = uv.reshape(-1, 2)
+        fm = np.empty(len(me.polygons), np.int32)
+        me.polygons.foreach_get("material_index", fm)
+        tot = np.empty(len(me.polygons), np.int32)
+        me.polygons.foreach_get("loop_total", tot)
+        lm = np.repeat(fm, tot)
+        out = uv.copy()
+        for i, k in todo:
+            sel = np.flatnonzero(lm == i)
+            # (the same corner in the game's mesh: same place, same first layout; looked up in two grids so one that
+            # sits on a cell's edge in the first is found in the second)
+            for off in (0.5, 0.13, 0.81):
+                if not len(sel):
+                    break
+                if (k, off) not in books:
+                    a = Z[k]
+                    h = keys(a[:, [0, 2, 1]], a[:, 3:5] * [1, -1], off)
+                    o_ = np.argsort(h, kind="stable")
+                    books[k, off] = h[o_], o_
+                h, o_ = books[k, off]
+                want = keys(co[vi[sel]], uv[sel], off)
+                at = np.minimum(np.searchsorted(h, want), len(h) - 1)
+                ok = h[at] == want
+                a = Z[k][o_[at[ok]]]
+                out[sel[ok]] = a[:, 5:7] * [1, -1]
+                sel = sel[~ok]
+            lost += len(sel)
+        lay = me.uv_layers.get("lmu_uvb") or me.uv_layers.new(name="lmu_uvb", do_init=False)
+        lay.data.foreach_set("uv", out.ravel())
+        for i, k in todo:
+            m = me.materials[i]
+            if m.get("lmu_masked_ads"):
+                continue
+            nt = m.node_tree
+            bs = next((x for x in nt.nodes if x.type == "BSDF_PRINCIPLED"), None)
+            imgs = [x for x in nt.nodes if x.type == "TEX_IMAGE" and x.image]
+            ad = next((x for x in imgs if AD_RE.match(x.image.name)), None)
+            wall = next((x for x in imgs if x is not ad and TEX_NAME_RE.match(x.image.name)), None)
+            if bs is None or ad is None or wall is None:
+                continue
+            # (its alpha is a mask, not see-through: read as such, or the concrete turns to speckle where it's 0)
+            wall.image.alpha_mode = "CHANNEL_PACKED"
+            un = nt.nodes.new("ShaderNodeUVMap")
+            un.uv_map = "lmu_uvb"
+            nt.links.new(un.outputs["UV"], ad.inputs["Vector"])
+            mx = nt.nodes.new("ShaderNodeMix")
+            mx.data_type, mx.blend_type = "RGBA", "MULTIPLY"
+            nt.links.new(wall.outputs["Alpha"], mx.inputs["Factor"])
+            nt.links.new(wall.outputs["Color"], mx.inputs[6])
+            nt.links.new(ad.outputs["Color"], mx.inputs[7])
+            nt.links.new(mx.outputs[2], bs.inputs["Base Color"])
+            if bs.inputs["Alpha"].is_linked:
+                nt.links.remove(bs.inputs["Alpha"].links[0])
+            bs.inputs["Alpha"].default_value = 1.0
+            m["lmu_masked_ads"] = 1
+            n += 1
+    if n:
+        print(f"walls with adverts: {n} materials put back together (concrete + one advert per panel), {lost} corners not found", flush=True)
+
+
 def fix_collapsed_ad_uvs(objs):
     """Ad panels whose UVs all collapse to one point (the game picks their ad
     in the shader, the export lost it) show one flat colour of the ad sheet.
@@ -7743,6 +7836,7 @@ def build(shot):
             print(f"ad panel UVs failed: {e}", flush=True)
         try:
             fix_ad_layers(objs)
+            mask_adverts(shot, objs)
         except Exception as e:  # noqa: BLE001
             print(f"ad boards failed: {e}", flush=True)
         road_tints = {}
@@ -8345,6 +8439,10 @@ def build(shot):
         k = day * (1.0 - (0.88 + 0.1 * min(1.0, rain * 2.0)) * ov)
         sun_data.exposure = sun_exp + (math.log2(k) if k > 1e-4 else -30)
     sun_data.angle = math.radians(1.5 + 25.0 * ov + 20.0 * min(1.0, rain * 2.0))
+    if hasattr(sun_data, "exposure") and not getattr(sun_data, "normalize", True):
+        # a wider sun gave more light too (its strength is per bit of sky): 40 % cloud came out three times as bright as 20 %.
+        # Now only the clouds decide, and "light clouds" (20 %) stays as it was. Rain keeps its own look.
+        sun_data.exposure += 2.0 * math.log2(math.radians(6.5) / sun_data.angle) * (1.0 - min(1.0, rain * 4.0))
     if day < 1.0:
         moon = bpy.data.lights.new("moon", "SUN")
         moon.color = (0.6, 0.7, 1.0)
