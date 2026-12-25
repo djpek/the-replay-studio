@@ -8,7 +8,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
-import crash, crowd_real, tyre_look
+import bodywork, crash, crowd_real, tyre_look
 import performer as pf
 
 RATE = 15.0
@@ -360,9 +360,12 @@ class Stop:
         self.enter = stop[3] if len(stop) > 3 else self.T0 - 12
         self.enter = min(self.enter, self.T0 - 9)
         self.spots, self.gate, self.k = [], None, 0
+        self.mend, self.den, self.wing_gone = [], None, False      # what else is changed (bodywork.py), where the old one goes, no rear wing on
+        self.tyres_at = self.ups[-1][0]                          # when the wheels are done
 
-    def man(self, path, face, yellow=False):
-        """a member of the crew: waits in the garage until the car is in the pit lane, does its path, goes back"""
+    def man(self, path, face, yellow=False, start=None, until=None, held=()):
+        """a member of the crew: waits in the garage until the car is in the pit lane (or until `start`), does its path, goes back when the
+        car has left (or at `until`). held: when he carries something together with somebody"""
         self.seed += 1
         k, self.k = self.k, self.k + 1
         seats, self.pick, self.drop = (), -1e9, 1e9
@@ -373,9 +376,11 @@ class Stop:
             w = path[0][1:3]
             first = path[1][0] if path[1][1:] == path[0][1:] else path[0][0]
             path = [q for q in path if q[0] > first] or path[-1:]
-            go = self.enter + .4 + .35 * k
+            go = self.enter + .4 + .35 * k if start is None else max(self.enter + .4 + .35 * k, start + .3 * (k % 4))
             up = go + (2.1 if sits else .2)
             side = np.clip((sy + w[1]) / 2 - inn[1], -2.1, 2.1)
+            if self.den is not None:                             # past what lies there
+                side = -self.den[2] * float(np.clip(-side * self.den[2], .35, 2.1))
             P = np.array([(sx, sy), (inn[0], inn[1] + side), (out[0], out[1] + side), w])
             L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
             come = min(up + L[-1] / 1.75, first - .15)
@@ -385,7 +390,7 @@ class Stop:
             path = [(-1e6, sx, sy)] + there + [(first, *w)] + path
             face = [(-1e6, syaw), (up, syaw), (come, face[0][1])] + [q for q in face[1:] if q[0] > come]
             self.pick = come + .1
-            home = self.Tgo + 2.4 + .5 * k                       # back in, when it has gone
+            home = self.Tgo + 2.4 + .5 * k if until is None else until        # back in, when it has gone
             T = np.array([q[0] for q in path])
             last = np.array([np.interp(home, T, [q[j] for q in path]) for j in (1, 2)])
             P = np.array([last, (out[0], out[1] + side), (inn[0], inn[1] + side), (sx, sy)])
@@ -396,7 +401,7 @@ class Stop:
             face = [q for q in face if q[0] < home] + [(home, face[-1][1]), (end, syaw), (end + 1e6, syaw)]
             self.drop = home - .5
             seats = ((-1e6, go), (end + 3.0, 1e7)) if sits else ()
-        p = pf.Performer(self.t, path, face, seed=self.seed, seats=seats)
+        p = pf.Performer(self.t, path, face, seed=self.seed, seats=seats, held=held)
         p.hold = pf.ease(self.t, self.pick, self.pick + .7) * (1 - pf.ease(self.t, self.drop, self.drop + .6))
         rig, body = crowd_real.actor("Construction_Male_03", False, self.coll)
         body.data = suit("Construction_Male_03", self.colour, self.second, self.key)
@@ -507,12 +512,22 @@ class Stop:
         wait = (g * 2.3, ye + .75)
         last = self.ups[-1][1]
         yaw = math.atan2(-way[0], way[1])
-        p, rig = self.man([(self.T0 - 30, *wait), (self.T0 - .9, *wait), (self.T0 + .25, *spot), (last + .15, *spot), (last + 1.3, g * 2.5, ye + .8), (last + 60, g * 2.6, ye + .8)],
+        aside = [("tail" in self.mend or "wing" in self.mend) and b - a > 14 for a, b in self.ups]      # they need the room: it stays up by itself
+        far = (g * 4.6, 2.55)
+        path = [(self.T0 - 30, *wait), (self.T0 - .9, *wait), (self.T0 + .25, *spot)]
+        for (a, b), q in zip(self.ups, aside):
+            if q:
+                path += [(a + .7, *spot), (a + 2.6, *far), (b - 4.4, *far), (b - 2.2, *spot)]
+        p, rig = self.man(path + [(last + .15, *spot), (last + 1.3, g * 2.5, ye + .8), (last + 60, g * 2.6, ye + .8)],
                           [(self.T0 - 30, yaw), (last + 60, yaw)])
         plugged = np.zeros(len(t))
-        for a, b in self.ups:
-            plugged = np.maximum(plugged, pf.ease(t, a - .42, a - .08) * (1 - pf.ease(t, b, b + .3)))
         off = np.maximum(1 - pf.ease(t, self.T0 - .8, self.T0 + .1), pf.ease(t, last + .2, last + 1.0))
+        for (a, b), q in zip(self.ups, aside):
+            w = pf.ease(t, a - .42, a - .08) * (1 - pf.ease(t, b, b + .3))
+            if q:
+                w = w * np.maximum(1 - pf.ease(t, a + .35, a + .65), pf.ease(t, b - 1.5, b - 1.1))
+                off = np.maximum(off, pf.ease(t, a + .6, a + 1.2) * (1 - pf.ease(t, b - 2.6, b - 1.9)))
+            plugged = np.maximum(plugged, w)
         f, l = self.body_axes(p)
         X = sock + (1 - plugged[:, None]) * (way * .30 + [0, 0, .08])
         X = X * (1 - off[:, None]) + (np.c_[p.xy, np.full(len(t), .82)] + f * .55) * off[:, None]
@@ -532,7 +547,7 @@ class Stop:
     def fuel(self):
         t, g = self.t, self.g
         a = next((b for _a, b in self.ups if b < self.ups[-1][0]), self.T0 + .6) + .9
-        b = self.ups[-1][0] - (5.2 if self.four else .9)
+        b = self.ups[-1][0] - (5.2 if self.four and not self.mend else .9)
         if b - a < 3:
             b = self.ups[-1][0] - .9
         if b - a < 3:
@@ -542,7 +557,7 @@ class Stop:
         port = np.array([g * (self.half - .02), y, .90])
         spot = (g * (self.half + .56), y + .16)
         wait = (g * 3.35, y + .5)
-        p, rig = self.man([(self.T0 - 30, *wait), (a - 2.3, *wait), (a - .5, *spot), (b + .5, *spot), (b + 2.2, *wait), (b + 90, *wait)], [(self.T0 - 30, -g * math.pi / 2), (b + 90, -g * math.pi / 2)], True)
+        p, rig = self.man([(self.T0 - 30, *wait), (a - 2.3, *wait), (a - .5, *spot), (b + .5, *spot), (b + 2.2, *wait), (b + 90, *wait)], [(self.T0 - 30, -g * math.pi / 2), (b + 90, -g * math.pi / 2)], True, until=b + 2.4 if self.mend else None)
         inn = pf.ease(t, a - .5, a) * (1 - pf.ease(t, b, b + .45))
         f, l = self.body_axes(p)
         carry = np.c_[p.xy, np.full(len(t), .98)] + f * .47
@@ -572,7 +587,7 @@ class Stop:
         # and the man with the extinguisher
         spot = (g * 2.55, y + 1.45)
         p, rig = self.man([(self.T0 - 30, g * 3.5, y + 1.7), (a - 2.4, g * 3.5, y + 1.7), (a - .8, *spot), (b + .4, *spot), (b + 1.8, g * 3.6, y + 1.7), (b + 90, g * 3.6, y + 1.7)],
-                          [(self.T0 - 30, -g * 1.2), (b + 90, -g * 1.2)], True)
+                          [(self.T0 - 30, -g * 1.2), (b + 90, -g * 1.2)], True, until=b + 2.0 if self.mend else None)
         f, l = self.body_axes(p)
         X = np.c_[p.xy, np.full(len(t), .62)] + f * .27
         X, _d = self.laid(p, X, f, (g * 3.55, y + 1.3, 0), (0, 1, 0), 0.0)
@@ -606,7 +621,7 @@ class Stop:
         spot = (g * (self.half + .22), y0 - .22)
         wait = (g * 3.1, y0 - .6)
         fc = -g * math.pi / 2
-        p, rig = self.man([(self.T0 - 30, *wait), (a - 1.8, *wait), (a, *spot), (b, *spot), (b + 1.6, *wait), (b + 90, *wait)], [(self.T0 - 30, fc), (b + 90, fc)])
+        p, rig = self.man([(self.T0 - 30, *wait), (a - 1.8, *wait), (a, *spot), (b, *spot), (b + 1.6, *wait), (b + 90, *wait)], [(self.T0 - 30, fc), (b + 90, fc)], until=b + 1.7 if self.mend else None)
         w = pf.ease(t, a - .4, a + .2) * (1 - pf.ease(t, b - .1, b + .4))
         p.crouch(.04, .98, w)
         near, far = ("L", "R")
@@ -677,7 +692,8 @@ class Stop:
     def pair(self, end, W):
         """the gun and the hands at one end of the car: far wheel, then round to the near one"""
         t, g = self.t, self.g
-        U, Dn = self.ups[-1]
+        U, Dn = self.tyres_at, self.ups[-1][1]
+        ready = U - 11 if self.mend else None                      # after a repair: when that's done
         k = min((Dn - U) / 9.4, 1.25)
         T = lambda x: U + x * k
         tags = [q for q in W if (W[q][1][1] < 0) == (end == "F")]
@@ -711,7 +727,7 @@ class Stop:
         face = [(self.T0 - 40, -g * math.pi / 2)] + [(q, yaw(at_(q), b)) for q, b in
                 [(U - 1.9, N1), (U - .7, N1), (U - .15, c1["H"]), (T(1.05), c1["H"]), (T(1.5), O1), (T(1.75), N1), (T(2.2), c1["H"] + [0, 0, 0]), (T(2.8), c1["H"]), (T(3.05), O1), (T(3.3), O1),
                  (T(5.2), D), (T(5.45), D), (T(6.0), c2["H"]), (T(6.5), c2["H"]), (T(6.95), O2), (T(7.2), N2), (T(7.6), c2["H"]), (T(8.25), c2["H"]), (T(8.9), c2["H"]), (Dn + 60, c2["H"])]]
-        p, rig = self.man(path, face)
+        p, rig = self.man(path, face, start=ready)
         f, l = self.body_axes(p)
         carry, held = np.c_[p.xy, np.full(len(t), .95)] + f * (.20 + c1["w2"]), pf.nrm(f + [0, 0, .12])
 
@@ -764,7 +780,7 @@ class Stop:
         path = [(self.T0 - 40, home[0] + g * .1, home[1] - e * .85), (U - 5.6, home[0] + g * .1, home[1] - e * .85), (U - 4.4, *turn(g)), (U - 3.2, *turn(-g)), (U - 2.4, *xy(P1(.5, 1.9))), (U - 1.5, *xy(B1)), (T(3.35), *xy(B1)),
                 (T(3.95), *xy(P1(.75, 1.55))), (T(4.35), *turn(s1)), (T(5.0), *turn(s2)), (T(5.4), *xy(B2)), (T(8.75), *xy(B2)), (T(9.2), *xy(P2(.75, 1.35))), (Dn + .8, *xy(P2(.85, 1.7))), (Dn + 60, *xy(P2(.85, 1.8)))]
         face = [(self.T0 - 40, -g * math.pi / 2), (U - 1.6, yaw(B1, c1["H"])), (T(3.35), yaw(B1, c1["H"])), (T(5.4), yaw(B2, c2["H"])), (Dn + 60, yaw(B2, c2["H"]))]
-        p, rig = self.man(path, face)
+        p, rig = self.man(path, face, start=ready)
         f, l = self.body_axes(p)
         nut = lambda c, more: c["H"] + [c["s"] * (c["w2"] - .03 + .20 + more), 0, 0]
         keys, buzz = [], np.zeros(len(t), bool)
@@ -969,7 +985,25 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
                     v = I @ np.array([x, y_, 0, 1.0])
                     st.spots.append((v[0], v[1], w + math.atan2(I[1, 0], I[0, 0]), sits))
                 st.gate = tuple((I @ np.array([0, q, 0, 1.0]))[:2] for q in (-.5, .5))
-            st.four = four = stop[2][-1][1] - stop[2][-1][0] > 6
+            st.W = W
+            up = stop[2][-1]
+            st.mend = list(stop[5]) if len(stop) > 5 and os.environ.get("LMU_REPAIR", "1") != "0" else []
+            if st.mend and up[1] - up[0] < 15:
+                st.mend = []
+            st.four = four = up[1] - up[0] > (30 if st.mend else 6)
+            if st.mend:
+                proto = float(np.percentile(pt[np.abs(pt[:, 0]) < .5][:, 2], 99)) < 1.2 and not re.search(r"gt3|gte", str(car.get("model")), re.I)
+                st.wing_gone = bool(((car.get("health") or {}).get("off") or [(0, 0)])[0][1] & 32) or any(b_ & 32 and t0 + f_ / fps < up[0] for f_, b_ in (car.get("health") or {}).get("off") or [])
+                st.mend = bodywork.kinds_for(st.mend, proto)
+                if four:
+                    st.tyres_at = up[1] - 10.4
+                if hall and hall["spots"]:
+                    s_ = -float(np.sign(np.mean([q[0] for q in hall["spots"][:5]])) or 1.0)       # away from the chairs
+                    I = np.linalg.inv(J) @ hall["M"]
+                    st.den = (s_, I, float(np.sign((I[:3, :3] @ np.array([s_, 0, 0]))[1])))
+                    for j in range(2 * len(st.mend) + 1):        # and where some more wait
+                        v = I @ np.array([-s_ * (.35 + .55 * j), 1.45 + .35 * (j % 2), 0, 1.0])
+                        st.spots.append((v[0], v[1], math.pi * .98 + math.atan2(I[1, 0], I[0, 0]), False))
             st.booms()
             st.jacks()
             if four:                                             # (they have the chairs: they wait longest)
@@ -978,6 +1012,8 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
             st.lance()
             st.fuel()
             st.screen()
+            for j, kind in enumerate(st.mend):
+                bodywork.change(st, kind, proto, up[0], (st.tyres_at - 1.6) if four else up[1] - .8, 4.5 * j, len(st.mend) > 1)
             put = True
             done += 1
             print(f"pit stop: car {car.get('id')} {stop[1] - stop[0]:.0f} s, " + ("fuel and tyres" if four else "fuel only") + f", garage on its {'left' if g > 0 else 'right'}", flush=True)

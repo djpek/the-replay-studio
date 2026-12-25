@@ -184,7 +184,20 @@ fn main() {
                     format!("[{:.2},{:.2},[{}],{:.2},{:.2}]", p.stop, p.go, u.join(","), p.enter, p.leave)
                 })
                 .collect();
-            out.push(format!("\"{id}\":{{\"stops\":[{}],\"off\":[{}],\"roll\":[{}],\"discs\":[{}]}}", stops.join(","), ch.join(","), roll.join(","), discs.join(",")));
+            let (hits, moved) = knocks(&c.samples, t1);
+            let all: Vec<String> = pit_stops(&c.samples, f32::MIN, t1 + 120.0)
+                .iter()
+                .map(|p| {
+                    let u: Vec<String> = p.ups.iter().map(|(a, b)| format!("[{a:.2},{b:.2}]")).collect();
+                    format!("[{:.2},{:.2},[{}]]", p.stop, p.go, u.join(","))
+                })
+                .collect();
+            let hits: Vec<String> = hits.iter().map(|h| format!("[{:.2},{:.1},{:.1},{:.1}]", h[0], h[1], h[2], h[3])).collect();
+            let moved: Vec<String> = moved.iter().map(|t| format!("{t:.2}")).collect();
+            out.push(format!(
+                "\"{id}\":{{\"stops\":[{}],\"stops_all\":[{}],\"off\":[{}],\"hits\":[{}],\"moved\":[{}],\"roll\":[{}],\"discs\":[{}]}}",
+                stops.join(","), all.join(","), ch.join(","), hits.join(","), moved.join(","), roll.join(","), discs.join(",")
+            ));
         }
         println!("{{{}}}", out.join(","));
         return;
@@ -211,6 +224,53 @@ fn main() {
     for ((c, t), n) in &r.stats.counts {
         println!("  ({c}, {t:2}) {n}");
     }
+}
+
+/// Knocks harder than tyres and brakes manage (about 3.5 g and a bit, over 0.1 s), from the start of the replay to `to`: when, the
+/// change of speed to the car's left and forwards (m/s), how fast it went before. And when it was put somewhere else (back to its
+/// garage: as new).
+fn knocks(s: &[vcr::Sample], to: f32) -> (Vec<[f32; 4]>, Vec<f32>) {
+    let (mut out, mut moved): (Vec<[f32; 4]>, Vec<f32>) = (Vec::new(), Vec::new());
+    let mean = |i: usize, j: usize| -> Option<[f32; 2]> {
+        let dt = s[j].t - s[i].t;
+        (dt > 0.05 && dt < 0.22).then(|| [(s[j].pos[0] - s[i].pos[0]) / dt, (s[j].pos[2] - s[i].pos[2]) / dt])
+    };
+    let mut last = [0usize; 4];
+    for i in 1..s.len() {
+        if s[i].t > to {
+            break;
+        }
+        let step = ((s[i].pos[0] - s[i - 1].pos[0]).powi(2) + (s[i].pos[2] - s[i - 1].pos[2]).powi(2)).sqrt();
+        if step > 25.0 && step > 130.0 * (s[i].t - s[i - 1].t).max(0.02) {
+            moved.push(s[i].t);
+        }
+        // the samples 0.13 and 0.03 s before, 0.03 and 0.13 s after
+        for (k, d) in [-0.13f32, -0.03, 0.03, 0.13].iter().enumerate() {
+            while last[k] + 1 < s.len() && s[last[k] + 1].t <= s[i].t + d {
+                last[k] += 1;
+            }
+        }
+        let (Some(a), Some(b)) = (mean(last[0], last[1]), mean(last[2], last[3])) else { continue };
+        let (va, vb) = (a[0].hypot(a[1]), b[0].hypot(b[1]));
+        let d = [b[0] - a[0], b[1] - a[1]];
+        if va.max(vb) > 115.0 || d[0].hypot(d[1]) < 6.6 || moved.last().is_some_and(|m| s[i].t - m < 1.0) {
+            continue;
+        }
+        if s[last[0]..=last[3]].windows(2).any(|w| (w[1].pos[0] - w[0].pos[0]).hypot(w[1].pos[2] - w[0].pos[2]) > 115.0 * (w[1].t - w[0].t).max(0.004)) {
+            continue; // (a hiccup of the network, not a knock)
+        }
+        let (r, r1) = s[last[0]].rot[1].sin_cos();
+        let now = [s[i].t, d[0] * r1 - d[1] * r, -d[0] * r - d[1] * r1, va];
+        match out.last_mut() {
+            Some(p) if now[0] - p[0] < 0.6 => {
+                if now[1].hypot(now[2]) > p[1].hypot(p[2]) {
+                    *p = now;
+                }
+            }
+            _ => out.push(now),
+        }
+    }
+    (out, moved)
 }
 
 /// A stop in the car's own pit box.

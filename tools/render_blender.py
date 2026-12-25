@@ -7945,6 +7945,12 @@ def crashes(shot, track_objs, cl, cam_ob=None):
     health = car_health.get(shot)
     for _r, _o, c in cars:
         c["health"] = health.get(int(c.get("id", -1)))
+    try:                                                     # what earlier knocks did to them stays until their team mends it
+        import bodywork
+        close = [q for q in cars if (car_min_cam_dist(q[2], shot) or 0) < 90]
+        bodywork.old_dents(close)
+    except Exception as e:  # noqa: BLE001
+        print(f"old damage: {type(e).__name__} {e}", flush=True)
     if shot.get("still_frame") is not None:
         n_ = shot["frame_count"]
         for ci, (r_, o_, c) in enumerate(cars):

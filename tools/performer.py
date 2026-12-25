@@ -136,7 +136,7 @@ def track(t, keys):
 class Performer:
     """One person over the times t (s). path: [(time, x, y)] where they stand and walk; face: [(time, yaw)] for when they stand."""
 
-    def __init__(self, t, path, face, g="m", seed=0, idle=None, seats=()):
+    def __init__(self, t, path, face, g="m", seed=0, idle=None, seats=(), held=()):
         self.t, self.S = np.asarray(t, float), skeleton(g)
         S = self.S
         K = len(self.t)
@@ -160,12 +160,20 @@ class Performer:
         yaw_m = np.unwrap(np.arctan2(v[:, 0], -v[:, 1]))
         told = np.interp(fine, [f[0] for f in face], np.unwrap([f[1] for f in face])) if len(face) > 1 else np.full(len(fine), face[0][1])
         w = np.clip((sp - .15) / .5, 0, 1)
+        told_ = np.zeros(len(fine))                              # held [(from, to)]: carrying something with somebody, also backwards
+        for a, b in held:
+            told_ = np.maximum(told_, ease(fine, a - .3, a + .1) * (1 - ease(fine, b - .1, b + .3)))
+        w = w * (1 - told_)
         d = np.stack([np.sin(yaw_m) * w + np.sin(told) * (1 - w), np.cos(yaw_m) * w + np.cos(told) * (1 - w)], 1)
         ker = np.hanning(17)[1:-1]
         ker /= ker.sum()
         d = np.stack([np.convolve(np.pad(d[:, j], 7, "edge"), ker, "valid") for j in (0, 1)], 1)
         yaw = np.unwrap(np.arctan2(d[:, 0], d[:, 1]))
         self.yaw = np.interp(self.t, fine, yaw)
+        if len(held):
+            ahead = v[:, 0] * np.sin(yaw) - v[:, 1] * np.cos(yaw)
+            back = np.where((told_ > .5) & (ahead < -.2 * sp), -1.0, 1.0)
+            dist = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(x, axis=0), axis=1) * back[1:])])
         def stride(kind, least):
             C = crowd_real.clips(g, kind)
             C = [c for c in C if c["speed"] > least] or C

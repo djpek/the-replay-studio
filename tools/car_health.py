@@ -11,7 +11,7 @@ _C = {}
 
 def get(shot):
     """{car id: {off: [(frame, bits)] (the first is how the shot starts), flat: [(wheel 0-3, frame from, frame to, how much
-    smaller it rolls)], discs: frames x 4 deg C or None, stops: [(stands, goes, [[up on its jacks, down], ..], into the pit lane, out of it)] (s of the replay)}}"""
+    smaller it rolls)], discs: frames x 4 deg C or None, stops: [(stops, goes, [[up on its jacks, down], ..])] (s of the replay)}}"""
     key = (shot.get("replay_path"), shot.get("start_time"), shot.get("frame_count"), shot.get("fps"))
     if key in _C:
         return _C[key]
@@ -27,6 +27,7 @@ def get(shot):
         print(f"car health: {type(e).__name__} {e}", flush=True)
         return out
     t = t0 + np.arange(n) / fps
+    hard = knocks(J)
     for c, d in J.items():
         off, now = [], 0
         for tt, bits in d["off"]:
@@ -37,33 +38,62 @@ def get(shot):
         off = [(0, now)] + off
         T = np.array(d["discs"], float).reshape(-1, 5)
         discs = np.stack([np.interp(t, T[:, 0], T[:, 1 + k]) for k in range(4)], 1) if len(T) > 1 else None
-        out[int(c)] = dict(off=off, flat=flats(np.array(d.get("roll") or [], float).reshape(-1, 5), d["off"], t0, t1, fps), discs=discs, stops=[x for x in d.get("stops") or [] if x[4] > t0 and x[3] < t1])
+        out[int(c)] = dict(off=off, flat=flats(np.array(d.get("roll") or [], float).reshape(-1, 5), d["off"], t0, t1, fps), discs=discs, stops=[x for x in d.get("stops") or [] if x[1] > t0 and x[0] < t1])
+        mended(out[int(c)], d, hard.get(c, []), t0)
     return out
 
 
-_P = {}
+MEND = 15.0
 
 
-def pits(shot):
-    """{car id: {box: its place in the pit lane (studio axes), visits: [(into the lane, stands, goes, out of the lane, longest on
-    its jacks)]}}, over the whole replay"""
-    rp = shot.get("replay_path")
-    if rp not in _P:
-        _P[rp] = {}
-        if rp and os.path.exists(rp) and os.path.exists(EXE):
-            try:
-                J = json.loads(subprocess.run([EXE, rp, "--pits"], capture_output=True, text=True, timeout=180, check=True).stdout)
-                _P[rp] = {int(k): v for k, v in J.items()}
-            except Exception as e:  # noqa: BLE001
-                print(f"pit stops: {type(e).__name__} {e}", flush=True)
-    return _P[rp]
+def knocks(J):
+    """{car: [(when, to its left, forwards (m/s), speed)]}: hard hits. When many cars have one at the same moment it's the PC that
+    recorded the replay that got stuck for a moment."""
+    L = sorted((h[0], c) for c, d in J.items() for h in d.get("hits") or [])
+    T = np.array([x[0] for x in L])
+    many = max(3, int(np.ceil(.25 * len(J))))
+    out = {}
+    for c, d in J.items():
+        for h in d.get("hits") or []:
+            i, j = np.searchsorted(T, [h[0] - 1.2, h[0] + 1.2])
+            if len({x[1] for x in L[i:j]}) < many:
+                out.setdefault(c, []).append(tuple(h))
+    return out
 
 
-def tyre_age(shot, car):
-    """for how long (s) a car has been on these tyres when the shot starts"""
-    t = float(shot.get("start_time") or 0)
-    v = [x[2] for x in (pits(shot).get(int(car.get("id", -1))) or {}).get("visits", []) if x[2] <= t and x[4] > 6]
-    return max(0.0, t - (max(v) if v else 0.0))
+def side(h):
+    """which end of the car a knock was at"""
+    _t, left, fwd = h[:3]
+    return "tail" if fwd > .5 * abs(left) else "nose"
+
+
+def mended(got, d, hits, t0):
+    """Adds to each stop what was changed there (its sixth value): the replay has the car on its jacks far longer than new tyres
+    take. dents: the knocks before the shot that nobody has mended yet [(to its left, forwards, speed)]."""
+    ev = [(h[0], 0, h) for h in hits] + [(m, 1, None) for m in d.get("moved") or []] + [(s[0] + .01, 2, s) for s in d.get("stops_all") or d.get("stops") or []]
+    ev += [(x[0], 3, x[1]) for x in d.get("off") or []]
+    since, wing = [], False
+    keep = {round(s[0], 2): s for s in got["stops"]}
+    dents = []
+    for tt, k, x in sorted(ev, key=lambda q: (q[0], q[1])):
+        if k == 0:
+            since.append(x)
+        elif k == 1:
+            since, wing = [], False
+        elif k == 3:
+            wing = bool(x & WING) or wing and tt < 0
+        elif max((b - a for a, b in x[2]), default=0) >= MEND:
+            what = sorted({side(h) for h in since} | ({"wing"} if wing else set())) or ["nose"]
+            s = keep.get(round(x[0], 2))
+            if s is not None and len(s) == 5:
+                s.append(what)
+            if x[1] <= t0:
+                since, wing = [], False
+            else:
+                since = since if tt < t0 else []
+        if tt <= t0:
+            dents = list(since)
+    got["dents"] = [h[1:4] for h in sorted(dents, key=lambda h: -np.hypot(h[1], h[2]))[:4]]
 
 
 def flats(A, off, t0, t1, fps):
