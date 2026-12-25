@@ -2,6 +2,7 @@
 cockpit; springs give, stay bent once pulled or pushed too far, harden as they pack together, and snap. The barrier is made of
 its own masses: tyres in strapped stacks, or a steel rail on posts. Both push on each other; the cockpit follows the replay."""
 import math
+import zlib
 import re
 import numpy as np
 
@@ -500,34 +501,64 @@ def modes(D, most=7, err=.004):
     return out
 
 
+def _filled(body):
+    """what every place of the grid gets from the masses (places x masses): empty ones take their neighbours'"""
+    G = getattr(body, "_fill", None)
+    if G is None:
+        n = len(body.I)
+        g = np.zeros((*body.n, n), np.float32)
+        g[(*body.I.T, np.arange(n))] = 1
+        have = np.zeros(tuple(body.n), bool)
+        have[tuple(body.I.T)] = True
+        for _ in range(4):
+            if have.all():
+                break
+            s, c = np.zeros_like(g), np.zeros(have.shape, np.float32)
+            for ax in range(3):
+                for d in (-1, 1):
+                    m = np.roll(have, d, ax)
+                    sl = [slice(None)] * 3
+                    sl[ax] = 0 if d == 1 else -1
+                    m[tuple(sl)] = False
+                    s += np.where(m[..., None], np.roll(g, d, ax), 0)
+                    c += m
+            new = ~have & (c > 0)
+            g[new] = s[new] / c[new][:, None]
+            have |= new
+        G = body._fill = g.reshape(-1, n)
+    return G
+
+
+_AT = {}
+
+
+def _shares(body, p):
+    """the eight places of the grid round each p, and how much of each it takes"""
+    p = np.ascontiguousarray(p)
+    key = (id(body), p.shape, p.dtype.char, zlib.adler32(p))
+    got = _AT.pop(key, None)
+    if got is None:
+        q = np.clip((p - body.lo) / body.h - .5, 0, body.n - 1.0001)
+        i = np.minimum(q.astype(int), body.n - 2)
+        f = q - i
+        f = f * f * (3 - 2 * f) * .5 + f * .5
+        e = np.array([[c >> 2, c >> 1 & 1, c & 1] for c in range(8)])
+        at = (i[:, None] + e) @ [body.n[1] * body.n[2], body.n[2], 1]
+        w = np.where(e, f[:, None], 1 - f[:, None]).prod(2)
+        got = at.T.astype(np.int32), w.T.astype(np.float32)
+        while len(_AT) > 6:
+            _AT.pop(next(iter(_AT)))
+    _AT[key] = got
+    return got
+
+
 def spread(body, D, p):
     """displacements D (masses x 3) at any places p of the car's skin: smooth between the masses"""
-    g = np.full((*body.n, 3), np.nan)
-    g[tuple(body.I.T)] = D
-    # empty places take their neighbours' (outside of the skin)
-    for _ in range(4):
-        hole = np.isnan(g[..., 0])
-        if not hole.any():
-            break
-        s, c = np.zeros_like(g), np.zeros(g.shape[:3])
-        v = np.where(hole[..., None], 0, g)
-        for ax in range(3):
-            for d in (-1, 1):
-                m = np.roll(~hole, d, ax)
-                sl = [slice(None)] * 3
-                sl[ax] = 0 if d == 1 else -1
-                m[tuple(sl)] = False
-                s += np.where(m[..., None], np.roll(v, d, ax), 0)
-                c += m
-        g = np.where((hole & (c > 0))[..., None], s / np.maximum(c, 1)[..., None], g)
-    g = np.nan_to_num(g)
-    q = np.clip((p - body.lo) / body.h - .5, 0, body.n - 1.0001)
-    i = np.minimum(q.astype(int), body.n - 2)
-    f = q - i
-    f = f * f * (3 - 2 * f) * .5 + f * .5
-    out = np.zeros((len(p), 3))
-    for c in range(8):
-        e = np.array([c >> 2, c >> 1 & 1, c & 1])
-        w = np.prod(np.where(e, f, 1 - f), 1)
-        out += w[:, None] * g[tuple((i + e).T)]
-    return out
+    if not len(p):
+        return np.zeros((0, 3))
+    C = _filled(body) @ np.asarray(D, np.float32)
+    at, w = _shares(body, p)
+    out = np.zeros((len(p), 3), np.float32)
+    for a, b in zip(at, w):
+        out += C[a] * b[:, None]
+    return out.astype(np.float64)

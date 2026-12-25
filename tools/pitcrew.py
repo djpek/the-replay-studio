@@ -704,9 +704,9 @@ class Stop:
         key_thing(o, self.fr, X, pf.rz(p.yaw), self.J)
 
     def board(self):
-        """The one with the stop board on its pole: he shows the driver where to stop, keeps it in front of him while they work, checks that
-        nothing comes along the lane, pulls it up and steps back. Where the nose comes off he's in the way: he keeps the pole upright then,
-        and takes a step out into the lane until the new one's on."""
+        """The one with the stop board on its pole: he stands off to the side and holds it low in front of the car, shows the driver where to
+        stop, keeps it there while they work, checks that nothing comes along the lane, and lifts it when he's good to go. Only while the nose
+        is off and on again he's in the way: he lifts the pole, steps out into the lane, and comes back to hold it down as before."""
         t, g, y0 = self.t, self.g, self.ends[0]
         T0, Tgo = self.T0, self.Tgo
         T_ = self.when.get("nose") if not self.trip else None
@@ -714,7 +714,7 @@ class Stop:
         if busy and Tgo - busy[1] < 2.2:
             busy = (busy[0], Tgo + 1.5)
         s0 = -g if busy else g
-        spot, aside = (lambda s: (s * 1.28, y0 - 2.15)), (-g * 2.80, y0 - 2.45)
+        spot, aside = (lambda s: (s * 1.86, y0 - 1.55)), (-g * 2.80, y0 - 2.45)
         w_ = self.wall
         wait = (g * 3.2, y0 - 2.6) if not w_ else (g * (w_ - .75), y0 - (3.75 if "nose" in self.mend else 2.0))
         end_ = (g * (3.0 if not w_ else w_ - .55), y0 - 1.75)
@@ -722,17 +722,17 @@ class Stop:
         eyes = [(T0 - 6, np.array([-g * 2.0, 9.0, .6])), (T0 - 2.0, np.array([0, y0 + 3, .6])), (T0 + 1.0, np.array([0, y0 + 1.2, .8]))]
         if busy:
             b0, b1 = busy
-            path += [(b0, *spot(s0)), (b0 + .85, *aside), (b1, *aside)] + ([(b1 + 1.5, *spot(g))] if b1 < Tgo else [])
+            path += [(b0, *spot(s0)), (b0 + .85, *aside), (b1, *aside)] + ([(b1 + 1.7, *spot(g))] if b1 < Tgo else [])
             eyes += [(b0, np.array([0, y0 - .3, .6])), (b1, np.array([0, y0 - .3, .6]))]
         if not busy or busy[1] < Tgo:
-            path += [(Tgo - .30, *spot(g)), (Tgo + .60, g * 2.30, y0 - 2.05), (Tgo + 2.2, *end_)]
+            path += [(Tgo - .30, *spot(g)), (Tgo + .60, g * 2.35, y0 - 1.65), (Tgo + 2.2, *end_)]
         eyes += [(Tgo - 5.0, np.array([0, y0 + 1.2, .8])), (Tgo - 3.6, np.array([-g * 3.0, 14.0, .8])), (Tgo - 2.4, np.array([-g * 3.0, 14.0, .8])), (Tgo - 1.8, np.array([0, y0 + 1.2, .8])), (Tgo + .8, np.array([-g * 1.5, y0 - 4.0, .7])), (Tgo + 4, np.array([-g * 2.5, y0 - 16.0, .7]))]
         eyes = [q for i, q in enumerate(eyes) if i == 0 or q[0] > eyes[i - 1][0]]
         yaw = lambda a, b: math.atan2(b[0] - a[0], -(b[1] - a[1]))
         car = (0.0, y0 + .4)
         face = [(T0 - 30, yaw(wait, car)), (T0 - 3.4, yaw(spot(s0), car))]
         if busy:
-            face += [(busy[0], yaw(spot(s0), car)), (busy[0] + .85, yaw(aside, car)), (busy[1], yaw(aside, car))] + ([(busy[1] + 1.5, yaw(spot(g), car))] if busy[1] < Tgo else [])
+            face += [(busy[0], yaw(spot(s0), car)), (busy[0] + .85, yaw(aside, car)), (busy[1], yaw(aside, car))] + ([(busy[1] + 1.7, yaw(spot(g), car))] if busy[1] < Tgo else [])
         face += [(max(Tgo - .3, face[-1][0] + .1), face[-1][1])]
         out = [face[0]]
         for q, a in face[1:]:
@@ -740,19 +740,25 @@ class Stop:
         p, rig = self.man(path, out + [(Tgo + 90, out[-1][1])], until=Tgo + 2.3)
         f, l = self.body_axes(p)
         side = np.sign(p.xy[:, :1] + 1e-6)
-        down_ = pf.ease(t, T0 - 3.6, T0 - 2.6) * (1 - pf.ease(t, Tgo - .32, Tgo + .12)) * (0 if busy else 1)          # in front of the car
+        up1 = 1 - pf.ease(t, Tgo - .72, Tgo - .30)               # good to go: up with it
+        if busy:                                                 # in front of the car, but for while the nose is off
+            down_ = pf.ease(t, T0 - 3.6, T0 - 2.6) * (1 - pf.ease(t, busy[0] - .55, busy[0] - .05))
+            if busy[1] < Tgo:
+                down_ = np.maximum(down_, pf.ease(t, busy[1] + 1.45, busy[1] + 2.15) * up1)
+        else:
+            down_ = pf.ease(t, T0 - 3.6, T0 - 2.6) * up1
         wave = np.exp(-((t - T0 + 1.7) / .95) ** 4)
-        z = 1.20 + wave * .13 * np.sin(2 * math.pi * 1.7 * t) - .16 * pf.ease(t, T0 - .5, T0 - .1) * (1 - pf.ease(t, T0 + .8, T0 + 2.0)) + .012 * np.sin(t * 1.1)
-        B = np.stack([.05 * side[:, 0] + .03 * np.sin(t * .8), np.full(len(t), y0 - 1.62), z], 1)
-        hold = np.c_[p.xy, 1.02 + .30 * np.exp(-((t - Tgo - .25) / .55) ** 4) * (1 if busy else 0)] + f * .30 - l * .10
+        z = 1.02 + wave * .13 * np.sin(2 * math.pi * 1.7 * t) - .16 * pf.ease(t, T0 - .5, T0 - .1) * (1 - pf.ease(t, T0 + .8, T0 + 2.0)) + .012 * np.sin(t * 1.1)
+        B = np.stack([.12 * side[:, 0] + .03 * np.sin(t * .8), np.full(len(t), y0 - 1.62), z], 1)
+        hold = np.c_[p.xy, 1.04 + .26 * np.exp(-((t - Tgo - .15) / .70) ** 4)] + f * .30 - l * .10
         up_ = pf.nrm(np.stack([.10 * np.sin(t * .7) + 0 * t, 0 * t + .06, 1 + 0 * t], 1))
         k = down_[:, None]
         d = pf.nrm(pf.nrm(B - hold) * k + up_ * (1 - k) + f * (k * (1 - k)) * .8)
         X = hold + d * -.25 * (1 - k) + l * .06 * (1 - k)
-        n = np.tile([0.0, 1.0, 0.0], (len(t), 1))                # it looks to the driver
+        n = np.tile([0.0, -float(s0), 0.0], (len(t), 1))         # it looks to the driver, and the word's the right way up while the pole's level
         n = pf.nrm(n - (n * d).sum(1, keepdims=True) * d)
-        if busy and busy[1] < Tgo:                               # (on the other side the pole's the other way round: he turns it in his hands)
-            q_ = math.pi * (1 - pf.ease(t, busy[0] + 1.0, busy[0] + 2.2))[:, None]
+        if busy and busy[1] < Tgo:                               # (on the other side the pole points the other way: he turns it in his hands)
+            q_ = math.pi * pf.ease(t, busy[0] + 1.0, busy[0] + 2.2)[:, None]
             n = n * np.cos(q_) + np.cross(d, n) * np.sin(q_)
         R = np.stack([d, n, np.cross(d, n)], -1)
         h2 = X + d * .52
@@ -766,9 +772,7 @@ class Stop:
         L = 1.62
         o = _obj("lmu_stop_board", _tubes("lmu_stop_board", [((-.12, 0, 0), (L - .30, 0, 0), .014, .014, k_), ((L, -.012, 0), (L, .012, 0), .315, .315, w), ((L, -.015, 0), (L, .015, 0), .285, .285, r)], 40), self.coll)
         key_thing(o, self.fr, X, R, self.J)
-        i = int(np.clip(np.searchsorted(t, (Tgo + (busy[1] if busy and busy[1] < Tgo else T0)) / 2), 0, len(t) - 1))
-        u_ = 1.0 if R[i, 2, 2] > 0 else -1.0
-        up_ = [1.0, 0, 0] if busy else [0, 0, u_]                # (the word's the right way up the way he holds it)
+        up_ = [0, 0, 1.0]
         for m_ in (1.0, -1.0):
             fc = bpy.data.curves.new("lmu_stop_text", "FONT")
             fc.body, fc.align_x, fc.align_y, fc.size, fc.extrude, fc.offset = "STOP", "CENTER", "CENTER", .205, .0015, .006

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <omp.h>
 typedef float f;
+#define VW 16                                                     /* how many at a time */
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define MAX(a,b) ((a)>(b)?(a):(b))
 static inline f clampf(f x, f a, f b) { return x < a ? a : x > b ? b : x; }
@@ -96,70 +97,95 @@ int sheet_run(const Par *P, const f *X0, f *x, f *v, const f *m, const int *E, c
 #pragma omp parallel
         for (int st = 0; st < P->steps_per_sample; st++) {
             const f w = (st + .5f) / P->steps_per_sample, w1 = 1 - w;
-#pragma omp for schedule(static)
-            for (int e = 0; e < ne; e++) {
-                f *F = Fe + 3 * e;
-                if (torn[e]) { F[0] = F[1] = F[2] = 0; continue; }
-                const f *a = x + 3 * E[2 * e], *b = x + 3 * E[2 * e + 1], *va = v + 3 * E[2 * e], *vb = v + 3 * E[2 * e + 1];
-                f d0 = b[0] - a[0], d1 = b[1] - a[1], d2 = b[2] - a[2];
-                f L = sqrtf(d0 * d0 + d1 * d1 + d2 * d2) + 1e-9f, iL = 1 / L;
-                f rv = ((vb[0] - va[0]) * d0 + (vb[1] - va[1]) * d1 + (vb[2] - va[2]) * d2) * iL;
-                f lim = P->ke * P->ey * L00[e] * (1 + 7.f * fabsf(L0[e] / L00[e] - 1));
-                f fo = P->ke * (L - L0[e]);
-                if (fo > lim) { L0[e] = L - lim / P->ke; fo = lim; }
-                else if (fo < -lim) { L0[e] = MAX(L + lim / P->ke, .55f * L00[e]); fo = P->ke * (L - L0[e]); }
-                {                                                            /* a rip runs on from an edge; out in the middle it takes far more */
-                    f most = brk[e] * MAX(L00[e], .9f * P->h) * ((edge[E[2 * e]] | edge[E[2 * e + 1]]) ? 1.f : 2.6f);
-                    if (L - L00[e] > most) { torn[e] = 1; edge[E[2 * e]] = edge[E[2 * e + 1]] = 1; F[0] = F[1] = F[2] = 0; continue; }
+#pragma omp for schedule(dynamic, 128)
+            for (int eb_ = 0; eb_ < ne; eb_ += VW) {                         /* the strips, VW at a time */
+                const int w_ = MIN(VW, ne - eb_);
+                f dx[VW], dy[VW], dz[VW], ux[VW], uy[VW], uz[VW], l0[VW], l00[VW], mo[VW], g[VW], nl[VW], rip[VW];
+                for (int k = 0; k < w_; k++) {
+                    const int e = eb_ + k, i = E[2 * e], j = E[2 * e + 1];
+                    const f *a = x + 3 * i, *b = x + 3 * j, *va = v + 3 * i, *vb = v + 3 * j;
+                    dx[k] = b[0] - a[0]; dy[k] = b[1] - a[1]; dz[k] = b[2] - a[2]; ux[k] = vb[0] - va[0]; uy[k] = vb[1] - va[1]; uz[k] = vb[2] - va[2];
+                    l0[k] = L0[e]; l00[k] = L00[e];
+                    /* a rip runs on from an edge; out in the middle it takes far more */
+                    mo[k] = torn[e] ? -1.f : brk[e] * MAX(L00[e], .9f * P->h) * ((edge[i] | edge[j]) ? 1.f : 2.6f);
                 }
-                fo += clampf(P->cdamp * rv, -2 * lim, 2 * lim);
-                fo *= iL;
-                F[0] = fo * d0; F[1] = fo * d1; F[2] = fo * d2;
+                for (int k = w_; k < VW; k++) { dx[k] = dy[k] = dz[k] = ux[k] = uy[k] = uz[k] = 0; l0[k] = l00[k] = 1; mo[k] = -1; }
+                const f ke = P->ke, ike = 1 / P->ke, ey = P->ke * P->ey, cd = P->cdamp;
+#pragma omp simd
+                for (int k = 0; k < VW; k++) {
+                    f L = sqrtf(dx[k] * dx[k] + dy[k] * dy[k] + dz[k] * dz[k]) + 1e-9f, iL = 1 / L;
+                    f rv = (ux[k] * dx[k] + uy[k] * dy[k] + uz[k] * dz[k]) * iL;
+                    f lim = ey * l00[k] * (1 + 7.f * fabsf(l0[k] / l00[k] - 1));
+                    f up = L - lim * ike, dn = MAX(L + lim * ike, .55f * l00[k]);
+                    f q = l0[k];
+                    q = q < up ? up : q;                                     /* pulled longer for good, or pushed together */
+                    q = l0[k] > L + lim * ike ? dn : q;
+                    nl[k] = q;
+                    f fo = ke * (L - q), dv = cd * rv;
+                    dv = dv > 2 * lim ? 2 * lim : dv; dv = dv < -2 * lim ? -2 * lim : dv;
+                    g[k] = (fo + dv) * iL;
+                    rip[k] = L - l00[k] - mo[k];
+                }
+                for (int k = 0; k < w_; k++) {
+                    const int e = eb_ + k; f *F = Fe + 3 * e;
+                    if (mo[k] < 0) { F[0] = F[1] = F[2] = 0; continue; }
+                    L0[e] = nl[k];
+                    if (rip[k] > 0) { torn[e] = 1; edge[E[2 * e]] = edge[E[2 * e + 1]] = 1; F[0] = F[1] = F[2] = 0; continue; }
+                    F[0] = g[k] * dx[k]; F[1] = g[k] * dy[k]; F[2] = g[k] * dz[k];
+                }
             }
-#pragma omp for schedule(static)
-            for (int q = 0; q < nh; q++) {
-                f *F = Fh + 12 * q;
-                memset(F, 0, 12 * sizeof(f));
-                if (kbh[q] <= 0) continue;
-                const f *a = x + 3 * H[4 * q], *b = x + 3 * H[4 * q + 1], *c = x + 3 * H[4 * q + 2], *d = x + 3 * H[4 * q + 3];
-                /* a-b the hinge, c and d the tips */
-                f e[3], ac[3], ad[3], bc[3], bd[3], n1[3], n2[3];
-                for (int k = 0; k < 3; k++) { e[k] = b[k] - a[k]; ac[k] = c[k] - a[k]; ad[k] = d[k] - a[k]; bc[k] = c[k] - b[k]; bd[k] = d[k] - b[k]; }
-                n1[0] = e[1] * ac[2] - e[2] * ac[1]; n1[1] = e[2] * ac[0] - e[0] * ac[2]; n1[2] = e[0] * ac[1] - e[1] * ac[0];
-                n2[0] = ad[1] * e[2] - ad[2] * e[1]; n2[1] = ad[2] * e[0] - ad[0] * e[2]; n2[2] = ad[0] * e[1] - ad[1] * e[0];
-                f l1 = n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2], l2 = n2[0] * n2[0] + n2[1] * n2[1] + n2[2] * n2[2], le2 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
-                f floor2 = 4e-3f * P->h * P->h * P->h * P->h;
-                if (l1 < floor2 || l2 < floor2 || le2 < 1e-6f) continue;
-                f le = sqrtf(le2), il = 1 / sqrtf(l1 * l2);
-                f cs = (n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2]) * il;
-                f cr0 = n1[1] * n2[2] - n1[2] * n2[1], cr1 = n1[2] * n2[0] - n1[0] * n2[2], cr2 = n1[0] * n2[1] - n1[1] * n2[0];
-                f sn = (cr0 * e[0] + cr1 * e[1] + cr2 * e[2]) * il / le;
-                f th = atan2f(sn, cs);
-                f de = th - th0[q];
-                if (de > 3.14159f) de -= 6.28318f; else if (de < -3.14159f) de += 6.28318f;
-                f ty = P->thy * (1 + .8f * MIN(fabsf(th0[q] - thr[q]), 1.5f));
-                if (de > ty) { th0[q] += de - ty; de = ty; } else if (de < -ty) { th0[q] += de + ty; de = -ty; }
-                /* gradients of the angle */
-                f g1 = le / l1, g2 = le / l2, ie = 1 / le;
-                f sb1 = (bc[0] * e[0] + bc[1] * e[1] + bc[2] * e[2]) * ie, sa1 = (ac[0] * e[0] + ac[1] * e[1] + ac[2] * e[2]) * ie;
-                f sb2 = (bd[0] * e[0] + bd[1] * e[1] + bd[2] * e[2]) * ie, sa2 = (ad[0] * e[0] + ad[1] * e[1] + ad[2] * e[2]) * ie;
-                f M = kbh[q] * de;
-                /* n1 turns with c, n2 with d */
-                f Gc[3], Gd[3], Ga[3], Gb[3], rate = 0;
-                for (int k = 0; k < 3; k++) {
-                    Gc[k] = -n1[k] * g1; Gd[k] = -n2[k] * g2;
-                    Ga[k] = -(n1[k] / l1) * sb1 - (n2[k] / l2) * sb2;
-                    Gb[k] = (n1[k] / l1) * sa1 + (n2[k] / l2) * sa2;
-                    rate += Gc[k] * v[3 * H[4 * q + 2] + k] + Gd[k] * v[3 * H[4 * q + 3] + k] + Ga[k] * v[3 * H[4 * q] + k] + Gb[k] * v[3 * H[4 * q + 1] + k];
+#pragma omp for schedule(dynamic, 64)
+            for (int hb = 0; hb < nh; hb += VW) {                            /* the hinges: a-b the line, c and d the tips */
+                const int w_ = MIN(VW, nh - hb);
+                f A[12][VW], B[12][VW], t0[VW], tr[VW], kb[VW], nt_[VW], O[12][VW];
+                for (int k = 0; k < w_; k++) {
+                    const int q = hb + k;
+                    for (int n = 0; n < 4; n++) { const int i = 3 * H[4 * q + n]; for (int c = 0; c < 3; c++) { A[3 * n + c][k] = x[i + c]; B[3 * n + c][k] = v[i + c]; } }
+                    t0[k] = th0[q]; tr[k] = thr[q]; kb[k] = kbh[q];
                 }
-                M += clampf(kbh[q] * 6e-5f * rate, -kbh[q] * ty, kbh[q] * ty);
-                f gm = 0;
-                for (int k = 0; k < 3; k++) { gm = MAX(gm, fabsf(Gc[k])); gm = MAX(gm, fabsf(Gd[k])); }
-                if (gm > 160.f) M *= 160.f / gm;
-                for (int k = 0; k < 3; k++) { F[k] = -M * Ga[k]; F[3 + k] = -M * Gb[k]; F[6 + k] = -M * Gc[k]; F[9 + k] = -M * Gd[k]; }
+                for (int k = w_; k < VW; k++) { for (int n = 0; n < 12; n++) A[n][k] = B[n][k] = 0; t0[k] = tr[k] = kb[k] = 0; }
+                const f floor2 = 4e-3f * P->h * P->h * P->h * P->h, thy = P->thy;
+#pragma omp simd
+                for (int k = 0; k < VW; k++) {
+                    f e0 = A[3][k] - A[0][k], e1 = A[4][k] - A[1][k], e2 = A[5][k] - A[2][k];
+                    f c0 = A[6][k] - A[0][k], c1 = A[7][k] - A[1][k], c2 = A[8][k] - A[2][k], d0 = A[9][k] - A[0][k], d1 = A[10][k] - A[1][k], d2 = A[11][k] - A[2][k];
+                    f n0 = e1 * c2 - e2 * c1, n1 = e2 * c0 - e0 * c2, n2 = e0 * c1 - e1 * c0;
+                    f m0 = d1 * e2 - d2 * e1, m1 = d2 * e0 - d0 * e2, m2 = d0 * e1 - d1 * e0;
+                    f l1 = n0 * n0 + n1 * n1 + n2 * n2, l2 = m0 * m0 + m1 * m1 + m2 * m2, le2 = e0 * e0 + e1 * e1 + e2 * e2;
+                    f on = (l1 < floor2 || l2 < floor2 || le2 < 1e-6f || kb[k] <= 0) ? 0.f : 1.f;
+                    l1 = l1 < floor2 ? floor2 : l1; l2 = l2 < floor2 ? floor2 : l2; le2 = le2 < 1e-6f ? 1e-6f : le2;
+                    f le = sqrtf(le2), ie = 1 / le, i1 = 1 / l1, i2 = 1 / l2;
+                    f cs = n0 * m0 + n1 * m1 + n2 * m2;
+                    f sn = ((n1 * m2 - n2 * m1) * e0 + (n2 * m0 - n0 * m2) * e1 + (n0 * m1 - n1 * m0) * e2) * ie;
+                    /* the angle (atan2, to 1e-5) */
+                    f ax = fabsf(cs), ay = fabsf(sn), mx = ax > ay ? ax : ay, mn = ax > ay ? ay : ax, z = mn / (mx + 1e-30f), s = z * z;
+                    f r = z * (.99997726f + s * (-.33262347f + s * (.19354346f + s * (-.11643287f + s * (.05265332f - s * .01172120f)))));
+                    r = ay > ax ? 1.57079633f - r : r; r = cs < 0 ? 3.14159265f - r : r; r = sn < 0 ? -r : r;
+                    f de = r - t0[k];
+                    de = de > 3.14159f ? de - 6.28318f : de; de = de < -3.14159f ? de + 6.28318f : de;
+                    f bent = fabsf(t0[k] - tr[k]); bent = bent > 1.5f ? 1.5f : bent;
+                    f ty = thy * (1 + .8f * bent), dc = de > ty ? ty : de; dc = dc < -ty ? -ty : dc;
+                    nt_[k] = t0[k] + on * (de - dc);
+                    /* gradients of the angle */
+                    f g1 = le * i1, g2 = le * i2, ce = (c0 * e0 + c1 * e1 + c2 * e2) * ie, de_ = (d0 * e0 + d1 * e1 + d2 * e2) * ie;
+                    f sb1 = (ce - le) * i1, sa1 = ce * i1, sb2 = (de_ - le) * i2, sa2 = de_ * i2;
+                    f c_0 = -n0 * g1, c_1 = -n1 * g1, c_2 = -n2 * g1, d_0 = -m0 * g2, d_1 = -m1 * g2, d_2 = -m2 * g2;
+                    f a_0 = -n0 * sb1 - m0 * sb2, a_1 = -n1 * sb1 - m1 * sb2, a_2 = -n2 * sb1 - m2 * sb2;
+                    f b_0 = n0 * sa1 + m0 * sa2, b_1 = n1 * sa1 + m1 * sa2, b_2 = n2 * sa1 + m2 * sa2;
+                    f rate = c_0 * B[6][k] + c_1 * B[7][k] + c_2 * B[8][k] + d_0 * B[9][k] + d_1 * B[10][k] + d_2 * B[11][k]
+                           + a_0 * B[0][k] + a_1 * B[1][k] + a_2 * B[2][k] + b_0 * B[3][k] + b_1 * B[4][k] + b_2 * B[5][k];
+                    f dm = kb[k] * 6e-5f * rate, ml = kb[k] * ty;
+                    dm = dm > ml ? ml : dm; dm = dm < -ml ? -ml : dm;
+                    f M = kb[k] * dc + dm, gm = fabsf(c_0);
+                    gm = MAX(gm, fabsf(c_1)); gm = MAX(gm, fabsf(c_2)); gm = MAX(gm, fabsf(d_0)); gm = MAX(gm, fabsf(d_1)); gm = MAX(gm, fabsf(d_2));
+                    M *= on * (gm > 160.f ? 160.f / gm : 1.f);
+                    O[0][k] = -M * a_0; O[1][k] = -M * a_1; O[2][k] = -M * a_2; O[3][k] = -M * b_0; O[4][k] = -M * b_1; O[5][k] = -M * b_2;
+                    O[6][k] = -M * c_0; O[7][k] = -M * c_1; O[8][k] = -M * c_2; O[9][k] = -M * d_0; O[10][k] = -M * d_1; O[11][k] = -M * d_2;
+                }
+                for (int k = 0; k < w_; k++) { th0[hb + k] = nt_[k]; for (int n = 0; n < 12; n++) Fh[12 * (hb + k) + n] = O[n][k]; }
             }
             /* everything at the nodes */
-#pragma omp for schedule(static)
+#pragma omp for schedule(dynamic, 256)
             for (int i = 0; i < nn; i++) {
                 f F[3] = {0, 0, 0};
                 for (int k = es[i]; k < es[i + 1]; k++) {

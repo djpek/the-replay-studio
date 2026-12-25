@@ -1680,6 +1680,18 @@ def main():
             slip = np.maximum(slip, corner)
             print(f"  car {car.get('id', '?')}: hard-cornering squeal {100 * (corner > 0.5).mean():.0f}% of the time "
                   f"(max {latg.max():.1f} g)")
+        # tyres that spin on the spot: leaving the box, or out of a slow corner (the replay has how fast each wheel turns)
+        ws_ = np.array([list(q) if q else [0.0] * 4 for q in (car.get("wheel_speed") or [])[:len(frames)]], float).reshape(-1, 4)
+        if len(ws_) == len(frames) and len(ws_) > 5 and os.environ.get("LMU_WHEELSPIN", "1") != "0":
+            along_ = np.abs((vh * nose).sum(1))
+            fast_ = (along_ > 15) & (ws_.min(1) > 10)
+            R_ = np.clip(np.median(along_[fast_, None] / ws_[fast_], 0), .30, .38) if fast_.sum() > 20 else np.full(4, .35)
+            lit = np.where(present & (along_ < 45), (ws_ * R_ - along_[:, None]).max(1) - 3.0, 0)
+            lit = np.where(lit > 40, 0, lit)                     # (a wheel that's come off its hub: the replay has nonsense then)
+            lit = np.where(np.convolve(lit > 0, np.ones(3), "same") > 2.5, np.clip(lit, 0, None), 0)
+            if lit.any():
+                slip = np.maximum(slip, np.interp(t_emit, tf, np.clip(.45 + lit * .10, 0, 1.7) * (lit > 0)))
+                print(f"  car {car.get('id', '?')}: its wheels spin for {(lit > 0).sum()} frames, up to {lit.max() + 3:.0f} m/s")
         if os.environ.get("LMU_SLIP_DEBUG"):
             print(f"  slipdbg car {car.get('id')}: slip>2 {100*(slip>2).mean():.0f}% of time, side>4 {100*(side>4).mean():.0f}%")
         if (side_f > 4).any():

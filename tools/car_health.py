@@ -1,6 +1,6 @@
 """What the replay itself knows about a car's state (vcrdump --health): what has come off it, flat tyres, brake disc temperatures.
 Everything per frame of the shot."""
-import json, os, subprocess
+import json, os, subprocess, sys, tempfile
 import numpy as np
 
 EXE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "vcrdump")
@@ -41,7 +41,7 @@ def get(shot):
         out[int(c)] = dict(off=off, flat=flats(np.array(d.get("roll") or [], float).reshape(-1, 5), d["off"], t0, t1, fps), discs=discs, stops=[x for x in d.get("stops") or [] if x[4] > t0 and x[3] < t1])
         out[int(c)]["touch"] = [((x[0] - t0) * fps, *x[1:]) for x in d.get("touch") or [] if t0 - .3 < x[0] < t1 + .3]
         out[int(c)]["wing"] = wing_path(d.get("wing") or [], t0, fps)
-        mended(out[int(c)], d, hard.get(c, []), t0, any(x.get("touch") for x in J.values()))
+        mended(out[int(c)], d, hard.get(c, []), t0, any(x.get("touch") for x in J.values()), rp, int(c))
     return out
 
 
@@ -139,6 +139,54 @@ def corners(T):
     return sorted(f, key=lambda k: -f[k])
 
 
+_W = {}
+
+
+def straights(rp, car):
+    """(when, how far the wheel is turned, which way the car points against the way it goes (deg)) wherever a car goes straight on at speed"""
+    if (rp, car) in _W:
+        return _W[rp, car]
+    got = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".bin") as f:
+            subprocess.run([EXE, rp, "--wheels", str(car), f.name], capture_output=True, timeout=180, check=True)
+            A = np.fromfile(f.name, np.float32).reshape(-1, 18).astype(float)
+        A = A[np.r_[True, np.diff(A[:, 0]) > 1e-4]]
+        n = 6
+        dt = A[2 * n:, 0] - A[:-2 * n, 0]
+        V = (A[2 * n:, 1:4] - A[:-2 * n, 1:4]) / dt[:, None]
+        v, h = np.hypot(V[:, 0], V[:, 2]), np.unwrap(A[:, 5])
+        crab = np.degrees((h[n:-n] - np.arctan2(-V[:, 0], -V[:, 2]) + np.pi) % (2 * np.pi) - np.pi)
+        k = (v > 10) & (v < 110) & (dt < .8) & (np.abs((h[2 * n:] - h[:-2 * n]) / dt * v) < .8) & (np.abs(crab) < 1.5)
+        got = A[n:-n, 0][k], A[n:-n, 9][k], crab[k], v[k]
+    except Exception as e:  # noqa: BLE001
+        print(f"steering: {type(e).__name__} {e}", file=sys.stderr, flush=True)
+    _W[rp, car] = got
+    return got
+
+
+def bent(rp, car, since, until):
+    """Which wheel's suspension is bent when a car comes in, from how its driver had to hold the wheel to go straight on since it was hit:
+    None (can't tell), or the wheels. A front wheel that points the wrong way pulls the car to its side; with a bent rear axle it goes along
+    at an angle."""
+    got = straights(rp, car) if rp else None
+    if got is None or not since:
+        return None
+    t, st, crab, v = got
+    a = max(x[0] for x in since if x[4] >= 260) if any(x[4] >= 260 for x in since) else since[-1][0]
+    k = (t > a + 1.5) & (t < until)
+    if k.sum() < 60 or len(t) < 1500:
+        return None
+    d, c = np.median(st[k]) - np.median(st), np.median(crab[k]) - np.median(crab)
+    print(f"car {car}: since it was hit at {a:.0f} s its driver holds the wheel {d * 100:+.2f} % off straight, the car goes {c:+.3f} deg askew", file=sys.stderr, flush=True)
+    if np.median(v[k]) < 25:                                     # it only limped home: that's hard to tell, so where it was hit counts too
+        hit = corners(since)
+        return [w for w in hit if w[1] == "F" or abs(c) > .4] or hit[:1]
+    if abs(c) > .06:
+        return [w for w in corners(since) if w[1] == "R"][:1] or ["LR" if c > 0 else "RR"]
+    return [] if abs(d) < .005 else ["RF" if d < 0 else "LF"]
+
+
 def dents_of(T):
     """contacts -> [(which way it was pushed: to its left, forwards (m/s), .., where: to its left, forwards)], the worst first"""
     out = []
@@ -155,7 +203,7 @@ def dents_of(T):
     return out
 
 
-def mended(got, d, hits, t0, known=False):
+def mended(got, d, hits, t0, known=False, rp=None, car=None):
     """Adds to each stop what was changed there (its sixth value): the replay has the car on its jacks far longer than new tyres
     take, and the damage is gone after that, so it's whatever was broken since the last time. known: the replay says where every
     contact was; otherwise it's worked out from how the car was knocked about. dents: what nobody has mended before the shot."""
@@ -180,7 +228,8 @@ def mended(got, d, hits, t0, known=False):
             s = keep.get(round(x[0], 2))
             if s is not None and len(s) == 5 and what:
                 s.append(what)
-                s.append(corners(since) if known else [])
+                b = bent(rp, car, since, x[0]) if known else []
+                s.append(corners(since) if b is None else b)
             if x[1] <= t0:
                 since, wing = [], False
             else:

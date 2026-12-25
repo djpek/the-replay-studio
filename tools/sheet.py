@@ -211,7 +211,7 @@ class Skin:
         self.kbh = np.where(np.abs(th) < 2.6, 14.0 * np.minimum(3 * le ** 2 / np.maximum((l1 + l2) / 2, 1e-9), 4.5), 0).astype(np.float32)
         self.kbh[(node[self.H[:, 0]] != node[self.H[:, 1]]) | (node[self.H[:, 2]] != node[self.H[:, 3]])] *= .12      # a gap is no stiff joint
         A = np.bincount(t.ravel(), np.repeat(np.linalg.norm(np.cross(X[t[:, 1]] - X[t[:, 0]], X[t[:, 2]] - X[t[:, 0]]), axis=1) / 6, 3), N)
-        self.m = np.clip(A * 3.4, .0012, .02).astype(np.float32)
+        self.m = np.clip(A * 3.4, .0024, .02).astype(np.float32)
         n = _normals(X, t)
         # which way is in: away from where one looks at it from outside
         s = np.sign(((X - mid) / (hi - lo) * n).sum(1))
@@ -297,7 +297,7 @@ class Skin:
                  H=new[self.H[hs]].astype(np.int32), kbh=self.kbh[hs], th0=self.th0[hs], thr=self.thr[hs], km=np.where(rim, 3e4, self.km[ids]).astype(np.float32),
                  fm=np.where(rim, 1e9, self.fm[ids]).astype(np.float32), eb=np.where(rim, 99, self.eb[ids]).astype(np.float32), off=self.off[ids], held=np.where(rim, 1, self.held[ids]).astype(np.uint8), edge=self.edge[ids], nin=self.nin[ids], gap=self.gap[ids], fi=self.fi[ids])
         A = {k: np.ascontiguousarray(z).copy() for k, z in A.items()}
-        P = Par(nn=len(ids), ne=len(es), nh=len(hs), ns=ns, rec=F["per"], threads=native.THREADS, dt=2.0e-5, ke=4.0e5, ey=.007, cdamp=2.2, kb=0,
+        P = Par(nn=len(ids), ne=len(es), nh=len(hs), ns=ns, rec=F["per"], threads=native.THREADS, dt=2.8e-5, ke=4.0e5, ey=.007, cdamp=2.2, kb=0,
                 thy=.10, kc=6.0e4, mu=.35, floor_z=float(self.body.lo[2] - .06), h=self.h, tyre_r=.30, tyre_h=.105, rail_half=0, rail_wave=0, box_x=0, box_y=0, box_top=.75, vmax=70)
         P.steps_per_sample = max(1, int(round(dts / P.dt)))
         P.dt = dts / P.steps_per_sample

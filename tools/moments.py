@@ -9,9 +9,9 @@ import car_health as H
 WHEEL = dict(LF="left front", RF="right front", LR="left rear", RR="right rear")
 
 
-def stops(c, d, known):
+def stops(c, d, known, rp=None):
     got = dict(stops=[list(x[:5]) for x in d.get("stops") or []])
-    H.mended(got, d, d.get("hits") or [], -1e9, known)
+    H.mended(got, d, d.get("hits") or [], -1e9, known, rp, int(c))
     for s in got["stops"]:
         a, b, ups, into, out = s[:5]
         long = max((y - x for x, y in ups), default=0)
@@ -50,7 +50,7 @@ def of(replay):
     known = any(x.get("touch") for x in J.values())
     out = []
     for c, d in J.items():
-        out += list(stops(c, d, known)) + list(crashes(c, d, known, hard.get(c, [])))
+        out += list(stops(c, d, known, replay)) + list(crashes(c, d, known, hard.get(c, [])))
     return sorted(out, key=lambda m: m["t"])
 
 

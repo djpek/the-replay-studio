@@ -97,11 +97,14 @@ class Walls:
             except ReferenceError:
                 continue
             self.parts.append([b.min(0), b.max(0), o, None])
+        self.box = np.array([[*q[0], *-q[1]] for q in self.parts], float).reshape(-1, 6)      # lowest corner, minus the highest
 
     def near(self, p, r):
-        for part in self.parts:
-            lo, hi, o, t = part
-            if (p > lo - r).all() and (p < hi + r).all():
+        if len(self.parts):
+            x, y, z = float(p[0]), float(p[1]), float(p[2])
+            for i in np.flatnonzero((self.box < (x + r, y + r, z + r, r - x, r - y, r - z)).all(1)):
+                part = self.parts[i]
+                lo, hi, o, t = part
                 if t is None:
                     me = o.data
                     me.calc_loop_triangles()

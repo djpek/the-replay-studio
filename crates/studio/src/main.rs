@@ -3422,7 +3422,7 @@ fn path_panel(
             ui.end_row();
             ui.label("Frame rate").on_hover_text("Frames per second of the video");
             ui.horizontal(|ui| {
-                for f in [24, 30, 60, 120, 240] {
+                for f in [15, 24, 30, 60, 120, 240] {
                     ui.selectable_value(&mut settings.fps, f, format!("{f}")).on_hover_text("Frames per second of the video");
                 }
             });

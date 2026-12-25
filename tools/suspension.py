@@ -93,7 +93,7 @@ def mend(st, W, tag, U0, U1):
     V = lambda q: np.broadcast_to(np.asarray(q, float), (len(t), 3))
     yaw = lambda a, b: math.atan2(b[0] - a[0], -(b[1] - a[1]))
     xy = lambda q: (float(q[0]), float(q[1]))
-    Po, Pi = at(.17, -.13, H[2] - .02), at(.25, -.52, H[2] + .015)          # where the link goes: to the upright, to the gearbox
+    Po, Pi = at(-.225, -.09, H[2] - .105), at(-.27, -.50, H[2] - .075)       # where the link goes: low down beside the disc, from the upright to the gearbox (or the rack)
     Lk = float(np.linalg.norm(Po - Pi))
     O = at(1.22, 1.46, w2)                                      # the wheel lies there
     new_at, old_at, gun_at = at(.30, 1.12, .022), at(.02, 1.42, .022), at(-.42, 1.22, .058)
@@ -117,7 +117,7 @@ def mend(st, W, tag, U0, U1):
     Wx, Wa = pf.track(t, [(q[0], q[1]) for q in X]), nose(pf.track(t, [(q[0], q[2]) for q in X]))
     st.discs += [(*xy(O), U0 + 1.9, a2 + .4)]
     # ==== who takes the wheel: it off, down; holds the link and the upright; it on again
-    pull, lay, kneel = at(-.02, 1.00), at(.46, 1.80), at(.95, .30)
+    pull, lay, kneel = at(-.02, 1.00), at(.46, 1.80), at(.95, .30) if H[1] >= 0 else at(.62, .74)      # (at the front the bodywork's round the wheel)
     early = not side_                                            # (round the back before the tail's taken away there; the nut's undone meanwhile)
     Un = U0 if not early else max(st.T0 + 3.35, U0 - 5.0)         # when the gun's on the nut
     hold1, hold2 = (s * (st.half + 1.35), H[1] + e * .55), (s * (st.half + 1.30), H[1] - e * .62)
@@ -134,16 +134,17 @@ def mend(st, W, tag, U0, U1):
     shake = np.sin(t * 9.5)[:, None] * (np.sin(t * .9 + 1) > .55)[:, None] * out * .012
     segs = {"L": [], "R": []}
     left_up = 1.0 if ((np.array(xy(kneel)) - H[:2]) @ [0, 1]) * s * 1.0 > 0 else -1.0      # (kneeling behind it, which hand is the outer one)
-    hold_up = (V(at(.02, -.03, H[2] + .15)) + shake, -up_, nose(-out * .6 - up_ * .3), .75)
+    ahead = nose(at(1.0, 0, 0) - at(0, 0, 0))                    # along the car, to where he kneels
+    hold_up = (V(at(.205, -.02, H[2] - .075)) + shake, -ahead, nose(-out * .75 - up_ * .35), .7)      # round the disc's edge, from his side
     mid_ = (Po + Pi) / 2
-    grip_l = (V(mid_ + [0, 0, .012]) + pc_busy(t, st.seed + 11, (.05, .02, .015)), -up_, nose([0, -e, -.2]), .9)
+    grip_l = (V(at(.17, -.20, H[2] - .115)) + pc_busy(t, st.seed + 11, (.05, .02, .015)), up_, nose(-out - ahead * .3), .9)      # under the lower wishbone
     for h, sg in (("L", 1.0), ("R", -1.0)):
         segs[h] += [(U0 + .10, U0 + 1.90, *tyre(sg)), (a2 + .40, a2 + 1.98, *tyre(sg))]
         outer = sg * left_up > 0
         segs[h] += [(U0 + 3.35, a2 - .85, *(hold_up if outer else grip_l))]
     S = lambda *k: pf.track(t, list(k))
     down = S(*([(Un - .6, 0), (Un - .2, .13), (U0 - .8, .12)] if early else [(U0 - .3, 0)]), (U0 + .05, .20), (U0 + .75, .20), (U0 + 1.1, .10), (U0 + 1.6, .42), (U0 + 1.9, .45), (U0 + 2.4, .05), (U0 + 3.0, .30), (U0 + 3.4, .45), (a2 - .85, .45), (a2 - .3, .04), (a2 + .1, .15), (a2 + .42, .45), (a2 + .85, .20), (a2 + 1.3, .18), (a2 + 1.9, .16), (a2 + 2.5, .02))
-    lean = S(*([(Un - .6, .1), (Un - .2, .34), (U0 - .8, .32)] if early else [(U0 - .3, .1)]), (U0 + .05, .50), (U0 + .8, .45), (U0 + 1.1, .55), (U0 + 1.7, 1.10), (U0 + 1.9, 1.15), (U0 + 2.4, .25), (U0 + 3.4, .44), (a2 - .85, .44), (a2 - .3, .15), (a2 + .42, 1.15), (a2 + .85, .60), (a2 + 1.4, .45), (a2 + 2.5, .10))
+    lean = S(*([(Un - .6, .1), (Un - .2, .34), (U0 - .8, .32)] if early else [(U0 - .3, .1)]), (U0 + .05, .50), (U0 + .8, .45), (U0 + 1.1, .55), (U0 + 1.7, 1.10), (U0 + 1.9, 1.15), (U0 + 2.4, .25), (U0 + 3.4, .62), (a2 - .85, .62), (a2 - .3, .15), (a2 + .42, 1.15), (a2 + .85, .60), (a2 + 1.4, .45), (a2 + 2.5, .10))
     knee = ((t > U0 + 3.15) & (t < a2 - .75)) * 1.0
     wide = S(*([(Un - .6, 0), (Un - .2, .45), (U0 - .8, .45)] if early else [(U0 - .3, 0)]), (U0 + .1, .5), (U0 + 1.9, .7), (U0 + 2.5, .1), (a2 - .2, .1), (a2 + .4, .7), (a2 + 1.9, .5), (a2 + 2.5, 0))
     p.work(down, lean, np.clip(down / .06, 0, 1), [dict(s=h, **pc.follow(t, segs[h], .22)) for h in "LR"], knee=knee, wide=wide * (1 - knee))
@@ -157,9 +158,9 @@ def mend(st, W, tag, U0, U1):
     # ==== who has the gun and the spanner
     gun_, spot = at(-.52, 1.02), at(-.30, .66)
     come2 = walk(U0 - .42, xy(gun_), v=3.1) if not early else bodywork.round_front(st, (g * x_, -1.72), xy(gun_), st.T0 + .38, Un - .42, 1.95) + [(Un + .72, *xy(gun_)), (Un + 1.25, *hold2), (U0 - .45, *hold2)]
-    path = ([(st.T0 - 30, far[0], far[1] - e * .7)] if not early else []) + come2 + ([(U0 + .72, *xy(gun_))] if not early else []) + [(U0 + 1.5, *xy(at(-.55, 1.32))), (U0 + 1.9, *xy(at(-.40, 1.10))), (U0 + 2.35, *xy(spot)), (a2 - .35, *xy(spot)), (a2 + .25, *xy(at(-.72, .92))), (a2 + 2.72, *xy(at(-.72, .92)))] + walk(a2 + 2.95, xy(at(-.72, .92)), True, who=1)[1:]
-    eyes = [(Un - .5, H), (U0 + .7, H), (U0 + 1.4, gun_at), (U0 + 1.9, gun_at), (U0 + 2.3, Po), (a1 + .5, Pi), (a1 + .9, old_at), (a1 + 1.45, new_at), (a1 + 2.0, Pi), (a1 + 5, Po), (a2 - .4, Po), (a2 + .1, gun_at), (a2 + .35, gun_at), (a2 + 1.3, H), (a2 + 2.6, H)]
-    face = [(st.T0 - 30, -g * math.pi / 2)] + [(q, yaw(where2(path, q), b) if not U0 + 2.2 < q < a2 - .3 else yaw(xy(spot), H)) for q, b in eyes] + [(a2 + 3.4, g * math.pi / 2)]
+    path = ([(st.T0 - 30, far[0], far[1] - e * .7)] if not early else []) + come2 + ([(U0 + .72, *xy(gun_))] if not early else []) + [(U0 + 1.5, *xy(at(-.55, 1.32))), (U0 + 1.9, *xy(at(-.40, 1.10))), (U0 + 2.35, *xy(spot)), (a2 - .35, *xy(spot)), (a2 + .25, *xy(at(-.72, .92))), (a2 + 2.60, *xy(at(-.72, .92))), (a2 + 3.10, *xy(at(-.62, 1.42))), (a2 + 3.45, *xy(at(-.62, 1.42)))] + walk(a2 + 3.50, xy(at(-.62, 1.42)), True, who=1)[1:]
+    eyes = [(Un - .5, H), (U0 + .7, H), (U0 + 1.4, gun_at), (U0 + 1.9, gun_at), (U0 + 2.3, Po), (a1 + .5, Pi), (a1 + .9, old_at), (a1 + 1.45, new_at), (a1 + 2.0, Pi), (a1 + 5, Po), (a2 - .4, Po), (a2 + .1, gun_at), (a2 + .35, gun_at), (a2 + 1.3, H), (a2 + 2.5, H), (a2 + 3.05, old_at), (a2 + 3.35, old_at)]
+    face = [(st.T0 - 30, -g * math.pi / 2)] + [(q, yaw(where2(path, q), b) if not U0 + 2.2 < q < a2 - .3 else yaw(xy(spot), H)) for q, b in eyes] + [(a2 + 4.0, g * math.pi / 2)]
     p, rig = st.man(path, _turn(face), start=U0 - 6, until=path[-1][0] + .02, held=[(U0 + 2.3, a2 - .4)])
     f, l = st.body_axes(p)
     # the gun: on the nut, on the ground, on the nut
@@ -211,13 +212,15 @@ def mend(st, W, tag, U0, U1):
         return P, D
     mid = (Po + Pi) / 2
     old_x, old_d = loose(a1, a1 + .95, mid, old_at, dirL, nose([.25 * s, e, 0]))
+    k = pf.ease(t, a2 + 3.22, a2 + 3.62)[:, None]                # nothing's left lying there: he takes the old one with him
+    old_x, old_d = old_x * (1 - k) + carry * k, nose(old_d * (1 - k) + (l * .9 + f * .35 + up_ * .1) * k)
     new_x, new_d = loose(a1 + 1.35, a1 + 2.10, new_at, mid, nose([-.15 * s, e, 0]), dirL)
     lay = lambda P, D: (P + up_ * .012, -up_, nose(np.cross(D, up_) * -s * e), .92)
     segs = {"R": [(st.T0 - 40, U0 + 1.72, G + rg([-.122, -.021, -.11]), rg([0, 1.0, 0]), rg([1.0, 0, -.25]), 1.0), (U0 + 2.30, a2 - .45, tool + hd * .19, -palm_z, nose(np.cross(palm_z, hd)), .95), (a2 + .18, 1e6, G + rg([-.122, -.021, -.11]), rg([0, 1.0, 0]), rg([1.0, 0, -.25]), 1.0)],
             "L": [(Un - .25, Un + .66, G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62), (U0 + 2.45, a1 - .30, V(mid + dirL * .06) + pc_busy(t, st.seed + 5, (.03, .02, .02)), -up_, nose([-s * .4, -e, 0]), .85), (a1 - .02, a1 + .97, *lay(old_x, old_d)), (a1 + 1.33, a1 + 2.35, *lay(new_x, new_d)),
-                  (a1 + 2.60, a2 - .50, V(mid - dirL * .04) + pc_busy(t, st.seed + 9, (.05, .03, .03)), -up_, nose([-s * .4, -e, 0]), .85), (a2 + 1.50, a2 + 2.44, G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62)]}
-    down = S((Un - .6, .05), (Un - .1, .30), (Un + .66, .30), (Un + 1.0, .06), *([(Un + 1.4, .13), (U0 + .6, .10)] if early else []), (U0 + 1.35, .20), (U0 + 1.70, .46), (U0 + 1.95, .42), (U0 + 2.3, .45), (a2 - .45, .45), (a2 - .1, .30), (a2 + .22, .46), (a2 + .60, .16), (a2 + 1.55, .30), (a2 + 2.45, .30), (a2 + 2.9, .02))
-    lean = S((Un - .6, .2), (Un - .1, .75), (Un + .66, .75), (Un + 1.0, .35), *([(Un + 1.4, .30), (U0 + .8, .30)] if early else []), (U0 + 1.70, 1.0), (U0 + 2.3, .42), (a2 - .45, .42), (a2 - .1, .6), (a2 + .22, 1.0), (a2 + .65, .4), (a2 + 1.55, .75), (a2 + 2.45, .75), (a2 + 2.9, .10))
+                  (a1 + 2.60, a2 - .50, V(mid - dirL * .04) + pc_busy(t, st.seed + 9, (.05, .03, .03)), -up_, nose([-s * .4, -e, 0]), .85), (a2 + 1.50, a2 + 2.44, G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62), (a2 + 3.10, 1e6, *lay(old_x, old_d))]}
+    down = S((Un - .6, .05), (Un - .1, .30), (Un + .66, .30), (Un + 1.0, .06), *([(Un + 1.4, .13), (U0 + .6, .10)] if early else []), (U0 + 1.35, .20), (U0 + 1.70, .46), (U0 + 1.95, .42), (U0 + 2.3, .45), (a2 - .45, .45), (a2 - .1, .30), (a2 + .22, .46), (a2 + .60, .16), (a2 + 1.55, .30), (a2 + 2.45, .30), (a2 + 2.8, .20), (a2 + 3.12, .46), (a2 + 3.30, .46), (a2 + 3.75, .02))
+    lean = S((Un - .6, .2), (Un - .1, .75), (Un + .66, .75), (Un + 1.0, .35), *([(Un + 1.4, .30), (U0 + .8, .30)] if early else []), (U0 + 1.70, 1.0), (U0 + 2.3, .60), (a2 - .45, .60), (a2 - .1, .6), (a2 + .22, 1.0), (a2 + .65, .4), (a2 + 1.55, .75), (a2 + 2.45, .75), (a2 + 2.8, .60), (a2 + 3.12, 1.0), (a2 + 3.30, 1.0), (a2 + 3.8, .10))
     reachy = in_hand(a1 + .55, a1 + 1.75)                        # (he twists round to what lies behind him)
     knee = np.maximum(((t > U0 + 2.1) & (t < a2 - .35)) * 1.0, ((t > a2 + 1.45) & (t < a2 + 2.5)) * 1.0)
     p.work(down, lean + .25 * reachy, np.clip(down / .06, 0, 1), [dict(s=h, **pc.follow(t, segs[h], .20)) for h in "LR"], knee=knee, wide=S((Un - .4, .1), (Un, .8), (Un + .7, .7), (Un + 1.2, .3), (U0 + 1.25, .1), (a2 - .3, 0), (a2 + 1.4, .3), (a2 + 2.9, 0)) * (1 - knee))

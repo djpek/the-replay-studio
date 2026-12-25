@@ -735,8 +735,18 @@ def upgrade_track_textures(objs):
     print(f"track textures: {done} swapped for full-size versions (+{mp:.0f} Mpx)", flush=True)
 
 
+_MEANS = {}
+
+
 def _img_mean(img):
-    """Mean RGB of an image (sampled), for normalising detail layers."""
+    """Mean RGB of an image (sampled), for normalising detail layers. (Reading a picture's pixels takes long: once is enough.)"""
+    key = (img.name, img.filepath, tuple(img.size))
+    if key not in _MEANS:
+        _MEANS[key] = _img_mean_(img)
+    return _MEANS[key]
+
+
+def _img_mean_(img):
     try:
         n = img.size[0] * img.size[1]
         if not n:
@@ -5197,6 +5207,10 @@ def _load_livery(path):
     return _livery_cache[path]
 
 
+def l_name(m):
+    return next((n.image.name for n in m.node_tree.nodes if n.type == "TEX_IMAGE" and n.image), m.name)
+
+
 def apply_livery(objs, car):
     """Game cars: one shared base model per .gen + a livery.json per entry.
     Show/hide the livery's parts and swap the textures that differ from the
@@ -5247,6 +5261,14 @@ def apply_livery(objs, car):
                         img = bpy.data.images.load(swap[(mname, n.image.name)], check_existing=True)
                         img.colorspace_settings.name = n.image.colorspace_settings.name
                         n.image = img
+                # the picture's alpha says where the bodywork lights up. A team's own picture without any alpha would light up the whole car
+                for l in list(c.node_tree.links):
+                    if l.from_node.type == "TEX_IMAGE" and l.from_socket.name == "Alpha" and l.from_node.image and l.from_node.image.size[0] and l.from_node.image.depth in (8, 16, 24, 48) \
+                            and (l.to_socket.name == "Emission Strength" or l.to_node.type == "MATH" and any(q.to_socket.name == "Emission Strength" for q in l.to_node.outputs[0].links)):
+                        s_ = l.to_socket
+                        c.node_tree.links.remove(l)
+                        s_.default_value = 0.0
+                        print(f"livery: {l_name(c)} has no alpha, so nothing of it lights up", flush=True)
                 done[m.name] = c
             slot.link = "OBJECT"
             slot.material = done[m.name]
@@ -5777,22 +5799,56 @@ def side_panels(objs, panel, n, frames, out_dir=None):
 _PLAIN_ALC = re.compile(r"^(720|C8GT3|ARM_V_GT3|bmwm4gt3)_Alc_alb", re.I)
 
 
-def alcantara_picture(out):
-    """The marks on the cloth, new for every render. The seed stays with the render: going on after a stop, or once more
-    with less memory, it's the same dash. LMU_ALCANTARA_SEED=number picks one."""
+_ALC_JOB = {}
+
+
+def _alcantara_seed(out):
     import random
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import alcantara_marks
-    import OpenImageIO as oiio
-    note, pic = os.path.join(out, "alcantara_seed.txt"), os.path.join(out, "alcantara_marks.png")
+    note = os.path.join(out, "alcantara_seed.txt")
     seed = os.environ.get("LMU_ALCANTARA_SEED")
     if seed is None and os.path.exists(note):
         seed = open(note).read()
     try:
-        seed = int(seed)
+        return int(seed)
     except (TypeError, ValueError):
-        seed = random.SystemRandom().randrange(1, 10 ** 6)
-    a = alcantara_marks.marks(seed)
+        return random.SystemRandom().randrange(1, 10 ** 6)
+
+
+def alcantara_ahead(shot):
+    """has the marks drawn by another process while the scene's being built: they take half a minute"""
+    out = shot.get("out_dir")
+    if not out or not os.path.isdir(out) or not any(re.search(r"720|C8|Corvette|Vantage|AMV|M4|BMW", str(c.get("model")), re.I) for c in shot.get("cars") or []):
+        return
+    try:
+        seed, f = _alcantara_seed(out), os.path.join(out, f"alcantara_{os.getpid()}.npy")
+        here = os.path.dirname(os.path.abspath(__file__))
+        exe = sys.executable if sys.executable and "python" in os.path.basename(sys.executable) else next(iter(glob.glob(os.path.join(sys.prefix, "bin", "python3*"))), "python3")
+        code = f"import sys; sys.path.insert(0, {here!r}); import numpy as np, alcantara_marks; np.save({f!r}, alcantara_marks.marks({seed}))"
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")}
+        _ALC_JOB[out] = seed, subprocess.Popen([exe, "-c", code], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), f
+    except Exception as e:  # noqa: BLE001
+        print(f"alcantara marks: {type(e).__name__} {e}", flush=True)
+
+
+def alcantara_picture(out):
+    """The marks on the cloth, new for every render. The seed stays with the render: going on after a stop, or once more
+    with less memory, it's the same dash. LMU_ALCANTARA_SEED=number picks one."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import alcantara_marks
+    import OpenImageIO as oiio
+    note, pic = os.path.join(out, "alcantara_seed.txt"), os.path.join(out, "alcantara_marks.png")
+    job, a = _ALC_JOB.pop(out, None), None
+    seed = job[0] if job else _alcantara_seed(out)
+    if job:
+        try:
+            if job[1].wait(timeout=300) == 0:
+                a = np.load(job[2])
+        except Exception as e:  # noqa: BLE001
+            print(f"alcantara marks: {type(e).__name__} {e}, drawn here then", flush=True)
+        if os.path.exists(job[2]):
+            os.remove(job[2])
+    if a is None:
+        a = alcantara_marks.marks(seed)
     b = oiio.ImageBuf(oiio.ImageSpec(a.shape[1], a.shape[0], 1, oiio.UINT8))
     b.set_pixels(oiio.ROI(), a[..., None].copy())
     if not b.write(pic):
@@ -7504,6 +7560,37 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
     # slides and spins: the car's nose points away from where it's going, so the
     # tyres scrub sideways: grey smoke from each sliding tyre (thicker the faster
     # it slides sideways) and black marks along each tyre's path
+    def _wheelspin(root, car, along, near, fps):
+        """how much faster than the road each driven tyre goes (m/s; frames x 4: right front, left front, right rear, left rear), 0 where it
+        doesn't spin, and where the wheels are on the car [(to its right, forwards)]"""
+        n_, out = len(along), np.zeros((len(along), 4))
+        W = np.array([list(w) if w else [0.0] * 4 for w in (car.get("wheel_speed") or [])[:n_]], float).reshape(-1, 4)
+        hubs = {}
+        try:
+            for o in root.children_recursive:
+                m = re.match(r"(LF|RF|LR|RR)TIRE", o.name)
+                if m and m.group(1) not in hubs:
+                    x = (root.matrix_world.inverted() @ o.matrix_world).translation
+                    hubs[m.group(1)] = (-x.x, -x.y)
+        except Exception:  # noqa: BLE001
+            hubs = {}
+        hubs = [hubs[k] for k in ("RF", "LF", "RR", "LR")] if len(hubs) == 4 and all(.5 < abs(v[0]) < 1.2 and 1.0 < abs(v[1]) < 2.2 for v in hubs.values()) else None
+        if len(W) < 10 or os.environ.get("LMU_WHEELSPIN", "1") == "0":
+            return out, hubs
+        v = np.abs(along[:len(W)])
+        go = (v > 15) & (W.min(1) > 10)
+        R = np.median(v[go, None] / W[go], 0) if go.sum() > 20 else np.full(4, .35)
+        R = np.clip(R, .30, .38)
+        for a, b in ((0, 1), (1, 0), (2, 3), (3, 2)):            # ours: right front, left front ..; the replay's: left front, right front ..
+            s = W[:, b] * R[b] - v
+            s = np.where(near[:len(W)] & (s > 3.0) & (s < 40) & (v < 45), s, 0)
+            w = max(2, int(.1 * fps))
+            s = np.where(np.convolve(s > 0, np.ones(w), "same") >= w - .5, s, 0)
+            out[:len(W), a] = s
+        if (out > 0).any():
+            print(f"wheelspin: car {car.get('id')}, {(out > 0).any(1).sum()} frames, up to {out.max():.0f} m/s faster than the road", flush=True)
+        return out, hubs
+
     def _slide_fx(roots, n_, fps, cams_, shift=0):
         """Slide / spin tyre smoke and skid marks for the cars in roots
         (their "frames" at fps). shift: frames of lead-up before the shot
@@ -7535,15 +7622,19 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
             cosang = np.clip(np.sum(vh * nh, 1), -1.0, 1.0)
             lat = speed * np.sqrt(np.maximum(0.0, 1.0 - cosang ** 2))   # sideways sliding speed
             slide = near & (speed > 5.0) & (lat > 3.0)
+            # wheels that turn faster than the car goes: it lights them up leaving its box, or out of a slow corner
+            spin, hubs = _wheelspin(_root, car, np.sum(vel[:, :2] * nh, 1), near, fps)
             # a slide needs a few frames (one odd frame of replay noise isn't one)
             w = max(2, min(int(0.1 * fps), len(P)))
             slide &= np.convolve(slide.astype(float), np.ones(w), mode="same") >= w - 0.5
             if os.environ.get("LMU_SLIDE_DEBUG"):
                 print(f"slide debug car {car.get('id')} cam {tuple(round(x) for x in C[0])} car {tuple(round(x) for x in P[0])}: near {int(near.sum())} frames, max speed {speed[near].max():.1f}, "
                       f"max sideways {lat[near].max():.1f} m/s, slide frames {int(slide.sum())}, frames list {len(fr)}", flush=True)
+            slip_ = slide.copy()
+            slide |= (spin > 0).any(1)
             if not slide.any():
                 continue
-            wheels = ((0.95, 1.35), (-0.95, 1.35), (0.95, -1.3), (-0.95, -1.3))
+            wheels = hubs or ((0.95, 1.35), (-0.95, 1.35), (0.95, -1.3), (-0.95, -1.3))
             tracks = {wi: [] for wi in range(4)}
             # one light breeze for all of this car's smoke (it drifts together)
             _ba = float(rng.uniform(0, 6.283))
@@ -7561,7 +7652,8 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                     ang = math.degrees(math.acos(float(cosang[k])))
                     for wi, (r, f) in enumerate(wheels):
                         # the rears break away first; the fronts slide too once it's a real spin
-                        if f > 0 and ang < 30.0:
+                        lit = spin[k, wi]
+                        if not lit and (not slip_[k] or f > 0 and ang < 30.0):
                             if tracks[wi] and len(tracks[wi][-1]) > 1:
                                 tracks[wi].append([])
                             continue
@@ -7570,7 +7662,14 @@ def add_car_fx(scene, shot, car_paths, cam_locs, track_objs):
                         if not tracks[wi]:
                             tracks[wi].append([])
                         tracks[wi][-1].append((wpt, k - shift))
-                        if (k + wi) % 2 == 0:
+                        if lit:                              # smoke off a spinning tyre: thrown out behind it, curling up round the arch
+                            amt = float(np.clip((lit - 2.0) / 14.0, .12, 1.0))
+                            cnt = 7 * (1 + int(3 * amt * kl))
+                            u_ = rng.random(cnt)
+                            o_ = np.array(wpt) - np.array(nf) * rng.uniform(.05, .35, (cnt, 1)) + vel[k] * (u_[:, None] / fps) + rng.normal(0, .08, (cnt, 3)) + [0, 0, .08]
+                            v_ = vel[k] * .30 - np.array(nf) * (lit * rng.uniform(.02, .13, (cnt, 1))) + np.array(ns) * rng.normal(0, .6, (cnt, 1)) + np.c_[np.zeros((cnt, 2)), rng.uniform(.25, .9, cnt)]
+                            group.append((k + u_, o_, v_, rng.uniform(.10, .18, cnt) * (.60 + .60 * amt), (fps * rng.uniform(2.5, 4.5, cnt)).astype(int)))
+                        elif (k + wi) % 2 == 0:
                             amt = min(1.0, (lat[k] - 3.0) / 12.0)
                             cnt = 5 * (1 + int(2 * amt * kl))
                             u_ = rng.random(cnt)
@@ -7924,6 +8023,26 @@ def lived_in(shot, car_paths, track_objs, cl):
                     break
                 top = loc.z - .02
         return z
+
+    def crosses(P):
+        """whether somebody walking along these places would be on the road, or go through a wall or a fence"""
+        for i, p in enumerate(P):
+            ok, loc, _nr, k, ob_, _m = bpy.context.scene.ray_cast(dg, Vector((p[0], p[1], p[2] + .4)), Vector((0, 0, -1)), distance=1.2)
+            if not ok:
+                return True
+            me = ob_.evaluated_get(dg).data
+            m = me.materials[me.polygons[k].material_index] if len(me.materials) and k < len(me.polygons) else None
+            nm = (m.name if m else ob_.name).lower()
+            if any(w in nm for w in ("asph", "apsh", "road", "tarmac", "curb", "kerb", "runoff", "track_rd")):
+                return True
+            if i:
+                a, b = Vector(tuple(P[i - 1])), Vector(tuple(p))
+                for h in (.35, .9):
+                    q = b - a
+                    if q.length > .05 and bpy.context.scene.ray_cast(dg, a + Vector((0, 0, h)), q.normalized(), distance=q.length)[0]:
+                        return True
+        return False
+    ground.crosses = crosses
     # who the crowd looks at: at each moment the car nearest to what the camera sees
     n = max((len(p) for p in car_paths), default=0)
     at = []
@@ -8107,6 +8226,7 @@ def build(shot):
 
     if shot.get("track", {}).get("model"):
         say("STAGE", "reading car models")
+        alcantara_ahead(shot)
         try:
             preload_cars(shot)
         except Exception as e:  # noqa: BLE001

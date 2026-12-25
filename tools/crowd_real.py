@@ -202,24 +202,52 @@ def walkers(P, H, road, ground, fps, frames, coll, most=70):
         C = [c for c in clips(g, "walk") if c["speed"] > .8]
         c = C[rng.integers(len(C))]
         v = c["speed"] * rng.uniform(.95, 1.1)
-        T = np.linspace(-secs * .5, secs * .5, max(2, int(secs * 2) + 2)) if secs > .3 else np.zeros(2)
-        Q = P[i, :2] + ax * (v * T)[:, None]
-        z = ground(np.c_[Q, np.full(len(Q), P[i, 2] + .5)])
-        if not np.isfinite(z).all() or np.abs(np.diff(z)).max(initial=0) > .24 or np.abs(z - P[i, 2]).max() > 3.0:
+        # as far as there's nothing in the way: no road, no fence, no wall, no step. Then he turns round and walks back
+        step, need = .6, v * secs + .6
+
+        def free(way):
+            out, q, z = [], P[i, :2], float(P[i, 2])
+            while len(out) * step < need:
+                q1 = q + way * step
+                z1 = float(ground(np.array([[*q1, z + .5]]))[0])
+                if not np.isfinite(z1) or abs(z1 - z) > .24 or abs(z1 - P[i, 2]) > 3.0 or np.linalg.norm(road - q1, axis=1).min() < 9:
+                    break
+                if getattr(ground, "crosses", None) and ground.crosses(np.array([[*q, z], [*q1, z1]])):
+                    break
+                out.append((*q1, z1))
+                q, z = q1, z1
+            return out
+        z0 = float(ground(np.array([[*P[i, :2], P[i, 2] + .5]]))[0])
+        if not np.isfinite(z0):
+            continue
+        S = np.array(free(-ax)[::-1] + [(*P[i, :2], z0)] + free(ax))
+        if (len(S) - 1) * step < min(9.0, need * .9):
             continue
         rig, body = actor(nm, True, coll)
         play(rig, [(c, secs + 3)], fps, -rng.uniform(0, 1))
         rig.rotation_mode = "XYZ"
-        rig.rotation_euler = (0, 0, math.atan2(ax[0], -ax[1]))
         s = float(np.clip(H[i] / library()["people"][nm]["tall"], .9, 1.06))
         rig.scale = (s, s, s)
-        fr = 1 + (T - T[0]) * fps if secs > .3 else np.array([1, frames])
         # (the walk plays in the skeleton's bones, the way it goes is on the skeleton itself)
         ho = bpy.data.objects.new("lmu_walk_path", None)
         coll.objects.link(ho)
-        for q, zz, f in zip(Q, z, fr):
-            ho.location = (q[0], q[1], zz)
-            ho.keyframe_insert("location", frame=float(f))
+        j, way, now, yaw = int(rng.integers(len(S))), 1, 0.0, math.atan2(ax[0], -ax[1])
+        if j == len(S) - 1:
+            way, yaw = -1, yaw + math.pi
+        ho.rotation_euler = (0, 0, yaw)
+        ho.keyframe_insert("rotation_euler", index=2, frame=1)
+        while True:
+            ho.location = S[j]
+            ho.keyframe_insert("location", frame=1 + now * fps)
+            if now > secs + .5:
+                break
+            if not 0 <= j + way < len(S):                        # round he goes
+                ho.keyframe_insert("rotation_euler", index=2, frame=1 + max(0, now - .45) * fps)
+                way, yaw = -way, yaw + math.pi * rng.choice([-1, 1])
+                ho.rotation_euler = (0, 0, yaw)
+                ho.keyframe_insert("rotation_euler", index=2, frame=1 + (now + .45) * fps)
+            j += way
+            now += step / v
         _linear(ho)
         rig.parent = ho
         used.append(i)

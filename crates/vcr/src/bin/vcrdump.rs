@@ -78,6 +78,21 @@ fn main() {
         }
         return;
     }
+    // `vcrdump <file> --wheels <car id> <out.bin>`: per sample t x y z rx ry rz, throttle, brake, steer, four springs, four wheel speeds (f32).
+    if let Some(i) = args.iter().position(|a| a == "--wheels") {
+        use std::io::Write;
+        let id: u8 = args.get(i + 1).and_then(|x| x.parse().ok()).expect("--wheels <car id> <out.bin>");
+        let mut f = std::io::BufWriter::new(std::fs::File::create(args.get(i + 2).expect("--wheels <car id> <out.bin>")).expect("can't write the output file"));
+        for s in &r.cars[&id].samples {
+            let mut v = vec![s.t, s.pos[0], s.pos[1], s.pos[2], s.rot[0], s.rot[1], s.rot[2], s.throttle, s.brake, s.steer];
+            v.extend(s.susp.iter().map(|x| *x as f32));
+            v.extend(s.wheel.iter().map(|x| *x as f32));
+            for x in v {
+                f.write_all(&x.to_le_bytes()).unwrap();
+            }
+        }
+        return;
+    }
     // `vcrdump <file> --susp`: how each car stands on its springs. Per car: vehicle, number, then for left front, right
     // front, left rear, right rear the travel (1/2048 m) standing still and at a typical moment, as JSON lines.
     if args.iter().any(|a| a == "--susp") {
