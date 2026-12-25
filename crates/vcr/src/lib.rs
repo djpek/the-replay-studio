@@ -58,6 +58,9 @@ pub struct Sample {
     pub steer: f32,
     /// Driver aids at work (payload byte 36, top two bits): 1 = ABS, 2 = traction control cutting the engine.
     pub aids: u8,
+    /// What has come off the car (payload byte 0): bits 0-3 the wheels (left front, right front, left rear, right rear),
+    /// bit 5 the rear wing. Goes back to 0 in the garage.
+    pub off: u8,
 }
 
 /// One `susp` step in metres.
@@ -73,6 +76,8 @@ impl Sample {
 pub struct CarTrack {
     pub id: u8,
     pub samples: Vec<Sample>,
+    /// Brake discs, about ten times a second: time and temperature (deg C) of left front, right front, left rear, right rear.
+    pub discs: Vec<(f32, [f32; 4])>,
 }
 
 impl CarTrack {
@@ -220,9 +225,11 @@ impl Replay {
                 *self.stats.counts.entry((class as u8, typ as u8)).or_default() += c;
             }
         }
-        for (id, samples) in tab.cars.into_iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+        for (id, (samples, discs)) in tab.cars.into_iter().zip(tab.discs).enumerate().filter(|(_, (v, _))| !v.is_empty()) {
             let id = id as u8;
-            self.cars.entry(id).or_insert_with(|| CarTrack { id, samples: Vec::new() }).samples.extend(samples);
+            let c = self.cars.entry(id).or_insert_with(|| CarTrack { id, ..Default::default() });
+            c.samples.extend(samples);
+            c.discs.extend(discs);
         }
     }
 
@@ -382,11 +389,12 @@ pub fn summarize(path: impl AsRef<Path>) -> Result<Summary, VcrError> {
 struct Tables {
     counts: [[u32; 64]; 4],
     cars: Vec<Vec<Sample>>,
+    discs: Vec<Vec<(f32, [f32; 4])>>,
 }
 
 impl Tables {
     fn new() -> Self {
-        Tables { counts: [[0; 64]; 4], cars: (0..256).map(|_| Vec::new()).collect() }
+        Tables { counts: [[0; 64]; 4], cars: (0..256).map(|_| Vec::new()).collect(), discs: (0..256).map(|_| Vec::new()).collect() }
     }
 }
 
@@ -517,7 +525,8 @@ fn open_parallel(path: &Path) -> Option<Replay> {
         for t in &tabs {
             samples.extend_from_slice(&t.cars[id]);
         }
-        Some(CarTrack { id: id as u8, samples })
+        let discs = tabs.iter().flat_map(|t| t.discs[id].iter().copied()).collect();
+        Some(CarTrack { id: id as u8, samples, discs })
     });
     for c in cars {
         let c = c?;
@@ -571,6 +580,7 @@ fn parse_frame(r: &mut Reader, t: f32, n: u16, tab: &mut Tables) -> Result<(), V
                     // the lower six bits; bit 6 is set through hard braking (ABS), bit 7 in 20-100 ms bursts while the
                     // throttle is cut without a gear change (traction control)
                     aids: payload[36] >> 6,
+                    off: payload[0],
                     brake: (payload[36] & 63) as f32 / 63.0,
                     // 18 bits over bytes 3, 4 and the lowest two of 5 (throttle has the other six)
                     steer: ((payload[3] as i32 | (payload[4] as i32) << 8 | (payload[5] as i32 & 3) << 16) - 131072) as f32 / 131072.0,
@@ -580,6 +590,13 @@ fn parse_frame(r: &mut Reader, t: f32, n: u16, tab: &mut Tables) -> Result<(), V
                         ((((u(16 + 4 * k) << 14) as i32) >> 14) + 8192).clamp(i16::MIN as i32, i16::MAX as i32) as i16
                     }),
                 });
+        }
+        // four wheels of 4 bytes (load, slip), then 10 bits a disc, right rear first, left front last. Against LMU's own telemetry
+        // (my car, Spa, 14 Dec): r = 0.92-0.94, telemetry = 1.36 x - 230
+        if class == 0 && typ == 15 && (size == 24 || size == 37) {
+            let v = payload[19..24].iter().rev().fold(0u64, |a, b| a << 8 | *b as u64);
+            let c = |k: u32| ((v >> (10 * k)) & 1023) as f32 * 1.36 - 230.0;
+            tab.discs[drv as usize].push((t, [c(3), c(2), c(1), c(0)].map(|x| x.max(20.0))));
         }
     }
     Ok(())

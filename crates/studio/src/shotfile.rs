@@ -142,7 +142,8 @@ pub fn apply_shot(
         settings.photo_tab = true;
         settings.tab = 1;
     } else {
-        settings.fps = u("fps").unwrap_or(settings.fps);
+        settings.slow = u("slow").unwrap_or(1).max(1);
+        settings.fps = u("fps").map(|f| f / settings.slow).unwrap_or(settings.fps);
         settings.width = u("width").unwrap_or(settings.width);
         settings.height = u("height").unwrap_or(settings.height);
         if let Some(e) = engine {

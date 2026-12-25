@@ -111,6 +111,55 @@ fn main() {
         }
         return;
     }
+    // `vcrdump <file> --health <t0> <t1>`: per car what has come off (bits, see Sample::off) each time that changes, from the
+    // start of the replay to t1, and the brake discs' temperatures between t0 and t1, as JSON.
+    if let Some(i) = args.iter().position(|a| a == "--health") {
+        let g = |k: usize, d: f32| args.get(i + k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (t0, t1) = (g(1, f32::MIN), g(2, f32::MAX));
+        let mut out = Vec::new();
+        for (id, c) in &r.cars {
+            let (mut last, mut ch) = (0u8, Vec::new());
+            for s in c.samples.iter().take_while(|s| s.t <= t1) {
+                if s.off != last {
+                    ch.push(format!("[{:.3},{}]", s.t, s.off));
+                    last = s.off;
+                }
+            }
+            let discs: Vec<String> = c
+                .discs
+                .iter()
+                .filter(|d| d.0 >= t0 && d.0 <= t1)
+                .map(|(t, d)| format!("[{t:.2},{:.0},{:.0},{:.0},{:.0}]", d[0], d[1], d[2], d[3]))
+                .collect();
+            // how far each wheel turns per metre, middle of every 2 s driven fairly straight and quickly: a flat tyre is smaller
+            let (mut roll, mut w, mut end) = (Vec::new(), Vec::new(), f32::MIN);
+            for p in c.samples.windows(2).take_while(|p| p[0].t <= t1 + 30.0) {
+                let (a, b) = (&p[0], &p[1]);
+                if a.t > end {
+                    if w.len() > 12 {
+                        let m: Vec<String> = (0..4)
+                            .map(|k| {
+                                let mut v: Vec<f32> = w.iter().map(|x: &[f32; 4]| x[k]).collect();
+                                v.sort_by(f32::total_cmp);
+                                format!("{:.4}", v[v.len() / 2])
+                            })
+                            .collect();
+                        roll.push(format!("[{:.0},{}]", end - 1.0, m.join(",")));
+                    }
+                    w.clear();
+                    end = a.t + 2.0;
+                }
+                let dt = b.t - a.t;
+                let v = (0..3).map(|k| (b.pos[k] - a.pos[k]).powi(2)).sum::<f32>().sqrt() / dt.max(1e-3);
+                if dt > 0.004 && dt < 0.3 && v > 18.0 && v < 110.0 && a.steer.abs() < 0.06 && a.brake < 0.05 {
+                    w.push(a.wheel.map(|x| x as f32 / 16.0 / v));
+                }
+            }
+            out.push(format!("\"{id}\":{{\"off\":[{}],\"roll\":[{}],\"discs\":[{}]}}", ch.join(","), roll.join(","), discs.join(",")));
+        }
+        println!("{{{}}}", out.join(","));
+        return;
+    }
     println!("header : {}", r.header);
     println!(
         "track  : {} ({} v{})",

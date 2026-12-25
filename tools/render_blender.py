@@ -4731,7 +4731,23 @@ def brake_disc_glow(objs, car, n, fps, frames):
     k = float(os.environ.get("LMU_DISC_GLOW", "1.0"))
     brake, _rpm, _thr, spd = _car_series(car, n)
     temps = {True: disc_temps(brake, spd, fps, True), False: disc_temps(brake, spd, fps, False)}
-    is_front = lambda nm: "_lf" in nm or "_rf" in nm or "front" in nm or "_f_" in nm
+    real = (car.get("health") or {}).get("discs")
+    real = real if real is not None and len(real) >= n else None
+
+    def is_front(nm):
+        """which temperature a part gets: the corner it's at (0-3) if the replay has them, else front or not"""
+        k = next((j for j, w in enumerate((r"lf|fl", r"rf|fr", r"lr|rl", r"rr")) if re.search(rf"(^|_)({w})(_|\d|$|tire|spindle)", nm)), None)
+        front = k in (0, 1) if k is not None else "_lf" in nm or "_rf" in nm or "front" in nm or "_f_" in nm
+        return ("c", k if k is not None else (0 if front else 2)) if real is not None else front
+    if real is not None:
+        skin_ = {True: 1.0, False: 1.0}
+        for j in range(4):                                  # (the replay has the disc through and through; the rubbed faces run hotter while the pads press)
+            f_ = np.zeros(n)
+            v_ = 0.0
+            for i_ in range(n):
+                v_ += ((3.2 if j < 2 else 2.2) * brake[i_] * spd[i_] - v_) * min(1.0, 1 / fps / .6)
+                f_[i_] = v_
+            temps[("c", j)] = real[:n, j] + f_ * .6
     layer = [(o, sl) for o in objs if o.type == "MESH" for sl in o.material_slots
              if sl.material and sl.material.use_nodes and re.search(r"DISC_?GLOW", sl.material.name, re.I)]
     mats, done = {}, 0
@@ -4739,7 +4755,7 @@ def brake_disc_glow(objs, car, n, fps, frames):
         front = is_front(o.name.lower())
         key = (slot.material.name, front)
         if key not in mats:
-            mats[key] = disc_glow_material(slot.material, f"lmu_discglow_{'F' if front else 'R'}_{car.get('id')}_{len(mats)}", temps[front], k, frames)
+            mats[key] = disc_glow_material(slot.material, f"lmu_discglow_{front[1] if isinstance(front, tuple) else 'F' if front else 'R'}_{car.get('id')}_{len(mats)}", temps[front], k, frames)
         slot.link = "OBJECT"
         slot.material = mats[key]
         done += 1
@@ -4755,7 +4771,7 @@ def brake_disc_glow(objs, car, n, fps, frames):
             key = (m.name, front)
             if key not in mats:
                 c = m.copy()
-                c.name = f"{m.name}_hot{'F' if front else 'R'}_{car.get('id')}"
+                c.name = f"{m.name}_hot{front[1] if isinstance(front, tuple) else 'F' if front else 'R'}_{car.get('id')}"
                 nt = c.node_tree
                 out = next((x for x in nt.nodes if x.type == "OUTPUT_MATERIAL" and x.is_active_output), None) \
                     or next((x for x in nt.nodes if x.type == "OUTPUT_MATERIAL"), None)
@@ -4783,7 +4799,7 @@ def brake_disc_glow(objs, car, n, fps, frames):
             slot.material = mats[key]
             done += 1
     if done:
-        print(f"disc glow: car {car.get('id')} {done} disc slots, peak {temps[True].max():.0f} C front", flush=True)
+        print(f"disc glow: car {car.get('id')} {done} disc slots, peak {(temps[('c', 0)] if real is not None else temps[True]).max():.0f} C front{' (from the replay)' if real is not None else ''}", flush=True)
     return done
 
 
@@ -7870,6 +7886,16 @@ def lived_in(shot, car_paths, track_objs, cl):
                 print(f"loose parts failed: {e}", flush=True)
     print(f"wear: {done} cars dirty from the race", flush=True)
     road_wear.roads(track_objs, shot)
+    dg = bpy.context.evaluated_depsgraph_get()
+
+    def ground(P):
+        """The road under each place, straight down from just above it (not the bridge over it)."""
+        z = np.full(len(P), np.nan)
+        for i, p in enumerate(P):
+            ok, loc, nr, _i, ob_, _m = bpy.context.scene.ray_cast(dg, Vector((p[0], p[1], p[2] + 1.2)), Vector((0, 0, -1)), distance=3.0)
+            if ok and nr.z > .8 and not ob_.name.startswith(("lmu_", "car_", "fx_")):
+                z[i] = loc.z
+        return z
     # who the crowd looks at: at each moment the car nearest to what the camera sees
     n = max((len(p) for p in car_paths), default=0)
     at = []
@@ -7894,24 +7920,84 @@ def lived_in(shot, car_paths, track_objs, cl):
             pad = np.pad(at, ((k // 2, k // 2), (0, 0)), mode="edge")
             at = np.stack([np.convolve(pad[:, j], np.ones(k) / k, "valid") for j in range(3)], 1)
         at = [tuple(v) for v in at]
-        ob = crowd3d.add_crowd(shot, track_objs, lens, at, np.concatenate([np.array([tuple(v) for v in p[::10]], float).reshape(-1, 3) for p in car_paths if len(p)]))
+        ob = crowd3d.add_crowd(shot, track_objs, lens, at, np.concatenate([np.array([tuple(v) for v in p[::10]], float).reshape(-1, 3) for p in car_paths if len(p)]), ground)
         if ob is not None:
             track_objs.append(ob)
-        crowd3d.marshals_look(track_objs, at, lens)
-    dg = bpy.context.evaluated_depsgraph_get()
-
-    def ground(P):
-        """The road under each place, straight down from just above it (not the bridge over it)."""
-        z = np.full(len(P), np.nan)
-        for i, p in enumerate(P):
-            ok, loc, nr, _i, ob_, _m = bpy.context.scene.ray_cast(dg, Vector((p[0], p[1], p[2] + 1.2)), Vector((0, 0, -1)), distance=3.0)
-            if ok and nr.z > .8 and not ob_.name.startswith(("lmu_", "car_", "fx_")):
-                z[i] = loc.z
-        return z
+        MARSHALS[0] = (at, lens)
     cen = np.concatenate([np.array([tuple(v) for v in p[::max(1, len(p) // 600)]], float).reshape(-1, 3) for p in car_paths if len(p)])
     trackside.rubber(RUBBER_MAP[0], lens, ground, cen)
     if shot.get("still_frame") is None:
         trackside.sway()
+
+
+def crashes(shot, track_objs, cl, cam_ob=None):
+    """Hard hits in this shot: crushed bodywork, flying pieces, a flat tyre, a bent barrier (crash.py)."""
+    import crash
+    if not _ROAD_PARTS:
+        set_road_parts(track_objs)
+    kids = child_map()
+    cars = [(r, descendants(r, kids), c) for r, c in CAR_ROOTS]
+    cam = np.array([tuple(v) for v in cl], float)
+    import car_health
+    health = car_health.get(shot)
+    for _r, _o, c in cars:
+        c["health"] = health.get(int(c.get("id", -1)))
+    if shot.get("still_frame") is not None:
+        n_ = shot["frame_count"]
+        for ci, (r_, o_, c) in enumerate(cars):
+            P_, Q_ = crash.path_of(r_, n_)
+            w = crash.come_off(dict(ride={}), r_, o_, c, ci, P_, Q_, n_, float(shot["fps"]), np.random.default_rng(5), animate)
+            if w:
+                print(f"damage: car {c.get('id')} {w}", flush=True)
+        return
+    import loose_parts
+    k = 0
+    for r, objs, c in cars:                                  # tyres that give, on the cars seen from close by
+        near = car_min_cam_dist(c, shot)
+        if near is None or near < 22:
+            sp_, side_, fwd_ = loose_parts.motion(c, float(shot["fps"]))
+            if len(sp_) >= shot["frame_count"]:
+                n_ = shot["frame_count"]
+                k += crash.tyres_work(r, objs, n_, float(shot["fps"]), animate, sp_[:n_], side_[:n_], fwd_[:n_])
+    print(f"tyres that give: {k}", flush=True)
+    got = crash.run(cars, shot["frame_count"], float(shot["fps"]), track_objs, lambda x, y, z: road_z(Vector((x, y, z)), z, True), animate, cam)
+    print(got or "crash: nobody hit anything", flush=True)
+    if cam_ob is not None:                                   # a camera on the car goes into the barrier with it
+        n_ = shot["frame_count"]
+        for ci, (r_, _o, c) in enumerate(cars):
+            d = crash.MOVED.get(c.get("id"))
+            if d is None or not np.abs(d).max() > .01:
+                continue
+            P_, _q = crash.path_of(r_, n_)
+            on = np.linalg.norm(P_ - cam[np.minimum(np.arange(n_), len(cam) - 1)], axis=1) < 3.0
+            if on.any():
+                animate(cam_ob, "delta_location", (d * on[:, None]).T.tolist(), np.arange(1, n_ + 1, dtype=np.float32))
+    if crash.HITS and float(os.environ.get("LMU_CRASH_DUST", "1")) > 0:
+        import car_air
+        _SMOKE_OUT[0] = shot.get("out_dir")
+        n_, fps_ = shot["frame_count"], float(shot["fps"])
+        air = car_air.CarAir([c for _r, c in CAR_ROOTS], fps_, n_)
+        for j, h in enumerate(crash.HITS):
+            for kind, bits in enumerate(crash.dust(h, n_, fps_, j)):
+                if bits:
+                    f0 = min(b[0] for b in bits)
+                    _smoke_cloud(f0 + 1, [], 900 + 2 * j + kind, None, _tyre_smoke_material() if kind == 0 else _smoke_material(),
+                                 bits=[(b - f0, *x) for b, *x in bits], air=air)
+        print(f"crash: dust of {len(crash.HITS)} hits", flush=True)
+
+
+MARSHALS = [None]
+
+
+def put_marshals(shot, track_objs):
+    """Real marshals for the game's stiff ones (crowd_real.py); near a crash they wave yellow."""
+    if MARSHALS[0] is None or os.environ.get("LMU_CROWD", "1") == "0":
+        return
+    import crash, crowd3d, crowd_real
+    at, lens = MARSHALS[0]
+    if os.path.exists(crowd_real.LIB):
+        crowd_real.marshals(track_objs, at, lens, float(shot["fps"]), shot["frame_count"], [(h["f"], h["at_w"]) for h in crash.HITS])
+    crowd3d.marshals_look([o for o in track_objs if not o.hide_render], at, lens)
 
 
 def rest_scatter(on):
@@ -7924,6 +8010,14 @@ def rest_scatter(on):
 
 
 def build(shot):
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import car_health
+        got = car_health.get(shot)
+        for c in shot.get("cars") or []:
+            c["health"] = got.get(int(c.get("id", -1)))
+    except Exception as e:  # noqa: BLE001
+        print(f"car health failed: {e}", flush=True)
     scene = bpy.context.scene
     for o in list(bpy.data.objects):
         bpy.data.objects.remove(o, do_unlink=True)
@@ -8471,6 +8565,19 @@ def build(shot):
         import traceback
         traceback.print_exc()
         print(f"wear and life failed: {e}", flush=True)
+    if True:
+        try:
+            crashes(shot, track_objs, cl, cam)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            print(f"crash physics failed: {e}", flush=True)
+        try:
+            put_marshals(shot, track_objs)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            print(f"marshals failed: {e}", flush=True)
     try:
         add_car_fx(scene, shot, car_paths, cl, track_objs)
     except Exception as e:  # noqa: BLE001
@@ -10416,10 +10523,11 @@ def main():
     def encode(dst, hud):
         """One video: the camera look first, then (optionally) the HUD on top
         of it, so a GoPro lens warp doesn't bend the telemetry panel."""
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(shot["fps"]),
+        slow = max(1, int(shot.get("slow") or 1))                # slow motion: more frames a second than the video plays
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(shot["fps"] / slow),
                "-i", os.path.join(out, frames_dir, "f_%05d.png")]
         if hud:
-            cmd += ["-framerate", str(shot["fps"]), "-i", os.path.join(hud_dir, "hud_%05d.png")]
+            cmd += ["-framerate", str(shot["fps"] / slow), "-i", os.path.join(hud_dir, "hud_%05d.png")]
         a_idx = 2 if hud else 1
         if os.path.exists(audio):
             cmd += ["-i", audio]
@@ -10439,6 +10547,14 @@ def main():
             if chain_vf:
                 cmd += ["-vf", chain_vf]
         if os.path.exists(audio):
+            if slow > 1:                                         # the sound slows down with it, deeper too, like a real slowed-down film
+                deep = min(slow, 4)
+                af = f"aresample=48000,asetrate={48000 // deep},aresample=48000"
+                k_ = slow // deep
+                while k_ > 1:
+                    af += ",atempo=0.5"
+                    k_ //= 2
+                cmd += ["-af", af]
             cmd += ["-map", f"{a_idx}:a:0?", "-c:a", "aac", "-b:a", "256k", "-shortest"]
         else:
             cmd += ["-an"]

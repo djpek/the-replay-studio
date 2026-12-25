@@ -27,6 +27,8 @@ pub enum Engine {
 #[derive(Resource, Clone)]
 pub struct ExportSettings {
     pub fps: u32,
+    /// slow motion: this many times slower than life, every frame of it rendered (1 = normal speed)
+    pub slow: u32,
     pub width: u32,
     pub height: u32,
     pub engine: Engine,
@@ -351,6 +353,7 @@ impl Default for ExportSettings {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60),
+            slow: env_num("LMU_EXPORT_SLOW").unwrap_or(1).clamp(1, 16),
             // scripted renders: LMU_EXPORT_W/H, LMU_ENGINE=cycles, LMU_CYCLES_SAMPLES, LMU_DENOISE=1
             width: env_num("LMU_EXPORT_W").unwrap_or(1920),
             height: env_num("LMU_EXPORT_H").unwrap_or(1080),
@@ -562,7 +565,10 @@ struct Shot<'a> {
     replay_path: Option<String>,
     replay: String,
     track_name: String,
+    /// frames per second of the replay's time: slow motion has more of them than the video plays
     fps: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slow: Option<u32>,
     width: u32,
     height: u32,
     engine: Engine,
@@ -703,7 +709,8 @@ pub fn export_and_render(
             let f = ((steps / sh).ceil() as u32).clamp(settings.fps, 24000);
             (f, ((sh * f as f32) / 2.0).ceil() as usize + 1)
         }
-        None => (settings.fps, 1),
+        None if photo => (settings.fps, 1),
+        None => (settings.fps * settings.slow.max(1), 1),
     };
     let stem = Path::new(input.replay_name)
         .file_stem()
@@ -741,9 +748,9 @@ pub fn export_and_render(
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_default();
         let (t0, t1) = if span.len() == 2 && span[1] > span[0] { (span[0], span[1]) } else { (t0, t1) };
-        let n = ((t1 - t0) * settings.fps as f32).ceil() as usize + 1;
+        let n = ((t1 - t0) * fps as f32).ceil() as usize + 1;
         let times: Vec<f32> = (0..n)
-            .map(|i| t0 + i as f32 / settings.fps as f32)
+            .map(|i| t0 + i as f32 / fps as f32)
             .collect();
         let camera = times
             .iter()
@@ -1003,6 +1010,7 @@ pub fn export_and_render(
         replay_path: input.replay_path.map(|p| p.to_string_lossy().into_owned()),
         track_name: input.replay.track.location.clone(),
         fps,
+        slow: (!photo && settings.slow > 1).then_some(settings.slow),
         width: settings.width,
         height: settings.height,
         engine: settings.engine,

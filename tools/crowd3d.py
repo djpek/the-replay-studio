@@ -1,24 +1,14 @@
-"""3D spectators instead of LMU's flat cards: every card is one person, so each gets a figure (tools/people.py) in the same place,
-of the same height, facing the same way. They sit, stand, film, clap, wave and turn after the cars. One copy of each pose is in
-memory; the people are instances. Marshals (already 3D in the game) turn after the cars too.
+"""3D spectators instead of LMU's flat cards: every card is one person, so each gets a real one (crowd_real.py) in the same place,
+of the same height, facing the track. They sit, stand, film, clap, wave, get up, and turn after the cars.
 LMU_CROWD=0 keeps the cards, LMU_CROWD_MAX = how many at most (the nearest as the lens sees it)."""
 import json, math, os, re
 import bpy
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-NPZ = os.path.join(HERE, "..", "models", "people", "people.npz")
 CARD = re.compile(r"^(crowd|spectator|people|tso_crowd|audience)", re.I)
-PARTS = ("skin", "hair", "top", "legs", "shoe", "hat", "dark")
 rng = np.random.default_rng(11)
 
-TOPS = np.array([[.02, .02, .025]] * 4 + [[.10, .11, .13], [.22, .23, .25], [.62, .62, .60], [.70, .70, .68], [.55, .57, .60], [.02, .035, .09], [.03, .05, .15],
-                 [.06, .13, .30], [.12, .22, .38], [.38, .02, .02], [.50, .03, .025], [.28, .02, .05], [.42, .15, .03], [.45, .31, .06], [.05, .10, .05], [.09, .13, .06],
-                 [.20, .15, .09], [.33, .26, .17], [.45, .10, .18], [.12, .05, .15]])
-LEGS = np.array([[.025, .035, .07]] * 4 + [[.05, .07, .13]] * 3 + [[.015, .015, .018]] * 3 + [[.08, .085, .09], [.22, .18, .12], [.12, .10, .07]])
-SKIN = np.array([[.55, .33, .23], [.60, .38, .27], [.48, .28, .18], [.38, .21, .13], [.24, .12, .07], [.12, .06, .035]])
-HAIR = np.array([[.012, .008, .006]] * 3 + [[.035, .018, .009], [.08, .04, .018], [.035, .018, .009], [.16, .095, .042], [.24, .23, .22]])
-HATS = np.array([[.02, .02, .025], [.03, .05, .15], [.45, .03, .025], [.62, .62, .60], [.02, .02, .025], [.05, .10, .05], [.10, .11, .13]])
 
 
 def cards(o, mats):
@@ -72,72 +62,6 @@ def cards(o, mats):
     return out
 
 
-def _material(part):
-    m = bpy.data.materials.new("lmu_people_" + part)
-    m.use_nodes = True
-    nt = m.node_tree
-    bs = nt.nodes["Principled BSDF"]
-    bs.inputs["Roughness"].default_value = {"skin": .52, "hair": .42, "dark": .25, "shoe": .5}.get(part, .85)
-    if part in ("dark", "shoe"):
-        bs.inputs["Base Color"].default_value = (.012, .012, .014, 1) if part == "dark" else (.05, .045, .04, 1)
-        return m
-    at = nt.nodes.new("ShaderNodeAttribute")
-    at.attribute_type, at.attribute_name = "INSTANCER", "c_" + part
-    col = at.outputs["Color"]
-    if part in ("top", "legs"):
-        # folds, and on some tops a print or stripes
-        tc = nt.nodes.new("ShaderNodeTexCoord")
-        no = nt.nodes.new("ShaderNodeTexNoise")
-        no.inputs["Scale"].default_value = 11.0
-        no.inputs["Detail"].default_value = 2.0
-        nt.links.new(tc.outputs["Object"], no.inputs["Vector"])
-        bp = nt.nodes.new("ShaderNodeBump")
-        bp.inputs["Strength"].default_value, bp.inputs["Distance"].default_value = .55, .05
-        nt.links.new(no.outputs["Fac"] if "Fac" in no.outputs else no.outputs[0], bp.inputs["Height"])
-        nt.links.new(bp.outputs["Normal"], bs.inputs["Normal"])
-        mr = nt.nodes.new("ShaderNodeMapRange")
-        nt.links.new(no.outputs[0], mr.inputs["Value"])
-        mr.inputs["From Min"].default_value, mr.inputs["From Max"].default_value = .3, .7
-        mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = .62, 1.25
-        mx = nt.nodes.new("ShaderNodeVectorMath")
-        mx.operation = "SCALE"
-        nt.links.new(col, mx.inputs[0])
-        nt.links.new(mr.outputs[0], mx.inputs["Scale"])
-        col = mx.outputs[0]
-        bs.inputs["Sheen Weight"].default_value = .15
-    nt.links.new(col, bs.inputs["Base Color"])
-    return m
-
-
-def _library():
-    z = np.load(NPZ)
-    acts = json.loads(str(z["actions"]))
-    names = list(acts)
-    col = bpy.data.collections.new("lmu_people")
-    bpy.context.scene.collection.children.link(col)
-    col.hide_render = col.hide_viewport = True
-    mats = [_material(p) for p in PARTS]
-    V, F, L = z["v"], z["f"].astype(np.int32), z["l"].astype(np.int32)
-    first = {}
-    for k, (b, a, f, v0, nv, f0, nf) in enumerate(z["table"].tolist()):
-        me = bpy.data.meshes.new(f"people_{k:04d}")
-        me.vertices.add(nv)
-        me.vertices.foreach_set("co", V[v0:v0 + nv].ravel())
-        me.loops.add(nf * 3)
-        me.loops.foreach_set("vertex_index", F[f0:f0 + nf].ravel())
-        me.polygons.add(nf)
-        me.polygons.foreach_set("loop_start", np.arange(nf, dtype=np.int32) * 3)
-        me.polygons.foreach_set("material_index", L[f0:f0 + nf])
-        me.polygons.foreach_set("use_smooth", np.ones(nf, bool))
-        for m in mats:
-            me.materials.append(m)
-        me.update()
-        ob = bpy.data.objects.new(me.name, me)
-        col.objects.link(ob)
-        first.setdefault((b, names[a]), k)
-    return col, first, acts, z["heights"]
-
-
 def _nodes(ob, col, target, fps):
     ng = bpy.data.node_groups.new("lmu_people", "GeometryNodeTree")
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
@@ -162,9 +86,7 @@ def _nodes(ob, col, target, fps):
             else:
                 L(v, n.inputs[i])
         return n.outputs[0]
-    t = N("GeometryNodeInputSceneTime").outputs["Seconds"]
-    ph = math_("FRACT", math_("ADD", math_("MULTIPLY", t, attr("rate")), attr("phase")))
-    index = math_("ADD", attr("first"), math_("FLOOR", math_("MULTIPLY", ph, attr("count"))))
+    index = attr("first")
     # after the car: as far as they turn without moving their feet
     tn = N("GeometryNodeObjectInfo")
     tn.transform_space = "ORIGINAL"
@@ -180,12 +102,9 @@ def _nodes(ob, col, target, fps):
     off = math_("WRAP", math_("SUBTRACT", want, yaw), math.pi, -math.pi)
     lim = attr("turn")
     off = math_("MINIMUM", math_("MAXIMUM", math_("MULTIPLY", off, .6), math_("MULTIPLY", lim, -1.0)), lim)
-    sway = math_("MULTIPLY", math_("SINE", math_("ADD", math_("MULTIPLY", t, attr("swing")), math_("MULTIPLY", attr("phase"), 40.0))), 1.0)
     e = N("ShaderNodeCombineXYZ")
-    L(math_("MULTIPLY", sway, .012), e.inputs["X"])
-    L(math_("MULTIPLY", sway, .016), e.inputs["Y"])
     # (figures look along -y, yaw counts from there)
-    L(math_("ADD", math_("ADD", yaw, off), math_("MULTIPLY", sway, .05)), e.inputs["Z"])
+    L(math_("ADD", yaw, off), e.inputs["Z"])
     er = N("FunctionNodeEulerToRotation")
     L(e.outputs[0], er.inputs[0])
     ci = N("GeometryNodeCollectionInfo")
@@ -204,11 +123,11 @@ def _nodes(ob, col, target, fps):
     md.node_group = ng
 
 
-def add_crowd(shot, track_objs, view, car_at, road=None):
+def add_crowd(shot, track_objs, view, car_at, road=None, ground=None):
     """`view`(points Nx3) -> how far off each looks through the lens at its nearest (metres of a normal lens), inf if never seen.
     `car_at`: per frame, the place of the car people look at."""
-    # (off until the people look real: LMU_CROWD=1 turns them on)
-    if os.environ.get("LMU_CROWD", "0") == "0" or not os.path.exists(NPZ):
+    import crowd_real
+    if os.environ.get("LMU_CROWD", "1") == "0" or not os.path.exists(crowd_real.LIB):
         return None
     P, src = [], []
     for o in track_objs:
@@ -249,7 +168,6 @@ def add_crowd(shot, track_objs, view, car_at, road=None):
         bmesh.ops.delete(bm, geom=[bm.faces[f] for f in sorted(set(fs))], context="FACES")
         bm.to_mesh(o.data)
         bm.free()
-    col, first, acts, tall = _library()
     A = A[keep]
     # a card shows from both sides, so its own direction says nothing: they face the track
     R = np.asarray(road if road is not None and len(road) else car_at, float)[:, :2]
@@ -260,27 +178,26 @@ def add_crowd(shot, track_objs, view, car_at, road=None):
         j = int((d ** 2).sum(1).argmin())
         if math.sin(A[i, 4]) * d[j, 0] - math.cos(A[i, 4]) * d[j, 1] < 0:
             A[i, 4] += math.pi
+    fps = float(shot.get("fps") or 30)
+    frames = int(shot["frame_count"])
+    # some are on their way somewhere: along the stand, or leaving
+    if ground is not None:
+        st = np.flatnonzero((A[:, 5] < .5) & (far[keep] < 160))
+        if len(st) > 30:
+            coll = bpy.data.collections.new("lmu_walkers")
+            crowd_real.library()["col"].children.link(coll)
+            crowd_real.library()["col"].hide_render = False
+            w = crowd_real.walkers(A[st, :3], A[st, 3], R, ground, fps, frames, coll, min(70, len(st) // 12))
+            out = np.ones(len(A), bool)
+            out[st[w]] = False
+            A, keep = A[out], keep[out]
+            print(f"crowd: {len(w)} walking about", flush=True)
+    gulf = re.search(r"qatar|lusail|losail|bahrain|sakhir", str(shot.get("track_name")) + str(shot.get("replay")), re.I)
+    crowd_real.RARE_SHARE[0] = 1.6 if gulf else .12
+    col, hidden, data, cols, k = crowd_real.crowd(A, far[keep], R, car_at, fps, frames, None)
+    cols = dict(c_dye=cols)
     n = len(A)
-    sit = A[:, 5] > .5
-    H = A[:, 3]
-    stand_h = np.where(sit, H / .765, H)
-    kid = stand_h < 1.52
-    body = np.where(kid, 5, rng.choice([0, 0, 1, 1, 2, 3, 3, 4], n))
-    s_names, s_p = ["idle", "pockets", "crossed", "film", "clap", "wave", "cheer"], [.30, .22, .17, .17, .06, .05, .03]
-    t_names, t_p = ["sit", "sitlean", "sitfilm", "sitclap", "sitcheer"], [.47, .27, .13, .09, .04]
-    act = [t_names[rng.choice(5, p=t_p)] if s else s_names[rng.choice(7, p=s_p)] for s in sit]
-    fr = np.array([first[int(b), a] for b, a in zip(body, act)])
-    cnt = np.array([acts[a][1] for a in act])
-    loop = np.array([acts[a][2] for a in act])
-    live = cnt > 4
-    phase = rng.random(n)
-    # the quiet ones stay in one pose and sway; the others run through theirs
-    first_ = np.where(live, fr, fr + (phase * cnt).astype(int))
-    data = dict(first=first_, count=np.where(live, cnt, .001), rate=np.where(live, 1 / (loop * rng.uniform(.85, 1.2, n)), 0.0), phase=phase,
-                yaw=A[:, 4] + rng.normal(0, .12, n), turn=np.where(sit, rng.uniform(.1, .55, n), rng.uniform(.2, .9, n)), swing=rng.uniform(.5, 1.3, n),
-                size=np.clip(stand_h / tall[body], .8, 1.2))
-    vary = lambda pal: np.clip(pal[rng.integers(0, len(pal), n)] * rng.uniform(.75, 1.25, (n, 1)), 0, .85)
-    cols = dict(c_top=vary(TOPS), c_legs=vary(LEGS), c_skin=vary(SKIN), c_hair=vary(HAIR), c_hat=vary(HATS))
+    print(f"crowd: {k} actors play {n} people", flush=True)
     me = bpy.data.meshes.new("lmu_crowd")
     me.vertices.add(n)
     me.vertices.foreach_set("co", A[:, :3].astype(np.float32).ravel())

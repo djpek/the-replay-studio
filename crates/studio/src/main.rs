@@ -3411,8 +3411,16 @@ fn path_panel(
             ui.end_row();
             ui.label("Frame rate").on_hover_text("Frames per second of the video");
             ui.horizontal(|ui| {
-                for f in [24, 30, 60] {
+                for f in [24, 30, 60, 120, 240] {
                     ui.selectable_value(&mut settings.fps, f, format!("{f}")).on_hover_text("Frames per second of the video");
+                }
+            });
+            ui.end_row();
+            ui.label("Slow motion").on_hover_text("Slower than life, with every frame really rendered: smooth, not stretched. 4x slower also takes 4x as many frames to render");
+            ui.horizontal(|ui| {
+                for (k, name) in [(1, "Off"), (2, "2x"), (4, "4x"), (8, "8x")] {
+                    let tip = if k == 1 { "Normal speed".to_string() } else { format!("{k}x slower: one second of the race lasts {k} seconds, {} frames of it", settings.fps * k) };
+                    ui.selectable_value(&mut settings.slow, k, name).on_hover_text(tip);
                 }
             });
             ui.end_row();
@@ -3583,7 +3591,7 @@ fn path_panel(
             ui.end_row();
         });
         if let Some((t0, t1)) = cam_path.span() {
-            let frames = ((t1 - t0) * settings.fps as f32).ceil() as u32 + 1;
+            let frames = ((t1 - t0) * (settings.fps * settings.slow.max(1)) as f32).ceil() as u32 + 1;
             ui.label(egui::RichText::new(estimate::line(settings, frames)).small().weak()).on_hover_text(
                 "From how long your last renders took, these settings, and where cars throw up dust or tyre smoke near this camera",
             );
