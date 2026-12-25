@@ -303,4 +303,4 @@ def pages(shot):
 
 if __name__ == "__main__":
     s = json.load(open(sys.argv[1]))
-    print(pages(s))
+    print(json.dumps(pages(s)))

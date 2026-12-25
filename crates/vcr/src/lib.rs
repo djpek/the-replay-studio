@@ -68,7 +68,7 @@ pub const SUSP_M: f32 = 1.0 / 2048.0;
 
 impl Sample {
     pub fn in_pit_lane(&self) -> bool {
-        (self.info1 >> 17) & 1 == 1
+        (self.info2 >> 17) & 1 == 1 // (seen in race replays: on from the pit entry line to the exit line)
     }
 }
 

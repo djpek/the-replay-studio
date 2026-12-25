@@ -49,6 +49,35 @@ fn main() {
         }
         return;
     }
+    // `vcrdump <file> --bits <car id> <from> <to>`: when which bit of `info1` changes.
+    if let Some(i) = args.iter().position(|a| a == "--bits") {
+        let g = |k: usize| args.get(i + k).and_then(|x| x.parse::<f32>().ok()).expect("--bits <car id> <from> <to>");
+        let mut was: Option<u32> = None;
+        for x in r.cars[&(g(1) as u8)].samples.iter().filter(|x| x.t >= g(2) && x.t <= g(3)) {
+            let v = if args.iter().any(|a| a == "2") && args.last().is_some_and(|a| a == "2") { x.info2 } else { x.info1 };
+            if let Some(w) = was {
+                let d: Vec<String> = (0..32).filter(|b| (v ^ w) >> b & 1 == 1).map(|b| format!("{b}={}", v >> b & 1)).collect();
+                if !d.is_empty() {
+                    println!("{:.2} {}", x.t, d.join(" "));
+                }
+            }
+            was = Some(v);
+        }
+        return;
+    }
+    // `vcrdump <file> --hang <car id> <from> <to>`: time, height (m) and mean suspension travel (steps), a line per half second.
+    if let Some(i) = args.iter().position(|a| a == "--hang") {
+        let g = |k: usize| args.get(i + k).and_then(|x| x.parse::<f32>().ok()).expect("--hang <car id> <from> <to>");
+        let (id, t0, t1) = (g(1) as u8, g(2), g(3));
+        let mut next = t0;
+        for x in &r.cars[&id].samples {
+            if x.t >= next && x.t <= t1 {
+                println!("{:.2} {:.3} {:.0} {:?}", x.t, x.pos[1], x.susp.iter().map(|v| *v as f32).sum::<f32>() / 4.0, x.susp);
+                next = x.t + 0.5;
+            }
+        }
+        return;
+    }
     // `vcrdump <file> --susp`: how each car stands on its springs. Per car: vehicle, number, then for left front, right
     // front, left rear, right rear the travel (1/2048 m) standing still and at a typical moment, as JSON lines.
     if args.iter().any(|a| a == "--susp") {
@@ -310,7 +339,7 @@ fn pit_stops(s: &[vcr::Sample], from: f32, to: f32) -> Vec<Stop> {
         let j = s[i..].iter().position(|x| x.t >= s[i].t + 0.3).map(|k| i + k);
         j.is_some_and(|j| {
             let d = (0..3).map(|k| (s[j].pos[k] - s[i].pos[k]).powi(2)).sum::<f32>().sqrt();
-            d < 0.12 && s[j].t - s[i].t < 1.5
+            d < 0.32 && s[j].t - s[i].t < 1.5 // (on its jacks the game slides it into its place)
         })
     };
     while i < s.len() && s[i].t <= to {
@@ -327,16 +356,15 @@ fn pit_stops(s: &[vcr::Sample], from: f32, to: f32) -> Vec<Stop> {
         if s[e].t - s[a].t < 3.0 || s[e].t - s[a].t > 400.0 {
             continue;
         }
-        let mut ys: Vec<f32> = s[a..=e].iter().map(|x| x.pos[1]).collect();
-        ys.sort_by(f32::total_cmp);
-        let low = ys[ys.len() / 50];
+        // standing the springs are pressed, on its jacks the wheels hang: halfway between the two (parked with its engine off it
+        // sits a bit higher than when it rolled in, and the ground isn't the same height everywhere it stops)
         let hang = |x: &vcr::Sample| x.susp.iter().map(|v| *v as f32).sum::<f32>() / 4.0;
         let mut hs: Vec<f32> = s[a..=e].iter().map(hang).collect();
         hs.sort_by(f32::total_cmp);
-        let stand = hs[hs.len() - 1 - hs.len() / 50];
+        let (stand, full) = (hs[hs.len() - 1 - hs.len() / 50], hs[hs.len() / 50]);
         let (mut ups, mut since) = (Vec::new(), None);
         for x in &s[a..=e] {
-            let up = x.pos[1] - low > 0.022 && stand - hang(x) > 25.0;
+            let up = stand - full > 60.0 && hang(x) < stand - 0.52 * (stand - full);
             match (up, since) {
                 (true, None) => since = Some(x.t),
                 (false, Some(f)) => {

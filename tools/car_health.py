@@ -11,7 +11,7 @@ _C = {}
 
 def get(shot):
     """{car id: {off: [(frame, bits)] (the first is how the shot starts), flat: [(wheel 0-3, frame from, frame to, how much
-    smaller it rolls)], discs: frames x 4 deg C or None, stops: [(stops, goes, [[up on its jacks, down], ..])] (s of the replay)}}"""
+    smaller it rolls)], discs: frames x 4 deg C or None, stops: [(stands, goes, [[up on its jacks, down], ..], into the pit lane, out of it, what is mended)] (s of the replay)}}"""
     key = (shot.get("replay_path"), shot.get("start_time"), shot.get("frame_count"), shot.get("fps"))
     if key in _C:
         return _C[key]
@@ -38,11 +38,36 @@ def get(shot):
         off = [(0, now)] + off
         T = np.array(d["discs"], float).reshape(-1, 5)
         discs = np.stack([np.interp(t, T[:, 0], T[:, 1 + k]) for k in range(4)], 1) if len(T) > 1 else None
-        out[int(c)] = dict(off=off, flat=flats(np.array(d.get("roll") or [], float).reshape(-1, 5), d["off"], t0, t1, fps), discs=discs, stops=[x for x in d.get("stops") or [] if x[1] > t0 and x[0] < t1])
+        out[int(c)] = dict(off=off, flat=flats(np.array(d.get("roll") or [], float).reshape(-1, 5), d["off"], t0, t1, fps), discs=discs, stops=[x for x in d.get("stops") or [] if x[4] > t0 and x[3] < t1])
         out[int(c)]["touch"] = [((x[0] - t0) * fps, *x[1:]) for x in d.get("touch") or [] if t0 - .3 < x[0] < t1 + .3]
         out[int(c)]["wing"] = wing_path(d.get("wing") or [], t0, fps)
         mended(out[int(c)], d, hard.get(c, []), t0, any(x.get("touch") for x in J.values()))
     return out
+
+
+_P = {}
+
+
+def pits(shot):
+    """{car id: {box: its place in the pit lane (studio axes), visits: [(into the lane, stands, goes, out of the lane, longest on
+    its jacks)]}}, over the whole replay"""
+    rp = shot.get("replay_path")
+    if rp not in _P:
+        _P[rp] = {}
+        if rp and os.path.exists(rp) and os.path.exists(EXE):
+            try:
+                J = json.loads(subprocess.run([EXE, rp, "--pits"], capture_output=True, text=True, timeout=180, check=True).stdout)
+                _P[rp] = {int(k): v for k, v in J.items()}
+            except Exception as e:  # noqa: BLE001
+                print(f"pit stops: {type(e).__name__} {e}", flush=True)
+    return _P[rp]
+
+
+def tyre_age(shot, car):
+    """for how long (s) a car has been on these tyres when the shot starts"""
+    t = float(shot.get("start_time") or 0)
+    v = [x[2] for x in (pits(shot).get(int(car.get("id", -1))) or {}).get("visits", []) if x[2] <= t and x[4] > 6]
+    return max(0.0, t - (max(v) if v else 0.0))
 
 
 MEND = 15.0

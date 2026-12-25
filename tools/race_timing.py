@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -70,8 +71,28 @@ def positions(replay, hz=5):
         return head, np.frombuffer(b.read(), "<f4").reshape(len(head["cars"]), head["n"], 3).astype(float)
 
 
+class Nearest:
+    """like scipy's cKDTree(points).query(p), for Blender's own Python, which has no scipy"""
+
+    def __init__(self, pts):
+        from mathutils.kdtree import KDTree
+        pts = np.asarray(pts, float)
+        self.dim, self.tree = pts.shape[1], KDTree(len(pts))
+        for i, p in enumerate(pts.tolist()):
+            self.tree.insert(p if self.dim == 3 else (*p, 0.0), i)
+        self.tree.balance()
+
+    def query(self, q):
+        q = np.asarray(q, float)
+        out = [self.tree.find(p if self.dim == 3 else (*p, 0.0)) if all(v == v for v in p) else (None, 0, math.inf) for p in q.tolist()]
+        return np.array([o[2] for o in out]), np.array([o[1] for o in out], int)
+
+
 def build(replay, result=None):
-    from scipy.spatial import cKDTree
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:
+        cKDTree = Nearest
     head, P = positions(replay)
     hz, t = head["hz"], head["start"] + np.arange(head["n"]) / head["hz"]
     m = re.search(r'"session"\s*:\s*"(\w)', head.get("event", ""))

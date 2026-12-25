@@ -2,7 +2,7 @@
 the new nose, tail or rear wing it gets at a stop where the replay kept it on its jacks much longer than for tyres (car_health: a
 stop's sixth value).  Two people for each end, the way WEC teams do it: catches open, off with it, into the garage, the new one on.
 LMU_REPAIR=0 leaves the change out, LMU_DENTS=0 the old dents."""
-import math, os, re
+import math, os, re, types
 import bpy
 import numpy as np
 from mathutils import Matrix, Vector
@@ -397,55 +397,205 @@ def bonnet(root, objs, y0, high):
     return out, (lo + hi) / 2, wide, lambda y: float(np.interp(y, ys, zs)), float(hi[1])
 
 
-def hold_bonnet(st, lid, t0, t1):
-    """Someone takes it off at t0, stands aside with it and puts it back at t1."""
+def nose_man(st, T, C1, e, ye, yc, zc, zlow, y0, L_, inn):
+    """The one who brings the new nose of a GT3 on his own: picks it up, carries it to the side of the car, comes round the corner
+    when the old one is out of the way and pushes it on. It goes with him: in his arms in front of him, its open side away from him.
+    Returns (p, rig, X, R: where its middle is and how it's turned, path)"""
+    t, g = st.t, st.g
+    T0, (b0, b1), (o0, o1), pt1 = st.T0, T["bring"], T["on"], T["pat"][1]
+    reach = L_ / 2 + .25                                         # from him to its middle
+    y = lambda v: ye + e * v
+    if not inn:
+        A, B, C = (g * 3.90, y(-.60)), (g * 2.95, y(-.30)), (g * 1.62, y(1.30))
+    else:
+        A, B, C = (g * 3.0, y(2.6)), (g * 2.75, y(1.75)), (g * 1.45, y(1.75))
+    D, E = (0.0, yc + e * (reach + .52)), (0.0, yc + e * (reach + .04))
+    pk = T0 - .35                                                # he has it in his hands when the car stops
+    into, side = math.pi if e < 0 else 0.0, -g * math.pi / 2
+    u = b1 - b0
+    path = [(T0 - 40, *A), (pk + 1.35, *A), (pk + 2.35, *B), (max(b0, pk + 2.4), *B), (b0 + .50 * u, *C), (b1 + .02, *D), (o0 + .30 * (o1 - o0), *D), (o1 - .10, *E), (pt1 + .05, *E),
+            (pt1 + .45, g * .30, y(1.20)), (pt1 + .95, g * 1.9, y(1.30)), (pt1 + 1.45, g * 3.4, y(.55 if not inn else 1.6))]
+    face = [(T0 - 40, side), (b0 + .05 * u, side), (b0 + .52 * u, side + .55 * math.remainder(into - side, 2 * math.pi)), (b1 - .12, side + math.remainder(into - side, 2 * math.pi)), (pt1 + .1, side + math.remainder(into - side, 2 * math.pi))]
+    p, rig = st.man(path, face, held=[(pk + 1.2, pt1 + .15)], until=pt1 + 1.45)
+    f, l = st.body_axes(p)
+    low, up = .012 - zlow, .58 - zlow                            # how high its middle's zero is: on the ground, in his arms
+    z = glide(t, [(pk + .10, [low]), (pk + 1.05, [up]), (b1 - .25, [up - .02]), (o0 + .42 * (o1 - o0), [C1[2, 3] + .045]), (o1 - .16, [C1[2, 3]])], .30)[:, 0]
+    step = np.sin(np.cumsum(p.speed) * (t[1] - t[0]) * 4.6) * np.clip(p.speed / 1.6, 0, 1)
+    held = pf.ease(t, pk + .6, pk + 1.1) * (1 - pf.ease(t, b1 - .1, o0 + .4))
+    z = z - held * (.012 * np.abs(step) + .010 * np.sin(t * 2.1))
+    mid = np.array([0, yc, 0])
+    Xc = np.c_[p.xy, z + zc] + f * reach
+    on = pf.ease(t, b1 - .40, b1 + .10)                          # from then on it has to fit the car
+    y_ = pf.track(t, [(b1 + .02, e * .52), (o0 + .30 * (o1 - o0), e * .46), (o0 + .72 * (o1 - o0), e * .05), (o1, 0.0)])
+    wig = pf.ease(t, o0 + .55 * (o1 - o0), o0 + .68 * (o1 - o0)) * (1 - pf.ease(t, o1 - .12, o1))      # it never goes on at the first try
+    Xe = C1[:3, 3] + mid + np.stack([wig * np.sin(t * 15) * .010, y_, 0 * t], 1)
+    Xe[:, 2] = z + zc + wig * np.sin(t * 11 + 1) * .012
+    done = pf.ease(t, o1 - .06, o1)
+    Xe[:, 2] = Xe[:, 2] * (1 - done) + (C1[2, 3] + zc) * done
+    X = Xc * (1 - on[:, None]) + Xe * on[:, None]
+    turn = np.angle(np.exp(1j * (p.yaw - into))) * (1 - on)
+    tip = -e * (.16 * held + .05 * pf.ease(t, o0, o0 + .3) * (1 - pf.ease(t, o1 - .3, o1)))      # (its far side hangs down)
+    roll = held * .030 * step
+    cs = lambda a: (np.cos(a), np.sin(a), np.zeros(len(t)), np.ones(len(t)))
+    c, s_, o, i = cs(tip)
+    Rx = np.stack([np.stack([i, o, o], -1), np.stack([o, c, -s_], -1), np.stack([o, s_, c], -1)], -2)
+    c, s_, o, i = cs(roll)
+    Ry = np.stack([np.stack([c, o, s_], -1), np.stack([o, i, o], -1), np.stack([-s_, o, c], -1)], -2)
+    fix = on * pf.ease(t, o0, o0 + .5)
+    R = pf.rz(turn) @ Rx @ Ry
+    R = np.einsum("kij,kjl->kil", R, np.broadcast_to(np.eye(3), R.shape))
+    sq = fix[:, None, None]
+    R = pf.nrm((R * (1 - sq) + C1[:3, :3] * sq).transpose(0, 2, 1)).transpose(0, 2, 1)
+    return types.SimpleNamespace(p=p, rig=rig, mid=X, X=X - np.einsum("kij,j->ki", R, np.array([0, yc, zc])), R=R, pk=pk, path=path, held=held)
+
+
+def front_crew(c):
+    """Who does it: two take the old one off and carry it away, for good; one on each side stays at the car: undoes the catches at the
+    back of it, helps the new one on and does them up; and the one who brings the new one (nose_man)."""
     import pitcrew as pc
-    got, mid, wide = lid[:3]
-    t, g, root = st.t, st.g, st.root
-    F = lambda x: 1 + (x - st.t0) * st.fps
-    out = st.half + .30
-    aside = (g * 2.75, mid[1] + 1.15)
-    by = (g * out, mid[1])
-    yaw = -g * math.pi / 2
-    path = [(st.T0 - 30, g * 2.9, mid[1] + .5), (t0 - 2.2, g * 2.9, mid[1] + .5), (t0 - .9, *by), (t0 + 1.0, *by), (t0 + 2.9, *aside), (t1 - 1.9, *aside), (t1 - .1, *by), (t1 + 1.9, *by), (t1 + 3.6, g * 3.0, mid[1] + .6), (t1 + 60, g * 3.0, mid[1] + .6)]
-    p, rig = st.man(path, [(st.T0 - 30, yaw), (t1 + 60, yaw)], held=[(t0 - .6, t1 + 1.6)], until=t1 + 2.2)
-    u = pf.ease(t, t0 + .2, t0 + 2.0) * (1 - pf.ease(t, t1, t1 + 1.3))
-    f, _l = st.body_axes(p)
-    Pq, Qq = st.PQ
-    lift = np.mean([w[2] - w[1][2] for w in st.W.values()]) + .062
-    A = np.tile(mid + [0, 0, lift], (len(t), 1))
-    H = np.c_[p.xy, np.full(len(t), 1.13)] + f * .36
-    X = A * (1 - u[:, None]) + H * u[:, None] + np.outer(np.sin(np.pi * u) * .10, [0, 0, 1.0])
-    th = g * 1.38 * pf.ease(u, .15, .95)
-    c, s_, o_ = np.cos(th), np.sin(th), np.zeros(len(t))
-    Rm = np.stack([np.stack([c, o_, s_], -1), np.stack([o_, o_ + 1, o_], -1), np.stack([-s_, o_, c], -1)], -2)
-    E = bpy.data.objects.new(f"lmu_lid_{st.key}", None)
-    E.empty_display_size = .1
-    st.coll.objects.link(E)
-    pc.key_thing(E, st.fr, X, Rm, st.J)
-    off, on = t0 + .2, t1 + 1.3
-    for o, q in got:
-        c_ = q.copy()
-        st.coll.objects.link(c_)
-        m = crash.in_car(q, root)
-        m = m.copy()
-        m[:3, 3] -= mid
-        c_.parent = E
-        c_.matrix_parent_inverse = Matrix.Identity(4)
-        c_.matrix_basis = Matrix(m.tolist())
-        pc.shown(c_, (F(off), F(on)), st.n)
-        pc.shown(q, (F(off), F(on)), st.n, inside=False)
-        crash.thick(c_, 4)
-    w = pf.ease(t, t0 - .5, t0) * (1 - pf.ease(t, on + .1, on + .6))
-    hands = [X + np.einsum("kij,j->ki", Rm, np.array([g * wide * .97, d, 0])) for d in (-.30, .30)]
-    z = (hands[0][:, 2])
-    down = np.interp(z, [.5, .72, .95], [.20, .06, .0]) * w
-    hands = [(h, hands[i] if g > 0 else hands[1 - i], w) for i, h in enumerate("LR")]      # (facing the car from its left, the left hand is the forward one)
-    p.crouch(down, (.12 + .30 * (1 - u)) * w + .5 * down, np.clip(w, 0, 1), hands=hands)
-    for hand_ in hands:
-        p.reach(*hand_)
-    p.look(A, .5 * w)
-    st.done(p, rig)
+    st, T, t, g, e, ye, yc, zc, hw, lat, zl, cut, q, inn = c.st, c.T, c.t, c.g, c.e, c.ye, c.yc, c.zc, c.hw, c.lat, c.zl, c.cut, c.q, c.inn
+    go, hold, latches, someone, along, zero, plug = c.go, c.hold, c.latches, c.someone, c.along, c.zero, c.plug
+    T0, (o0, o1), (u0, u1), out1 = st.T0, T["open"], T["up"], T["out"][1]
+    y = lambda v: ye + e * v
+    Cz, C1 = c.C0[2, 3], c.C1
+    # ---- the two with the old one
+    d0, d1 = T["down"]
+    for s in (g, -g):
+        mine = s == g
+        yaw_in = -s * math.pi / 2
+        latch, out_ = (s * (hw + .44), lat), s * (hw + .23)
+        o_ = o0 + (0 if mine else .16)
+        wait = (g * 2.05, y(.35)) if mine else (g * .75, y(1.45))
+        if inn:                                                  # (the car comes in between them)
+            wait = (s * 3.35, y(1.35))
+        path = [(T0 - 30, *wait), (o_ - (.75 if mine or inn else 1.25), *wait)] + ([] if mine or inn else [(o_ - .55, -g * .95, y(.70))])
+        path += [(o_ - .02, *latch), (o1 - .34, *latch), (u0 - .02, out_, yc)] + along(c.D0, s, u1, d1 + .02, -.07)
+        way = np.array(c.spot[:2]) - np.array(c.off[:2])
+        lead_ = s * np.sign(way[0]) > 0                          # he goes first, half backwards
+        turned = yaw_in + s * e * .20 + (.30 * s * e if not lead_ else -.15 * s * e)
+        face = [(T0 - 30, -g * math.pi / 2), (o_ - .3, yaw_in), (u1, yaw_in), (out1, turned), (d0, turned), (d1, yaw_in)]
+        segs = [(o_, o1 - .26, *latches(s, 0)), (o1 - .02, d1 - .04, *hold(s, c.X0, c.R0))]
+        one_ = []
+        if mine and plug is not None:                            # he pulls the lamps' plug, last
+            one_.append((-e, T["dark"][0] - .22, o1 - .02, plug - [0, 0, .01], [-g, 0, -.3], [-g, 0, -.1], .8))
+        eyes = [(o_ - .6, [0, lat, zl]), (o1, [0, lat, zl]), (out1, c.off + [0, yc, .6]), (c.am, c.bend * [1, 1, 0] + [0, yc, .7]), (d1, c.spot + [0, yc, .3])]
+        wide = np.maximum.reduce([.5 * go(o_, o1), .8 * go(u0, u0 + .3, .25), .9 * go(d0 + .1, d1, .3)])
+        heavy = pf.ease(t, u0 + .25, u1) * (1 - pf.ease(t, d0, d0 + .4))
+        far = np.sign(c.spot[0]) or 1.0
+        end_ = path[-1][1:]
+        gone = d1 + (.20 if lead_ else .10)
+        if not lead_ and not inn:                                # round it, on the car's side
+            path += [(gone + .55, end_[0] + g * .10, end_[1] - e * .85)]
+            gone += .55
+        elif inn:
+            path += [(gone + .75, end_[0], end_[1] - e * 1.1)]
+            gone += .75
+        someone(s, path + [(gone + 90, *path[-1][1:])], face, segs, [(u0 - .3, d1)], gone + .02, wide, zero, eyes, one_, go(T0 - 2.0, o_ - .6, .4), heavy)
+    if c.bearer is None:
+        return
+    # ---- the new one's man
+    b, (n0, n1), (s0, s1), (pt0, pt1) = c.bearer, T["on"], T["shut"], T["pat"]
+    rot = lambda v: np.einsum("kij,j->ki", b.R, np.array(v, float))
+    on_it = lambda v: b.X + rot(v)
+    P_ = c.side
+    fy = c.y0 if e < 0 else c.y1
+    h_ = [on_it([x, fy - e * .03, c.zlow + .235]) for x in (-.45, .45)]       # (in the openings beside the grille)
+    crown = P_[(np.abs(np.abs(P_[:, 0]) - .42) < .16) & (np.abs(P_[:, 1] - (fy - e * .34)) < .12)]
+    top = float(np.percentile(crown[:, 2], 96)) if len(crown) > 4 else zc + .2
+    tap = np.abs(np.sin((t - pt0) * 2 * math.pi * 1.35)) * .13
+    pats = tuple(C1[:3, 3] + np.stack([zero + x, zero + fy - e * .34, top + .004 + tap], 1) for x in (-.42, .42))
+    flip = -1.0 if e < 0 else 1.0                                # (facing the car from the front his left is its right)
+    order = lambda q_: q_ if flip < 0 else q_[::-1]
+    segs = [(b.pk + .02, n1 - .02, order(h_), rot([0, .25 * e, 1.0]), rot([0, -e, .15]), .5), (pt0 + .02, pt1, order(pats), [0, 0, -1.0], [0, -e, 0], .06)]
+    eyes = [(b.pk - .5, [b.path[0][1] - g * .9, b.path[0][2], .3]), (T["bring"][0], [0, yc, .8]), (T["bring"][1], [0, cut, .6]), (n1, [0, cut, .6]), (pt1, [0, yc, .7])]
+    knee = go(n0 + .55 * (n1 - n0), n1, .1)
+    wide = np.maximum.reduce([.9 * go(b.pk, b.pk + .55, .3), .55 * b.held, .6 * go(pt0, pt1)])
+    someone(-1.0, None, None, segs, None, None, wide, knee, eyes, (), go(T0 - 3, b.pk - .5, .4), b.held, (b.p, b.rig), .16)
+    # ---- one at each side of the car
+    lid, half = c.lid, st.half
+    for s in (g, -g):
+        mine = s == g
+        yaw_in = -s * math.pi / 2
+        latch, rear, end_ = (s * (hw + .45), lat), (s * (hw + .46), cut - e * .52), (s * (hw + .29), yc - e * .02)
+        back = (s * (hw + .74), cut - e * .40)
+        o_ = o0 + (.05 if mine else -.10)
+        zr = zl + .02
+        behind = lambda k: (tuple(np.tile([s * (hw - .02), cut - e * (.50 + d), zr + Cz], (len(t), 1)) + _busy(t, st.seed + 5 * int(s) + 3 * i + 17 * k, (.02, .10, .07)) for i, d in enumerate((-.13, .13))), [-s, 0, -.25], [-s * .3, .1 * e, -1.0], .5)
+        late = mine and plug is not None
+        with_lid = mine and lid is not None
+        new = hold(s, b.X, b.R)
+        first_ = T["plug"][1] + .05 if late else s0 + .22
+        segs = [(n0 + .10, n1 + .02, *new), (first_, s1 - .06, *latches(s, 1))]
+        one_ = [(-e, T["plug"][0] + .16, T["plug"][1] + .06, plug - [0, 0, .01], [-g, 0, -.3], [-g, 0, -.1], .8)] if late else []
+        face = [(T0 - 30, -g * math.pi / 2), (o_ - .3, yaw_in), (s1, yaw_in)]
+        wide = np.maximum.reduce([.5 * go(o_, u0), .6 * go(n0, n1), .5 * go(s0, s1)])
+        eyes = [(o_ - .5, [0, cut - e * .4, zl]), (u1, [0, cut, zl]), (T["bring"][0], c.off + [0, yc, .6]), (n0, [0, yc, .6]), (s1, [0, lat, zl])]
+        yb = lambda x: float(b.mid[int(np.clip(np.searchsorted(t, x), 0, len(t) - 1)), 1] - e * .02)
+        meet = [(n0 - .22, end_[0], yb(n0))] + [(x, end_[0], yb(x)) for x in np.arange(n0 + .02, n1, .12)] + [(n1 + .02, *end_), (T["plug"][0] + .10 if late else s0 + .15, *latch), (s1, *latch)]
+        if not with_lid:
+            wait = (g * 2.6, y(-.4)) if mine else (-g * .15, y(1.75))
+            if inn:
+                wait = (s * 3.45, y(2.05))
+            path = [(T0 - 30, *wait), (o_ - (.9 if mine else 1.3 if inn else 1.55), *wait)] + ([] if mine else [(o_ - .70, -g * (1.30 if not inn else 1.75), y(.85))])
+            path += [(o_, *rear), (u0 + .05, *rear), (u0 + .55, *back), (n0 - .75, *back)] + meet
+            segs = [(o_ + .04, u0 - .05, *behind(0))] + segs
+            if mine:
+                path += [(s1 + .5, g * 2.6, y(-.2))]
+            else:                                                # round the front, when the others are gone
+                path += [(s1 + .50, -g * 1.45, y(.75)), (s1 + .98, -g * .25, y(1.25)), (s1 + 1.68, g * 1.9, y(1.15))]
+            someone(s, path + [(path[-1][0] + 90, *path[-1][1:])], face, segs, [(n0 - .3, n1 + .05)], path[-1][0] + .02, wide, zero, eyes, one_, np.maximum(go(T0 - 2.5, o_ - .9, .4), 1.25 * go(u1, n0 - .2, .4)))
+            continue
+        # the bonnet first: off, down behind him, and at the end back on
+        got, m_, wd = lid[:3]
+        l0, l1 = T["lid"]
+        by, aside = (g * (half + .17), m_[1]), (g * 2.05, m_[1] - e * .72)
+        put = l0 + 1.95                                          # it's on the ground
+        take = s1 + .92
+        w_ = (g * 2.35, m_[1] - e * .25) if not inn else (g * 3.45, y(2.05))
+        path = [(T0 - 30, *w_), (l0 - (1.0 if not inn else 1.3), *w_), (l0 - .12, *by), (l0 + .62, *by), (l0 + 1.42, *aside), (put + .12, *aside), (put + .85, g * (hw + .60), cut - e * .42), (n0 - .75, g * (hw + .60), cut - e * .42)] + meet + [(s1 + .75, *aside), (take + .20, *aside), (l1 - .30, *by), (l1 + .85, *by), (l1 + 1.35, g * 2.6, m_[1])]
+        yw = -g * math.pi / 2
+        away_ = yw + math.remainder((math.pi if e < 0 else 0.0) - yw, 2 * math.pi)        # looking along the car
+        face = [(T0 - 30, yw), (l0 + .70, yw), (l0 + 1.35, away_), (put + .1, away_), (n0 - .5, yw), (s1 + .05, yw), (s1 + .65, away_), (take + .25, away_), (l1 - .35, yw), (l1 + 1, yw)]
+        made = st.man(path, face, held=[(l0 - .1, put), (n0 - .3, n1 + .05), (take, l1 + .9)], until=l1 + 1.35)
+        p = made[0]
+        f, _l = st.body_axes(p)
+        lift = Cz
+        A = np.tile(m_ + [0, 0, lift], (len(t), 1))
+        up_ = np.maximum(pf.ease(t, l0, l0 + .62) * (1 - pf.ease(t, l1 - .05, l1 + .42)), 0)
+        down_ = pf.ease(t, l0 + 1.30, put) * (1 - pf.ease(t, take + .10, take + .62))
+        H = np.c_[p.xy, np.full(len(t), 1.06)] + f * .37
+        i_ = int(np.clip(np.searchsorted(t, put), 0, len(t) - 1))
+        G = (np.r_[p.xy[i_], 0.0] + f[i_] * .70) * [1, 1, 0] + [0, 0, .055]
+        X = A * (1 - up_[:, None]) + H * up_[:, None] + np.outer(np.sin(np.pi * up_) * .08, [0, 0, 1.0])
+        X = X * (1 - down_[:, None]) + G * down_[:, None]
+        th = g * 1.30 * pf.ease(up_, .15, .95) * (1 - pf.ease(down_, .25, 1.0))
+        cc, ss, oo = np.cos(th), np.sin(th), zero
+        Rm = np.stack([np.stack([cc, oo, ss], -1), np.stack([oo, oo + 1, oo], -1), np.stack([-ss, oo, cc], -1)], -2)
+        yw_ = p.yaw * (1 - down_) + p.yaw[i_] * down_
+        Rm = pf.rz((yw_ - yw) * np.clip(up_ * 1.5, 0, 1)) @ Rm
+        E = bpy.data.objects.new(f"lmu_lid_{st.key}", None)
+        E.empty_display_size = .1
+        st.coll.objects.link(E)
+        pc.key_thing(E, st.fr, X, Rm, st.J)
+        F, off_, on_ = c.F, l0, l1 + .42
+        for _o, q_ in got:
+            c_ = q_.copy()
+            st.coll.objects.link(c_)
+            m = crash.in_car(q_, st.root).copy()
+            m[:3, 3] -= m_
+            c_.parent, c_.matrix_parent_inverse, c_.matrix_basis = E, Matrix.Identity(4), Matrix(m.tolist())
+            pc.shown(c_, (F(off_), F(on_)), st.n)
+            pc.shown(q_, (F(off_), F(on_)), st.n, inside=False)
+            crash.thick(c_, 4)
+        at = lambda v: X + np.einsum("kij,j->ki", Rm, np.array(v, float))
+        two = tuple(at([g * (wd - .01), e * -d, -.01]) for d in (-.29, .29))
+        pa, po = (np.einsum("kij,j->ki", Rm, np.array(v)) for v in ([-g * .25, 0, 1.0], [-g, 0, .1]))
+        two = tuple(sorted(two, key=lambda k_: k_[0, 1]))                          # (the hand further forward first)
+        tp = np.abs(np.sin((t - l1) * 2 * math.pi * 1.3)) * .10
+        press = tuple(np.stack([zero + g * wd * .78, zero + m_[1] + d, zero + lid[3](m_[1] + d) + Cz + .01 + tap * 0 + tp], 1) for d in (-.22, .22))
+        segs = [(l0 - .10, put, *(two, pa, po, .6))] + segs + [(take + .02, l1 + .36, *(two, pa, po, .6)), (l1 + .50, l1 + .92, press, [0, 0, -1.0], [-g, 0, 0], .06)]
+        eyes = [(l0 - .5, A[0]), (l0 + .6, A[0]), (put, G), (T["bring"][0], c.off + [0, yc, .6]), (n0, [0, yc, .6]), (s1, [0, lat, zl]), (take, G), (l1, A[0])]
+        someone(s, None, None, segs, None, None, wide, np.maximum(go(put - .30, put + .05, .1), go(take - .05, take + .25, .1)), eyes, one_, np.maximum(go(T0 - 2.5, l0 - 1.0, .4), 1.25 * go(put + .75, n0 - .2, .4)), None, made, .20)
 
 
 def beneath(st, kind, proto, cut, deep, R, X, lid=None):
@@ -520,6 +670,48 @@ def fresh(o, name):
     return q
 
 
+def unplugged(o):
+    """a piece that's off the car: its lamps are out"""
+    for q in o.material_slots:
+        m = q.material
+        if m is None or m.node_tree is None or m.name.endswith("_out"):
+            continue
+        L = [n.inputs[k] for n in m.node_tree.nodes for k in ("Strength", "Emission Strength") if n.type in ("EMISSION", "BSDF_PRINCIPLED") and k in n.inputs]
+        ad = m.node_tree.animation_data
+        if not any(i.is_linked or i.default_value > 0 for i in L) or not L:
+            continue
+        x = bpy.data.materials.get(m.name + "_out")
+        if x is None:
+            x = m.copy()
+            x.name = m.name + "_out"
+            if ad:
+                x.node_tree.animation_data_clear()
+            for n in x.node_tree.nodes:
+                for k in ("Strength", "Emission Strength"):
+                    if n.type in ("EMISSION", "BSDF_PRINCIPLED") and k in n.inputs:
+                        for l in list(n.inputs[k].links):
+                            x.node_tree.links.remove(l)
+                        n.inputs[k].default_value = 0.0
+        q.link = "OBJECT"
+        q.material = x
+
+
+def lit(slot):
+    """a lamp that has a plug"""
+    m = slot.material
+    if m is None or m.node_tree is None:
+        return False
+    return any(n.inputs[k].is_linked or n.inputs[k].default_value > 0 for n in m.node_tree.nodes for k in ("Strength", "Emission Strength")
+               if n.type in ("EMISSION", "BSDF_PRINCIPLED") and k in n.inputs and not (n.type == "BSDF_PRINCIPLED" and not n.inputs["Emission Color"].is_linked and sum(n.inputs["Emission Color"].default_value[:3]) == 0))
+
+
+def plug_mesh():
+    """the plug of the lamps: the cable comes in at -x"""
+    import pitcrew as pc
+    k, o, s = pc._mat("lmu_gun_black", (.02, .02, .022), .45), pc._mat("lmu_plug_lock", (.75, .16, .01), .45), pc._mat("lmu_gun_steel", (.55, .55, .57), .28, 1.0)
+    return pc._tubes("lmu_plug", [((-.045, 0, 0), (-.022, 0, 0), .0075, .011, k), ((-.022, 0, 0), (.016, 0, 0), .0165, .0165, k), ((-.004, 0, 0), (.006, 0, 0), .0195, .0195, o), ((.016, 0, 0), (.030, 0, 0), .0125, .0125, s)], 10)
+
+
 def tool_mesh():
     """a cordless driver: along +x, hand at the origin"""
     import pitcrew as pc
@@ -534,6 +726,19 @@ def _wander(t, seed, size, slow=1.0):
     return np.stack([sum(np.sin(t * slow * f + p) * a for f, p, a in zip(r.uniform(.5, 3.4, 4), r.uniform(0, 6.3, 4), (.45, .30, .20, .12))) for _ in range(3)], 1) * size
 
 
+def _busy(t, seed, size, pace=1.0):
+    """hands that work fast: quickly to a place, something done there, on to the next"""
+    r = np.random.default_rng(seed)
+    T, V, x, v = [], [], t[0] - r.uniform(0, 1), np.zeros(3)
+    while x < t[-1] + 1:
+        stay, go = r.uniform(.22, .80) / pace, r.uniform(.13, .22)
+        T += [x, x + stay]
+        V += [v, v + r.normal(0, .004, 3)]
+        x += stay + go
+        v = r.uniform(-1, 1, 3) * size
+    return np.stack([np.interp(t, T, np.array(V)[:, k]) for k in range(3)], 1) + _wander(t, seed + 1, .006, 5.0)
+
+
 # ------------------------------------------------------------------ the change
 def kinds_for(want, proto):
     """what is changed: on a prototype the wing sits on the tail"""
@@ -541,6 +746,37 @@ def kinds_for(want, proto):
     if "wing" in k and proto:
         k = (k - {"wing"}) | {"tail"}
     return [x for x in ("tail", "nose", "wing") if x in k and not (x == "wing" and "tail" in k and proto)]
+
+
+def front_times(a, proto, lid, seed=0):
+    """When what happens to a nose, the first catch being undone at `a`: two undo it, lift it off and are gone with it for good, one
+    at each side stays at the car, and one man brings the new one round and pushes it on (a prototype's: two)."""
+    q = 1.0 + .05 * math.sin(seed * 2.3)
+    T, x = {}, a
+    for k, d in (("open", 1.20 if proto else 1.45), ("up", .46), ("out", .62)):
+        T[k] = (x, x + d * q)
+        x = T[k][1]
+    T["lay"] = (x, x)
+    x += (.35 if proto else .62) * q
+    for k, d in (("bring", 1.40 if proto else 1.85), ("on", .95 if proto else 1.05)):
+        T[k] = (x, x + d * q)
+        x = T[k][1]
+    T["plug"] = (x + .08, x + .92 * q)
+    T["shut"] = (x, x + 1.75 * q)
+    T["pat"] = (x + 1.75 * q, x + 2.45 * q) if proto else (x + .10, x + .85 * q)
+    T["end"] = T["shut"][1] + (3.3 if lid else .75) * q
+    T["dark"] = (T["open"][1] - .32 * q, T["plug"][1] - .05)
+    T["q"] = q
+    return T
+
+
+def glide(t, keys, soft=.40):
+    """places on the way of something heavy: it gets going slowly, swings through the corners and takes a while to stop"""
+    T, V = np.array([k[0] for k in keys], float), np.array([k[1] for k in keys], float)
+    dt = float(np.median(np.diff(t)))
+    k = np.hanning(max(3, int(soft / dt)) + 2)[1:-1]
+    a = len(k) // 2
+    return np.stack([np.convolve(np.pad(np.interp(t, T, V[:, j]), (a, len(k) - 1 - a), "edge"), k / k.sum(), "valid") for j in range(V.shape[1])], 1)
 
 
 def change(st, kind, proto, a, b, lead, both):
@@ -553,31 +789,49 @@ def change(st, kind, proto, a, b, lead, both):
     fr = lambda x: int(np.clip((x - st.t0) * st.fps, 0, st.n - 1))
     F = lambda x: 1 + (x - st.t0) * st.fps
     near = lambda x: int(np.clip(np.searchsorted(t, x), 0, len(t) - 1))
-    # ---- when what happens
+    # ---- when what happens (as a WEC crew does it: the old one is off and on the ground in two seconds, two others stand there with the new one)
     a = a + lead
-    first = 2.6 if kind == "nose" and not proto and b - a > 25 else 0.0        # the bonnet comes off before the nose
-    a = a + first
-    b = b - first * .5
-    base = dict(open=1.9, up=1.0, out=1.3, away=5.6, down=1.1, back=3.4, pick=1.1, bring=2.8, on=1.7, shut=2.1, pat=1.2)
+    inn = getattr(st, "inside", None)                            # it stands in the garage (push.py)
+    first = 1.0 if kind == "nose" and not proto and b - a > 13.5 else 0.0        # the bonnet comes off too
+    a = max(a, st.T0 + (.95 if front else 2.0))                  # (nobody runs in front of it before it stands)
+    base = dict(open=1.7, up=.45, out=.75, lay=.80, bring=1.45, on=.95, plug=.95, shut=2.2, pat=1.0)
     if kind == "wing" and st.wing_gone:
-        for k in ("open", "up", "out", "away", "down", "back"):
+        for k in ("open", "up", "out", "lay"):
             base[k] = 0.0
-        base["pick"] = 1.3
-    total = sum(base.values())
-    room = b - a - .9
-    q = float(np.clip(room / total, .62, 1.12))
+    if inn and not front:                                        # (stood up against the wall)
+        base["lay"], base["bring"] = 1.7, 2.0
+    takes = base["open"] > 0
+    total = sum(base[k] for k in ("open", "up", "out", "bring", "on", "shut", "pat")) + (.25 if takes else 1.9)
+    room = b - a - .4
+    q = float(np.clip(room / total, .72, 1.02))                  # they hurry, always; what's left of the time goes into more work
     extra = max(0.0, room - total * q)
-    work = extra - 3.0 if extra > 7.0 and base["open"] else 0.0
+    work = extra - 1.0 if extra > 4.0 and takes else 0.0
     if not work:
-        q = float(np.clip(room / total, .62, 1.35))
-    T, x = {}, a + .9
-    for k, v in base.items():
-        if k == "back" and work:
-            T["work"] = (x + 3.3 * q, x + 3.3 * q + work)
-            x = T["work"][1]
-        T[k] = (x, x + v * q)
+        for k, share in (("open", .45), ("shut", .55)):
+            base[k] += min(extra * share, 1.8) / q if base[k] else 0.0
+    T, x = {}, a + .4
+    for k in ("open", "up", "out"):
+        T[k] = (x, x + base[k] * q)
+        x = T[k][1]
+    T["lay"] = (x, x + base["lay"] * q)
+    if work:
+        T["work"] = (T["lay"][1] + .9, T["lay"][1] + .9 + work)
+        x = T["work"][1] - 1.0
+    x += .25 * q if takes else 1.9 * q
+    for k in ("bring", "on"):
+        T[k] = (x, x + base[k] * q)
+        x = T[k][1]
+    T["plug"] = (x + .08, x + .08 + base["plug"] * q)
+    for k in ("shut", "pat"):
+        T[k] = (x, x + base[k] * q)
         x = T[k][1]
     end = x
+    T["pick"] = (T["bring"][0] - 1.5, T["bring"][0] - .75) if work or not takes else (T["open"][0] - .6, T["open"][0] + .2)
+    T["dark"] = (T["open"][1] - .32 * q if takes else -1e9, T["plug"][1] - .05)      # the lamps: from when the plug's pulled until it's in again
+    if front:                                                    # that's a matter of seconds, whatever time there is
+        T = front_times(a, proto, bool(first), st.seed)
+        q, end, work, takes = T["q"], T["end"], 0.0, True
+        T["pick"] = (T["bring"][0] - 1.5, T["bring"][0] - .75)
     # ---- the pieces
     R = np.mean([w[2] for w in st.W.values()])
     wing = [o for o in st.objs if o.type == "MESH" and _is_wing(o, root)]
@@ -600,7 +854,7 @@ def change(st, kind, proto, a, b, lead, both):
             lid = bonnet(root, st.objs, ye + .30, st.hubs["F"][2] + .22)
         got = shell(root, st.objs, cut, front, wing, fr(T["open"][0]), deep, level, block)
         if lid is not None:
-            hold_bonnet(st, lid, a - first + .7, end - .4)
+            T["lid"] = (T["open"][0] + .20, T["shut"][1] + 2.05 * q)
         if sum(len(pc_.data.polygons) for _o, pc_ in got) < 60:
             print(f"repair: car {st.key} has no {kind} that comes off", flush=True)
             return
@@ -609,7 +863,7 @@ def change(st, kind, proto, a, b, lead, both):
             k_ = kit.make(f"lmu_under_{st.key}_{kind}", st.coll, np.eye(4))
             k_.parent = root
             k_.matrix_parent_inverse, k_.matrix_basis = Matrix.Identity(4), Matrix.Identity(4)
-            pc.shown(k_, (F(T["up"][0]), F(T["on"][1])) if lid is None else (F(a - first + .85), F(end + .9)), st.n)
+            pc.shown(k_, (F(T["up"][0]), F(T["on"][1])) if lid is None else (F(T["lid"][0]), F(T["lid"][1] + .55)), st.n)
     here = [pc_ for _o, pc_ in got]
     P = [solid(o, crash.in_car(o, root)) for o in here + (wing if with_wing else [])]
     P = np.concatenate(P)
@@ -640,27 +894,63 @@ def change(st, kind, proto, a, b, lead, both):
             m[:3, 3] = Pq[i]
             return np.linalg.inv(st.J) @ m
         m = np.eye(4)
-        m[2, 3] = np.mean([w[2] - w[1][2] for w in st.W.values()]) + .062
+        m[2, 3] = np.mean([w[2] - w[1][2] for w in st.W.values()]) + st.lift
         return m
     C0, C1 = stands(T["up"][0]), stands(T["on"][1])
     Cz = C0[2, 3]
     rest = .012 - (zlow + Cz)                                    # lying on the ground
-    carry = float(np.clip(.98 - (zc + Cz), .16, .60))
-    off = np.array([0, e * 1.35, carry])                         # just off the car
-    lie = np.array([g * 3.55, ye + e * .80 - yc, rest])          # where the new one lies ready
-    if st.den is not None:
-        s_, I, _y = st.den
-        door, spot = (I @ np.array([s_ * .98, v, 0, 1.0]) for v in (-.8, 2.45 if not (both and kind == "tail") else 4.9))
-        door, spot = np.array([door[0], door[1] - yc, carry]), np.array([spot[0], spot[1] - yc, rest])
-    else:
-        door, spot = np.array([g * 3.0, e * .4 + ye * .55 - yc, carry]), np.array([g * 3.9, ye * .45 - yc, rest])
-    a0, a1 = T["away"]
-    leg = np.array([np.linalg.norm((door - off)[:2]), np.linalg.norm((spot - door)[:2])])
-    am = a0 + (a1 - a0) * leg[0] / leg.sum()
-    old = [(T["up"][0], np.zeros(3)), (T["up"][1], np.array([0, e * .10, .27])), (T["out"][1], off), (am, door), (a1, spot * [1, 1, 0] + [0, 0, carry]), (T["down"][1], spot)]
+    carry = float(np.clip((.80 if front else .87) - (zc + Cz), .16, .52))            # low, with straight arms
+    L_ = float(y1 - y0)
+    off = np.array([0, e * float(np.clip(L_ + .15, 1.0, 1.8)), carry])      # just off the car
+    down_ = off + [0, e * (L_ + .45), rest - carry]              # where the old one is laid
+    lie = np.array([g * (2 * hw + 1.45), off[1] + e * .30, rest])          # where the new one is
+    spot = np.array([g * 3.45, down_[1] + e * .40, rest])        # beside the car, against the garage: straight across, in front of the wheels that lie there
+    door = np.array([g * 1.75, down_[1] + e * .30, carry])
+    stood = 0.0
+    if inn and front:                                            # out on the apron, clear of the way it has to come out again
+        lie = np.array([g * 2.85, off[1] + e * (.5 * L_ + .35), rest])
+        door, spot = np.array([-g * 1.7, down_[1] + e * .25, carry]), np.array([-g * 3.45, down_[1] - e * .9, rest])
+    elif inn:                                                    # on their edges at the back wall, side by side
+        stood = 1.42
+        off = np.array([0, e * float(np.clip(L_ + .12, .9, 2.1)), carry])
+        z_ = (yc - (cut if kind != "wing" else y0)) * math.sin(stood) + .03 - (zc + Cz)
+        ys = inn["wall"] - .36 - yc
+        down_, lie = np.array([inn["mid"] - g * 1.10, ys, z_]), np.array([inn["mid"] + g * 1.10, ys, z_])
+        door, spot = down_, down_
+    leg = np.array([np.linalg.norm((door - down_)[:2]), np.linalg.norm((spot - door)[:2])])
+    c0 = (T["work"][1] + .80 if work else max(T["lay"][1] + .3, T["bring"][1])) if takes else 0          # when the old one goes into the garage: at once
+    T["clear"] = (c0, c0 + .75)
+    am = c0 + .75 + leg[0] / 2.3
+    T["away"] = (c0 + .75, am + leg[1] / 1.9)
+    T["down"] = (T["away"][1], T["away"][1] + .9)
+    if stood:                                                    # (it stays there)
+        c0 = max(end + 1.0, T["lay"][1] + 1.0)
+        T["clear"], T["away"], T["down"], am = (c0, c0 + .1), (c0 + .1, c0 + .3), (c0 + .3, c0 + .4), c0 + .2
+    if front:                                                    # the old one: off, round the corner and down by the wall, in one go
+        off = np.array([0, e * (L_ + .22), carry])
+        far = -g if inn else g
+        y_ = (ye + e * (.95 + .5 * L_) - yc)
+        spot = np.array([far * 3.55, y_ + e * .30, rest]) if not inn else np.array([far * 4.9, y_ + e * 2.2, rest])        # (there clear of the car's way back and its wheels)
+        bend = np.array([far * 1.25, y_ + e * .12, carry])
+        o1 = T["out"][1]
+        way_ = float(np.linalg.norm((bend - off)[:2]) + np.linalg.norm((spot - bend)[:2]))
+        T["away"] = (o1, o1 + way_ / 2.25)
+        T["down"] = (T["away"][1], T["away"][1] + .85)
+        T["clear"], c0, door, am = (o1, o1), o1, bend, o1 + float(np.linalg.norm((bend - off)[:2])) / 2.25
+        lie = np.array([g * (2 * hw + 1.45), off[1] + e * .10, rest]) if not inn else lie
+    high = lambda q_: np.asarray(q_, float) * [1, 1, 0] + [0, 0, carry] if not stood else np.asarray(q_, float) + [0, -e * .25, .04]
+    old = [(T["up"][0], np.zeros(3)), (T["up"][1], np.array([0, e * .10, .27])), (T["out"][1], off), (T["lay"][0] + .55 * (T["lay"][1] - T["lay"][0]), off + (down_ - off) * ([1, .80, .35] if not stood else [.62, .15, .85])), (T["lay"][1], down_),
+           (c0, down_), (T["clear"][1], high(down_)), (am, door), (T["away"][1], high(spot)), (T["down"][1], spot)]
     p0, p1 = T["pick"]
-    new = [(p0, lie), (p1, lie * [1, 1, 0] + [0, 0, carry]), (T["bring"][1], off), (T["on"][0] + (T["on"][1] - T["on"][0]) * .55, np.array([0, e * .10, .27])), (T["on"][1], np.zeros(3))]
+    new = [(p0, lie), (p1, high(lie)), (T["bring"][0], high(lie)), (T["bring"][1], off), (T["on"][0] + (T["on"][1] - T["on"][0]) * .50, np.array([0, e * .10, .22])), (T["on"][1], np.zeros(3))]
     D0, D1 = pf.track(t, old), pf.track(t, new)
+    if front:                                                    # (it's heavy: it comes up slowly, and gets going slowly)
+        u0, u1, o1 = *T["up"], T["out"][1]
+        lay_ = T["down"]
+        D0 = glide(t, [(u0 + .20, np.zeros(3)), (u1 + .05, np.array([0, e * .05, .17])), (o1, off), (am, bend), (T["away"][1] + .05, spot * [1, 1, 0] + [0, 0, carry - .04]), (lay_[1] - .16, spot)])
+    u0, u1 = T["on"]                                             # it never goes on at the first try: they shake it into place
+    D1 = D1 + np.outer(pf.ease(t, u0 + (u1 - u0) * .5, u0 + (u1 - u0) * .65) * (1 - pf.ease(t, u1 - .12, u1)), [1, 0, 0]) * (np.sin(t * 15) * .010)[:, None] + \
+        np.outer(pf.ease(t, u0 + (u1 - u0) * .5, u0 + (u1 - u0) * .65) * (1 - pf.ease(t, u1 - .12, u1)) * np.sin(t * 11 + 1) * .014, [0, 0, 1.0])
 
     def pose(C, D, ks):
         """its place and turn: a bit nose-up or -down while it comes off, a bit of swing while it's carried"""
@@ -679,8 +969,12 @@ def change(st, kind, proto, a, b, lead, both):
         mid = np.array([0, yc, zc])
         X = C[:3, 3] + D + mid - np.einsum("kij,j->ki", Rm, mid)
         return X, C[:3, :3] @ Rm
-    X0, R0 = pose(C0, D0, [(T["up"][0], T["up"][1], T["out"][0], T["out"][1], e * .07)])
-    X1, R1 = pose(C1, D1, [(T["bring"][1], T["on"][0] + .3 * q, T["on"][0] + .8 * q, T["on"][1], e * .07)])
+    X0, R0 = pose(C0, D0, [(T["up"][0], T["up"][1], T["out"][0], T["out"][1], e * .07)] + ([(T["lay"][0] + .1, T["lay"][1] - .1, 1e8, 1e8 + 1, stood)] if stood else []))
+    X1, R1 = pose(C1, D1, [(T["bring"][1], T["on"][0] + .3 * q, T["on"][0] + .8 * q, T["on"][1], e * .07)] + ([(-1e8, -1e8 + 1, T["bring"][0] + .1, T["bring"][1] - .25, stood)] if stood else []))
+    bearer = None
+    if front and not proto:                                      # one man brings it: it goes with him until it's on the car
+        bearer = nose_man(st, T, C1, e, ye, yc, zc, zlow, y0, L_, bool(inn))
+        X1, R1 = bearer.X, bearer.R
     tag = f"{st.key}_{kind}"
 
     def loose(parts, X, Rm, name, a_, b_, new_):
@@ -699,6 +993,8 @@ def change(st, kind, proto, a, b, lead, both):
             c.delta_location, c.delta_rotation_quaternion = (0, 0, 0), (1, 0, 0, 0)
             c.matrix_basis = Matrix(m.tolist())
             c.hide_render = c.hide_viewport = False
+            crash.thick(c, 4)
+            unplugged(c)
             pc.shown(c, (F(a_), F(b_)), st.n)
     wings = wing if with_wing else []
     gone = with_wing and st.wing_gone
@@ -707,8 +1003,18 @@ def change(st, kind, proto, a, b, lead, both):
     loose(here + wings, X1, R1, "new", -1e9, T["on"][1], True)
     for o in here:                                               # on the car: the old one until it's lifted off, then the new one
         n_ = fresh(o, o.name + "_new")
-        pc.shown(n_, (F(T["on"][1]), 1e9), st.n)
-        pc.shown(o, (-1e9, F(T["up"][0])), st.n)
+        on_, off_ = T["on"][1], T["up"][0]
+        if any(map(lit, o.material_slots)) and takes:            # (dark while the plug's out)
+            for d_, a_, b_ in ((fresh(o, o.name + "_dark"), on_, T["dark"][1]), (o.copy(), T["dark"][0], off_)):
+                if not d_.users_collection:
+                    d_.animation_data_clear()
+                    o.users_collection[0].objects.link(d_)
+                d_.hide_render = d_.hide_viewport = False
+                unplugged(d_)
+                pc.shown(d_, (F(a_), F(b_)), st.n)
+            on_, off_ = T["dark"][1], T["dark"][0]
+        pc.shown(n_, (F(on_), 1e9), st.n)
+        pc.shown(o, (-1e9, F(off_)), st.n)
     for o in wings:
         if gone:
             o.hide_render = o.hide_viewport = False
@@ -718,102 +1024,199 @@ def change(st, kind, proto, a, b, lead, both):
         else:
             pc.shown(o, (F(T["up"][0]), F(T["on"][1])), st.n, inside=False)
 
-    # ---- the two who do it
-    ctr = lambda D, i: np.array([0, yc]) + D[i][:2]
+    for o in st.objs:                                            # no lamps without the piece they're in
+        if base["open"] and here and (o.type == "LIGHT" or o.type == "MESH" and re.search(r"glo|flare|beam", o.name, re.I)):
+            y = crash.in_car(o, root)[1, 3]
+            if (y < cut + .25) if front else (y > cut - .25):
+                pc.shown(o, (F(T["dark"][0]), F(T["dark"][1])), st.n, inside=False)
+
+    # ---- the ones who do it
     lat = cut + e * (.16 if kind != "wing" else 0)
     zl = float(np.clip(low(lat) + .22, .45, .85)) if kind != "wing" else zc + .10
-    for s in (g, -g):                                            # the garage's side, the other side
-        out_ = s * (hw + .33)
-        mine = s == g
-        at_new = lambda: np.array([lie[0] + out_, lie[1] + yc])
-        wait = (g * 2.05, ye + e * (.25 if mine else 1.05))
-        latch = (s * (hw + .45), lat)
-        grip = (out_, yc)
-        path = [(st.T0 - 30, *wait), (a - (.5 if mine else 2.4), *wait)]
-        if not mine:
-            path += [(a - 1.5, g * .9, ye + e * .85), (a - .5, -g * 1.1, ye + e * .75)]
+    zero = np.zeros(len(t))
+    rot = lambda Rm, v: np.einsum("kij,j->ki", Rm, np.array(v, float))
+    in_job = lambda v: C0[:3, :3] @ np.array(v, float) + C0[:3, 3]
+    go = lambda a_, b_, f_=.35: pf.ease(t, a_ - f_, a_) * (1 - pf.ease(t, b_, b_ + f_))
+    # the lamps' cable: out of the car beside the gap, its plug goes into the piece
+    plug = None
+    if here and takes:
+        root_ = in_job([g * (hw - .20), cut - e * .12, zl - .05])
+        sock = in_job([g * (hw - .07), cut + e * .07, zl + .03])
+        limp = root_ + [g * .13, e * .10, -.20]
+        u0, u1 = T["dark"][0], T["dark"][1]
+        o0 = T["open"][1]
+        swing = np.exp(-np.clip(t - o0 - .2, 0, 60) * 1.4)[:, None] * np.stack([zero, np.sin((t - o0) * 9.0) * .035, zero], 1) * (t > o0)[:, None]
+        far = root_ + [g * .30, e * .12, .02]
+        plug = pf.track(t, [(u0 - .10, sock), (u0 + .10, sock + [g * .10, 0, .02]), (o0 - .02, far), (o0 + .22, limp), (T["plug"][0] + .18, limp), (T["plug"][0] + .18 + .30 * q, far), (u1 - .22 * q, sock + [g * .07, 0, .01]), (u1, sock)]) + swing
+        E = pc._obj(f"lmu_plug_{tag}", plug_mesh(), st.coll)
+        d = pf.nrm(pf.track(t, [(u0 + .05, [-g, 0, -.05]), (o0, [-g * .8, e * .4, -.4]), (o0 + .25, [g * .25, e * .15, -1.0]), (T["plug"][0] + .2, [g * .25, e * .15, -1.0]), (T["plug"][0] + .2 + .35 * q, [-g, 0, -.05])]) + 1e-6)
+        y_ = pf.nrm(np.cross(st.at([.05, .1, 1.0]), d))
+        pc.key_thing(E, st.fr, plug, np.stack([d, y_, np.cross(d, y_)], -1), st.J)
+        W0 = bpy.data.objects.new(f"lmu_wire_{tag}", None)
+        st.coll.objects.link(W0)
+        W0.empty_display_size = .02
+        W0.location = st.J[:3, :3] @ root_ + st.J[:3, 3]
+        n0 = set(st.coll.objects)
+        st.hang(E, (-.045, 0, 0), W0, .07, .0055, f"lmu_wire_{tag}_c", (.012, .012, .013))
+        for o in [E] + [o for o in st.coll.objects if o not in n0 and o.type == "MESH"]:
+            pc.shown(o, (F(u0 - .15), F(u1 + .25)), st.n)
+
+    # (places of both hands, where the palms look, where the fingers go, how far they close)
+    # (facing the car from its left the left hand is the forward one)
+    def hold(s, X, Rm):
+        return (tuple(rot(Rm, [s * (hw - .03), y, z - .01]) + X for y, z in ((ga, za), (gb, zb))), rot(Rm, [-s * .25, 0, 1.0]), rot(Rm, [-s, 0, .10]), .55)
+
+    def latches(s, i_):
+        return (tuple(np.tile([s * (hw - .03), lat + d, zl + Cz], (len(t), 1)) + _busy(t, st.seed + int(s) + 3 * i + 11 * i_, (.02, .11, .08)) for i, d in enumerate((-.14, .14))), [-s, 0, -.25], [-s * .3, .1 * e, -1.0], .50)
+
+    def someone(s, path, face, segs, held, until, wide, knee, eyes, one_=(), ready=None, heavy=None, made=None, near=.26):
+        """segs: [(from, to, places of the hands, palm, fingers, grip)], one_: the same for one hand: [(which, from, to, place, ..)].
+        heavy: when he carries what weighs a lot (0..1). made: him, if he's there already"""
+        p, rig = made or st.man(path, face, held=held, until=until)
+        hands = []
+        for i, h in enumerate("LR"):
+            L = [(u0, u1, (ab if -s > 0 else ab[::-1])[i], pa, po, gr) for u0, u1, ab, pa, po, gr in segs]
+            mine_ = [k[1:] for k in one_ if (k[0] > 0) == ((i == 0) == (-s > 0))]        # (> 0: the hand further back on the car)
+            for k in mine_:                                      # that hand does something else meanwhile
+                L = [q_ for l in L for q_ in ((l[0], min(l[1], k[0] - .20), *l[2:]), (max(l[0], k[1] + .20), l[1], *l[2:])) if q_[1] - q_[0] > .15] if any(l[0] < k[1] and l[1] > k[0] for l in L) else L
+            hands.append(dict(s=h, **pc.follow(t, sorted(L + mine_, key=lambda k: k[0]), .24)))
+        w = np.maximum(hands[0]["w"], hands[1]["w"])
+        z = (hands[0]["X"][:, 2] * hands[0]["w"] + hands[1]["X"][:, 2] * hands[1]["w"]) / np.maximum(hands[0]["w"] + hands[1]["w"], 1e-3)
+        z = np.where(w > .02, z, 1.0)
+        k_ = np.hanning(13)[1:-1]
+        soft = lambda v: np.convolve(np.pad(v, 5, "edge"), k_ / k_.sum(), "valid")
+        deep_ = soft(np.interp(z, [.16, .34, .56, .72, .90, 1.0], [.56, .47, .30, .08, .02, 0.0]) * w)
+        wide = np.broadcast_to(np.asarray(wide, float), len(t))
+        kneels = soft(np.broadcast_to(np.asarray(knee, float), len(t)) > .5)
+        deep_ = np.maximum(deep_, .43 * kneels * np.clip(w * 2, 0, 1))
+        wide = wide * (1 - kneels)
+        rd = zero if ready is None else ready * (1 - w)           # knees bent, on his toes: he can hardly wait
+        # (with the feet far apart he bends from the hips rather than going down)
+        hv = zero if heavy is None else heavy                    # (he leans back against the weight, on soft knees)
+        p.work(deep_ * (1 - .30 * wide) + .075 * rd + .055 * hv, .10 + 1.0 * deep_ + .42 * wide * w + .22 * rd - .20 * hv, np.clip(w + rd, 0, 1), hands, knee=knee, wide=np.maximum(wide, .45 * rd), near=near)
+        p.look(pf.track(t, eyes), .60 * np.maximum(w, .5 * go(eyes[0][0], eyes[-1][0] + 1.0)))
+        st.done(p, rig)
+        return p
+
+    def driver(p, use):
+        """he has the driver, for the catches and what's under it"""
+        o = pc._obj("lmu_driver", tool_mesh(), st.coll)
+        f, _l = st.body_axes(p)
+        d = pf.nrm(f + [0, 0, -.25])
+        y_ = pf.nrm(np.cross(np.tile([0, 0, 1.0], (len(t), 1)), d))
+        pc.key_thing(o, st.fr, p.hand("R") + d * .02 - [0, 0, .02], np.stack([d, y_, np.cross(d, y_)], -1), st.J)
+        on = np.zeros(st.n + 2, bool)
+        for u0, u1 in use:
+            on[int(np.clip(F(u0), 0, st.n + 1)):int(np.clip(F(u1), 0, st.n + 1))] = True
+        h = ~on[1:st.n + 1]
+        i = np.flatnonzero(np.r_[True, h[1:] != h[:-1]])
+        o.hide_render = o.hide_viewport = bool(h[0])
+        if len(i) > 1:
+            for c in ("hide_render", "hide_viewport"):
+                pc.ANIMATE[0](o, c, [h[i].astype(float).tolist()], (i + 1).astype(np.float32), "CONSTANT")
+
+    def along(D, s, a_, b_, more=0.0):
+        """his place beside it while it's on its way"""
+        return [(x, D[near(x)][0] + s * (hw + .21 + more), yc + D[near(x)][1]) for x in np.arange(a_, b_, .15)] + [(b_, D[near(b_)][0] + s * (hw + .21 + more), yc + D[near(b_)][1])]
+
+    if front:
+        front_crew(types.SimpleNamespace(**locals()))
+        takes = False                                            # (the old one's gone)
+    for s in (g, -g) if bearer is None else ():                  # the garage's side, the other side
+        out_, mine = s * (hw + .28), s == g
         yaw_in = -s * math.pi / 2
-        face = [(st.T0 - 30, -g * math.pi / 2)]
-        held, segs = [], []
-        zero = np.zeros(len(t))
-        hold = lambda X, Rm, C: tuple(np.einsum("kij,j->ki", Rm, np.array([s * (hw - .05), y, z])) + X for y, z in ((ga, za), (gb, zb)))
-        latches = tuple(np.tile([s * (hw - .07), lat + d, zl + Cz], (len(t), 1)) + _wander(t, st.seed + int(s) + i, (.02, .035, .035), 2.2) for i, d in enumerate((-.13, .13)))
-        swap = lambda ab: ab if -s > 0 else ab[::-1]             # (facing the car from its left the left hand is the forward one)
-        if base["open"]:
+        tilt = lambda v: yaw_in + s * e * v                      # turned a bit to where he's going (e: away from the car)
+        latch = (s * (hw + .45), lat)
+        # ---- takes the old one off, does what's to be done under it, brings the old one in
+        if takes:
+            wait = (g * (1.95 if mine else 1.75), ye + e * (.30 if mine else 1.35)) if not inn else (s * 1.95, ye + e * .15)
             o0, o1 = T["open"]
-            path += [(o0 - .1, *latch), (o1 - .55 * q, *latch), (T["up"][0], *grip), (T["up"][1], out_, yc + e * .10)]
-            c = lambda x: np.array([0, yc]) + D0[near(x)][:2] + [out_, 0]
-            path += [(x, *c(x)) for x in np.arange(T["up"][1] + .15, T["down"][1], .2)] + [(T["down"][1] + .1, *c(T["down"][1]))]
-            held.append((T["up"][0] - .3, T["down"][1]))
-            segs += [(o0, o1 - .35 * q, latches), (o1 - .05, T["down"][1] - .05, hold(X0, R0, C0))]
-            face += [(o0 - .5, yaw_in), (T["down"][1], yaw_in)]
-            back = c(T["down"][1])
+            path = [(st.T0 - 30, *wait), (a - (.5 if mine else 1.75), *wait)]
+            if not mine and not inn:
+                path += [(a - 1.0, g * .3, ye + e * .85), (a - .35, -g * 1.15, ye + e * .55)]
+            path += [(o0 + .05, *latch), (o1 - .40 * q, *latch), (T["up"][0], out_, yc)] + along(D0, s, T["up"][1], T["lay"][1] + .05)
+            face = [(st.T0 - 30, -g * math.pi / 2), (o0 - .3, yaw_in), (T["up"][1], yaw_in), (T["out"][1], tilt(.55)), (T["lay"][1], tilt(.25))]
+            held = [(T["up"][0] - .3, T["lay"][1]), (T["clear"][0], T["down"][1])]
+            segs = [(o0, o1 - .30 * q, *latches(s, 0)), (o1 - .05, T["lay"][1] - .02, *hold(s, X0, R0))]
+            one_, back = [], along(D0, s, T["lay"][1], T["lay"][1])[0][1:]
+            eyes = [(o0 - .6, [0, lat, zl]), (o1, [0, lat, zl]), (T["out"][1], [0, yc + off[1], .7]), (T["lay"][1], [0, yc + down_[1], .3])]
+            if mine and plug is not None:                        # he pulls the lamps' plug, last
+                one_.append((-e, T["dark"][0] - .22, o1 - .02, plug - [0, 0, .01], [-g, 0, -.3], [-g, 0, -.1], .8))
+            wide = np.maximum(.55 * go(o0, o1), go(T["lay"][0] + .3, T["lay"][1] + .1))
+            knee = zero
             if work:
                 w0, w1 = T["work"]
-                bench = (s * (hw + .30), ye - e * .55)
-                inn = (door[0] - g * .6, door[1] + yc)
-                go = T["down"][1]
-                path += [(go + (w0 - go) * .38, *inn)]
-                if not mine:
-                    path += [(go + (w0 - go) * .66, g * 1.0, ye + e * .8), (go + (w0 - go) * .84, -g * 1.2, ye + e * .7)]
-                path += [(w0, *bench), (w1 - 1.2, *bench)]
-                do = tuple(np.tile([s * .56, ye - e * (.62 + d), .46 + d * .4], (len(t), 1)) + _wander(t, st.seed + 7 * int(s) + i, (.10, .10, .09)) for i, d in enumerate((.12, -.12)))
-                segs.append((w0 + .1, w1 - 1.3, do))
-                face += [(w0 - .2, yaw_in), (w1 - 1.2, yaw_in)]
-                if not mine:
-                    path += [(w1 - .4, -g * 1.1, ye + e * .8), (w1 + .4, g * .7, ye + e * 1.0)]
+                bench = (s * min(hw + .10, 1.0), cut + e * .46)
+                do = tuple(np.stack([zero + s * .55, zero + cut + e * (.10 + d), zero + .47 + d * .35], 1) + _busy(t, st.seed + 7 * int(s) + i, (.13, .15, .10)) for i, d in enumerate((.16, -.10)))
+                path += [(T["lay"][1] + .25, *back), (w0 - .05, *bench), (w1 - .1, *bench), (w1 + .72, *back)]
+                segs.append((w0 + .1, w1 - .15, do, [-s * .3, 0, -1.0], [-s, 0, -.5], .62))
+                face += [(w0 - .1, yaw_in), (w1 - .1, yaw_in), (w1 + .72, yaw_in)]
+                eyes += [(w0, [0, cut, .45]), (w1 - .2, [0, cut, .45])]
+                knee = go(w0 + .3, w1 - .3, .1)
+            c1, c2 = T["clear"]
+            if stood:                                            # done: out of the way
+                path += [(T["lay"][1] + .1, *back)] if not work else []
+                path += [(c1 + .8, s * 1.95, ye - e * .3), (c1 + 1.0, s * 1.98, ye - e * .35)]
             else:
-                bk0, bk1 = T["back"]
-                path += [(bk0 + (bk1 - bk0) * .5, (back[0] + at_new()[0]) / 2 if mine else door[0] - g * 1.0, (back[1] + at_new()[1]) / 2 if mine else door[1] + yc)]
-        path += [(p0 - .15, *at_new()), (p0 + .55 * q, *at_new())]
-        c = lambda x: np.array([0, yc]) + D1[near(x)][:2] + [out_, 0]
-        path += [(x, *c(x)) for x in np.arange(p0 + .7 * q, T["on"][1], .2)] + [(T["on"][1], *c(T["on"][1]))]
-        held.append((p0 - .1, T["shut"][1]))
+                path += [(c1, *back)] + along(D0, s, c1 + .15, T["down"][1] + .05)
+                segs.append((c1 + .12, T["down"][1] - .05, *hold(s, X0, R0)))
+            face += [(c1, yaw_in), (T["down"][1], yaw_in)]
+            eyes += [(c1 - .5, [0, yc + down_[1], .4]), (am, door + [0, yc, .7]), (T["down"][1], spot + [0, yc, .3])]
+            wide = np.maximum.reduce([wide, go(c1, c2, .3), go(T["down"][0] + .3, T["down"][1] + .1)])
+            leaves = T["down"][1] + .6 + (0 if mine else .5)
+            if not inn:                                          # round what he put down, not over the wheels
+                y_ = ye + e * 1.02
+                lane_ = [(g * 4.75, y_)] if mine else [(g * 2.15, y_), (g * 4.6, y_)]
+                x_, at__ = T["down"][1] + .15, np.array(path[-1][1:], float)
+                for w_ in lane_:
+                    x_ += float(np.linalg.norm(np.array(w_) - at__)) / 2.7
+                    at__ = np.array(w_)
+                    path.append((x_, *w_))
+                leaves = x_ + .02
+            path += [(leaves + 1.0, *path[-1][1:]), (end + 90, *path[-1][1:])]
+            p = someone(s, path, face, segs, held, leaves, wide, knee, eyes, one_, go(st.T0 - 3.0, a - (.5 if mine else 1.75), .5))
+            if mine:
+                if work:                                         # (the catches he does by hand)
+                    driver(p, [(T["work"][0], T["work"][1] - .2)])
+        # ---- stands there with the new one, puts it on and does the catches
         s0, s1 = T["shut"]
         pt0, pt1 = T["pat"]
-        path += [(s0 + .5 * q, *latch), (s1, *latch), (pt0 + .3 * q, s * (hw + .40), yc), (pt1, s * (hw + .40), yc), (pt1 + 1.4, g * 2.6 if mine else -g * 1.5, ye + e * (.5 if mine else .7))]
-        if not mine:
-            path += [(pt1 + 3.1, g * 1.6, ye + e * .9)]
-        path += [(end + 60, g * 4.4, ye + e * .7)] if st.den is None else [(end + 60, *path[-1][1:])]
-        face += [(p0 - .3, yaw_in), (pt1, yaw_in)]
+        n0_, n1_ = T["plug"]
+        at_new = (lie[0] + s * (hw + .20), lie[1] + yc)
+        path = [(st.T0 - 30, *at_new), (p0, *at_new)] + along(D1, s, p0 + .15, T["on"][1])
+        late = mine and plug is not None
+        first_ = n1_ + .05 if late else s0 + .25
+        far_ = not mine and not inn
+        if far_:
+            s1 = max(s0 + .9, s1 - 1.0)
+        path += [(first_ if not late else n0_ + .15, *latch), (s1, *latch)] + ([(pt0 + .3 * q, s * (hw + .40), yc), (pt1, s * (hw + .40), yc), (pt1 + 1.0, g * 2.6, ye + e * .5)] if not far_ else [])
+        if far_:                                             # (round the outside: the ones with the wheels come across right now)
+            path += [(s1 + .70, -g * 1.55, ye + e * .95), (s1 + 1.25, -g * .35, ye + e * 1.85), (s1 + 1.95, g * 1.75, ye + e * 1.75)]
+        if inn:                                                  # out of the way of the car, it comes out right after
+            path = [k for k in path if k[0] <= pt1 + .01] + [(pt1 + 1.0, s * 1.95, ye + e * .25), (pt1 + (1.9 if front else 1.2), s * (3.3 if front else 1.98), ye + e * (.4 if front else .1))]
+        path += [(end + 60, g * 4.4, ye + e * .7)] if st.den is None and not inn else [(end + 60, *path[-1][1:])]
+        face = [(st.T0 - 30, yaw_in), (T["on"][0], yaw_in), (s1 if far_ else pt1, yaw_in)]
         shoulder = side[(np.abs(side[:, 0]) > .5 * hw) & (np.abs(side[:, 0]) < .9 * hw)]
         shoulder = shoulder[np.argsort(np.abs(shoulder[:, 1] - yc))[:200]] if len(shoulder) else side
         top = float(np.percentile(shoulder[:, 2], 97)) if kind != "wing" else zc
-        tap = np.abs(np.sin((t - pt0) * 2 * math.pi * 1.15 / q)) * .16
-        pats = tuple(np.stack([zero + s * hw * .74, zero + yc + d, top + Cz + .03 + tap], 1) for d in (-.17, .17))
-        segs += [(p0, T["on"][1], hold(X1, R1, C1)), (s0 + .55 * q, s1 - .1, latches), (pt0 + .3 * q, pt1 - .1, pats)]
-        p, rig = st.man(path, face, held=held, until=end + (.6 if mine else 2.4))
-        hands = []
-        for i, h in enumerate("LR"):
-            X, w = pc.follow(t, [(u0, u1, swap(ab)[i]) for u0, u1, ab in segs], .24)
-            hands.append((h, X, w))
-        w = np.maximum(hands[0][2], hands[1][2])
-        z = (hands[0][1][:, 2] + hands[1][1][:, 2]) / 2
-        k_ = np.hanning(9)[1:-1]
-        down = np.convolve(np.pad(np.interp(z, [.16, .34, .56, .80, 1.0], [.60, .52, .36, .12, 0.0]) * w, 3, "edge"), k_ / k_.sum(), "valid")
-        p.crouch(down, .16 + 1.0 * down, np.clip(w * 1.0, 0, 1), hands=hands)
-        for hand_ in hands:
-            p.reach(*hand_)
-        eye = pf.track(t, [(T["open"][0], [0, lat, zl]), (T["up"][1], [0, yc, .7])] if base["open"] else [(p0, lie + [0, yc, .5])])
-        p.look(eye if len(eye) == len(t) else np.tile([0, yc, .7], (len(t), 1)), .55 * w)
-        st.done(p, rig)
-        if mine:                                                 # he has the driver, for the catches and what's under it
-            o = pc._obj("lmu_driver", tool_mesh(), st.coll)
-            f, _l = st.body_axes(p)
-            d = pf.nrm(f + [0, 0, -.25])
-            y_ = pf.nrm(np.cross(np.tile([0, 0, 1.0], (len(t), 1)), d))
-            pc.key_thing(o, st.fr, p.hand("R") + d * .02 - [0, 0, .02], np.stack([d, y_, np.cross(d, y_)], -1), st.J)
-            on = np.zeros(st.n + 2, bool)
-            use = [(T["shut"][0] + .5 * q, T["shut"][1])] + ([(T["open"][0], T["open"][1] - .4 * q)] if base["open"] else []) + ([(T["work"][0], T["work"][1] - 1.3)] if work else [])
-            for u0, u1 in use:
-                on[int(np.clip(F(u0), 0, st.n + 1)):int(np.clip(F(u1), 0, st.n + 1))] = True
-            h = ~on[1:st.n + 1]
-            i = np.flatnonzero(np.r_[True, h[1:] != h[:-1]])
-            o.hide_render = o.hide_viewport = bool(h[0])
-            if len(i) > 1:
-                for c in ("hide_render", "hide_viewport"):
-                    pc.ANIMATE[0](o, c, [h[i].astype(float).tolist()], (i + 1).astype(np.float32), "CONSTANT")
-    print(f"repair: car {st.key} gets a new {kind}, {T['open'][0] - st.T0:.0f}-{end - st.T0:.0f} s after it stopped" + (f" ({work:.0f} s of work under it)" if work else ""), flush=True)
+        tap = np.abs(np.sin((t - pt0) * 2 * math.pi * 1.25 / q)) * .16
+        pats = tuple(np.stack([zero + s * hw * .74, zero + yc + d, top + Cz + .004 + tap], 1) for d in (-.17, .17))
+        segs = [(p0, T["on"][1], *hold(s, X1, R1))]
+        g0 = max(st.T0 - 1.0, p0 - 14.0) if not stood else p0
+        if p0 - g0 > 2.2:                                        # they get it ready while they wait: catches, tape
+            fix = tuple(np.stack([zero + lie[0] + s * (hw - .06), zero + lie[1] + yc + d, zero + lie[2] + zb + .24], 1) + _busy(t, st.seed + 23 * int(s) + i, (.03, .15, .07), .9) for i, d in enumerate((-.13, .13)))
+            segs.insert(0, (g0, p0 - .40, fix, [-s * .4, 0, -1.0], [-s, 0, -.3], .40))
+            low_ = go(g0, p0 - .5, .4)
+        else:
+            low_ = zero
+        segs += [ (first_ if not late else n0_ + .1, s1 - .1, *latches(s, 1))] + ([(pt0 + .3 * q, pt1 - .1, pats, [0, 0, -1.0], [-s, 0, 0], .06)] if not far_ else [])
+        one_ = [(-e, n0_ + .18, n1_ + .10, plug - [0, 0, .01], [-g, 0, -.3], [-g, 0, -.1], .8)] if late else []
+        eyes = [(p0 - .5, lie + [0, yc, .5]), (T["bring"][0], [0, cut, .6]), (T["on"][1], [0, lat, zl]), (s1, [0, lat, zl])] + ([(pt1, [0, yc, .7])] if not far_ else [])
+        wide = np.maximum.reduce([.9 * go(p0, p0 + .5), .5 * go(T["on"][0], s1), .5 * go(pt0, pt1) * (not far_)])
+        eyes = ([(g0, lie + [0, yc, .4])] if p0 - g0 > 2.2 else []) + eyes
+        p = someone(s, path, face, segs, [(p0 - .1, s1)], end + .6 if not far_ else s1 + 2.0, wide, (low_ > .5) * 1.0, eyes, one_, go(st.T0 - 3.0, p0, .5))
+    print(f"repair: car {st.key} gets a new {kind}, {(T['open'] if takes or front else T['pick'])[0] - st.T0:.0f}-{end - st.T0:.0f} s after it stopped" + (f" ({work:.0f} s of work under it)" if work else ""), flush=True)
+    return end
 
 
 def _is_wing(o, root):

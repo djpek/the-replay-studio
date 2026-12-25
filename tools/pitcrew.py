@@ -8,7 +8,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
-import bodywork, crash, crowd_real, tyre_look
+import types
+import bodywork, crash, crowd_real, dress, jack, push, tyre_look
 import performer as pf
 
 RATE = 30.0
@@ -160,20 +161,67 @@ ANIMATE = [None]
 I3 = np.eye(3)
 
 
+def around(path, discs, held=(), r=.57):
+    """The same way, but round the wheels that lie there: discs [(x, y, from, to)]"""
+    T = np.array([q[0] for q in path], float)
+    a, b = max(T[0], min(T[1:].min() if len(T) > 1 else T[0], T[-1]) - 1.0), T[-1]
+    if not discs or len(path) < 2:
+        return path
+    b = min(b, a + 400.0)
+    u = np.arange(a, b + .05, .1)
+    x = np.stack([np.interp(u, T, [q[k] for q in path]) for k in (1, 2)], 1)
+    free = np.ones(len(u), bool)
+    for h0, h1 in held:
+        free &= ~((u > h0) & (u < h1))
+    y = x.copy()
+    k = np.hanning(9)[1:-1]
+    k /= k.sum()
+    hit = False
+    for _ in range(5):
+        for cx, cy, t0, t1 in discs:
+            d = y - [cx, cy]
+            D = np.linalg.norm(d, axis=1)
+            on = (D < r) & (u > t0 - .2) & (u < t1 + .2) & free
+            if not on.any():
+                continue
+            hit = True
+            v = np.gradient(y, axis=0)
+            side = np.stack([-v[:, 1], v[:, 0]], 1)
+            i = np.flatnonzero(on)
+            for run in np.split(i, np.flatnonzero(np.diff(i) > 1) + 1):       # one side for the whole of it
+                m = run[int(np.argmin(D[run]))]
+                w = d[m] if D[m] > .06 else side[m] / max(1e-6, np.linalg.norm(side[m]))
+                w = w / max(1e-6, np.linalg.norm(w))
+                q = d[run] + np.outer(np.maximum(0, .22 - D[run]), w)
+                y[run] = np.array([cx, cy]) + q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-6) * r
+        o = y - x
+        o = np.stack([np.convolve(np.pad(o[:, j], 3, "edge"), k, "valid") for j in (0, 1)], 1)
+        y = x + o * free[:, None]
+    if not hit:
+        return path
+    return [q for q in path if q[0] < a - 1e-6] + [(float(p), float(q[0]), float(q[1])) for p, q in zip(u, y)] + [q for q in path if q[0] > b + 1e-6]
+
+
 def follow(t, segs, fade=.28):
-    """What a hand holds on to: segs [(from, to, K x 3)], going from one to the next. Returns places and how firmly."""
+    """What a hand holds on to: segs [(from, to, K x 3, which way the palm looks, which way the fingers go (or None), how far they
+    close)], going from one to the next. Returns what Performer.work wants to know about that hand."""
+    K = len(t)
     segs = sorted(segs, key=lambda q: q[0])
-    firm = np.zeros(len(t))
-    for a, b, P in segs:
+    V = lambda v: np.broadcast_to(np.asarray(v, float), (K, 3)).astype(float)
+    firm, shut = np.zeros(K), np.zeros(K)
+    for q in segs:
+        a, b = q[:2]
         firm = np.maximum(firm, pf.ease(t, a - fade, a) * (1 - pf.ease(t, b, b + fade)))
-    X = np.array(segs[0][2], float)
-    for (_a0, b0, _p), (a1, _b1, P) in zip(segs[:-1], segs[1:]):      # there when it's time for the next one, and it lets go early if that's soon
+        shut = np.maximum(shut, pf.ease(t, a - .05, a + .09) * (1 - pf.ease(t, b - .07, b + .06)))
+    X, palm, point, grip = V(segs[0][2]), V(segs[0][3]), V(segs[0][4]), np.full(K, float(segs[0][5]))
+    for (_a0, b0, *_p), (a1, _b1, P, m, d, g) in zip(segs[:-1], segs[1:]):      # there when it's time for the next one, and it lets go early if that's soon
         near = a1 - b0 < 1.1
-        u = pf.ease(t, min(b0 - .04, a1 - .44) if near else (a1 + b0) / 2 - .3, a1 if near else (a1 + b0) / 2 + .3)[:, None]
-        X = X * (1 - u) + P * u
+        u = pf.ease(t, min(b0 - .02, a1 - .40) if near else (a1 + b0) / 2 - .3, a1 if near else (a1 + b0) / 2 + .3)
+        U = u[:, None]
+        X, palm, point, grip = X * (1 - U) + V(P) * U, palm * (1 - U) + V(m) * U, point * (1 - U) + V(d) * U, grip * (1 - u) + g * u
         if near:                                                 # it doesn't let the arm drop in between
             firm = np.maximum(firm, ((t > b0) & (t < a1)) * 1.0)
-    return X, firm
+    return dict(X=X, w=firm, palm=pf.nrm(palm + 1e-6), point=pf.nrm(point + 1e-6), grip=grip, shut=shut)
 
 
 def turn_y(a):
@@ -211,6 +259,8 @@ def suit(name, c1, c2, key):
     me = bpy.data.meshes.get(k)
     if me:
         return me
+    if dress.there():
+        return dress.overalls(key, k, c1, _mat("lmu_gun_steel", (.55, .55, .57), .28, 1.0))
     L = crowd_real.library()
     src = L["ob"][name]
     me = src.data.copy()
@@ -298,6 +348,8 @@ def helmet(c1, c2, key):
     me = bpy.data.meshes.get(k)
     if me:
         return me
+    if dress.there():
+        return dress.helmet(key, k, c1, _mat("lmu_visor", (.01, .01, .012), .06), key == "fuel")
     nu, nv = 64, 40
     u, w = np.meshgrid(np.arange(nu) * 2 * math.pi / nu, np.linspace(0, math.radians(138), nv))
     x, y, z = np.sin(w) * np.sin(u), -np.sin(w) * np.cos(u), np.cos(w)
@@ -332,7 +384,7 @@ def put_on(rig, me, coll):
     b = rig.data.bones["Bip01 Head"]
     o.parent, o.parent_type, o.parent_bone = rig, "BONE", b.name
     o.matrix_parent_inverse = Matrix()
-    o.matrix_basis = (b.matrix_local @ Matrix.Translation((0, b.length, 0))).inverted() @ Matrix.Translation(HELM_C.tolist())
+    o.matrix_basis = (b.matrix_local @ Matrix.Translation((0, b.length, 0))).inverted() @ (Matrix.Translation((0, -.010, 1.605)) @ Matrix.Scale(1.04, 4) if dress.there() else Matrix.Translation(HELM_C.tolist()))
     return o
 
 
@@ -353,6 +405,8 @@ class Stop:
         self.enter = stop[3] if len(stop) > 3 else self.T0 - 12
         self.enter = min(self.enter, self.T0 - 9)
         self.spots, self.gate, self.k = [], None, 0
+        self.discs = []                                          # wheels that lie on the ground: (x, y, from, to)
+        self.trip = None                                         # it's pushed into the garage meanwhile (push.py)
         self.mend, self.den, self.wing_gone = [], None, False      # what else is changed (bodywork.py), where the old one goes, no rear wing on
         self.tyres_at = self.ups[-1][0]                          # when the wheels are done
 
@@ -372,11 +426,14 @@ class Stop:
             go = self.enter + .4 + .35 * k if start is None else max(self.enter + .4 + .35 * k, start + .3 * (k % 4))
             up = go + (2.1 if sits else .2)
             side = np.clip((sy + w[1]) / 2 - inn[1], -2.1, 2.1)
-            if self.den is not None:                             # past what lies there
-                side = -self.den[2] * float(np.clip(-side * self.den[2], .35, 2.1))
-            P = np.array([(sx, sy), (inn[0], inn[1] + side), (out[0], out[1] + side), w])
+            if self.den is not None:                             # past what lies there, or stands there
+                side = -self.den[2] * float(np.clip(-side * self.den[2], 1.62 if self.trip else .35, 2.1))
+            into = np.array(inn, float) - np.array(out, float)
+            into = into / max(1e-6, np.linalg.norm(into))
+            outside = (np.array([sx, sy]) - out) @ into < .3     # he waits beside the door
+            P = np.array([(sx, sy), (inn[0], inn[1] + side), (out[0], out[1] + side), w] if not outside else [(sx, sy), w])
             L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
-            come = min(up + L[-1] / 1.75, first - .15)
+            come = min(up + L[-1] / (3.5 if start is not None else 2.2), first - .15)      # (called out in the middle of it: he runs)
             up = min(up, come - L[-1] / 4.0)
             go = min(go, up - 2.1) if sits else go
             there = [(up + (come - up) * l / L[-1], *at(q)) for l, q in zip(L, P)]
@@ -384,29 +441,48 @@ class Stop:
             face = [(-1e6, syaw), (up, syaw), (come, face[0][1])] + [q for q in face[1:] if q[0] > come]
             self.pick = come + .1
             home = self.Tgo + 2.4 + .5 * k if until is None else until        # back in, when it has gone
+            back_ = 1.35 if until is None else 3.1
             T = np.array([q[0] for q in path])
             last = np.array([np.interp(home, T, [q[j] for q in path]) for j in (1, 2)])
             P = np.array([last, (out[0], out[1] + side), (inn[0], inn[1] + side), (sx, sy)])
+            if (last - out) @ into > .8:                         # he's in the garage already: along the door, round what lies there
+                P[1] = last - into * ((last - out) @ into - .75)
+            if outside:
+                P = np.array([last, (sx, sy)])
             L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
-            path = [q for q in path if q[0] < home] + [(home + l / 1.3, *at(q)) for l, q in zip(L, P)]
-            end = home + L[-1] / 1.3
+            path = [q for q in path if q[0] < home] + [(home + l / back_, *at(q)) for l, q in zip(L, P)]
+            end = home + L[-1] / back_
             path.append((end + 1e6, sx, sy))
             face = [q for q in face if q[0] < home] + [(home, face[-1][1]), (end, syaw), (end + 1e6, syaw)]
-            self.drop = home - .5
+            self.drop = home - 1.25
             seats = ((-1e6, go), (end + 3.0, 1e7)) if sits else ()
+        path = around(path, self.discs, held)
         p = pf.Performer(self.t, path, face, seed=self.seed, seats=seats, held=held)
         p.hold = pf.ease(self.t, self.pick, self.pick + .7) * (1 - pf.ease(self.t, self.drop, self.drop + .6))
         rig, body = crowd_real.actor("Construction_Male_03", False, self.coll)
         body.data = suit("Construction_Male_03", self.colour, self.second, self.key)
+        if dress.there():
+            dress.put(body)
         put_on(rig, helmet((.72, .62, .02), (.03, .03, .03), "fuel") if yellow else helmet(self.colour, self.second, self.key), self.coll)
         return p, rig
 
-    def laid(self, p, X, D, place, way, floor):
+    def stoop(self, p):
+        """he bends down for what lies there, and puts it down again: 0..1"""
+        if not len(self.spots):
+            return np.zeros(len(self.t))
+        e = pf.ease
+        return np.maximum(e(self.t, self.pick - .50, self.pick - .04) * (1 - e(self.t, self.pick + .12, self.pick + .75)),
+                          e(self.t, self.drop - .10, self.drop + .52) * (1 - e(self.t, self.drop + .68, self.drop + 1.20)))
+
+    def laid(self, p, X, D, place, way, floor, flat_=False):
         """a tool X (it points along D) lies at `place` until he picks it up, and on the ground where he puts it down afterwards"""
         if not len(self.spots):
             return X, D
         i = int(np.clip(np.searchsorted(self.t, self.drop), 0, len(self.t) - 1))
         after = X[i] * [1, 1, 0] + [0, 0, floor]
+        if flat_:                                                # (a bit in front of his feet)
+            f, _l = self.body_axes(p)
+            after = np.r_[p.xy[i], floor] + f[i] * .48
         late = (self.t > (self.pick + min(self.drop, self.t[-1] + 1e3)) / 2)[:, None]
         w = p.hold[:, None]
         flat = pf.nrm(D[i:i + 1] * [1, 1, 0] + 1e-6)[0]
@@ -485,7 +561,7 @@ class Stop:
         """the car's own legs: out while it's up"""
         t = self.t
         up = np.zeros(len(t))
-        for a, b in self.ups:
+        for a, b in self.ups if not self.trip else self.ups[:-1] + [(self.ups[-1][0], self.trip["p0"] - .45), (self.trip["q1"] + .15, self.ups[-1][1])]:
             up = np.maximum(up, pf.ease(t, a - .12, a + .05) * (1 - pf.ease(t, b - .02, b + .25)))
         k, m = _mat("lmu_gun_steel", (.55, .55, .57), .28, 1.0), _mat("lmu_gun_black", (.02, .02, .022), .45)
         parts = []
@@ -495,6 +571,9 @@ class Stop:
         o = _obj("lmu_air_jacks", _tubes("lmu_air_jacks", parts, 14), self.coll)
         key_thing(o, self.fr, np.stack([0 * t, 0 * t, .13 * (1 - up)], 1), np.repeat(I3[None], len(t), 0), self.J)
         shown(o, (1 + (self.T0 - self.t0) * self.fps, 1 + (self.Tgo - .1 - self.t0) * self.fps), self.n)
+        if self.trip:
+            f = lambda x: 1 + (x - self.t0) * self.fps
+            shown(o, (f(self.trip["p0"] - .1), f(self.trip["q1"] + .1)), self.n, inside=False)
 
     def lance(self):
         t, g = self.t, self.g
@@ -506,7 +585,7 @@ class Stop:
         last = self.ups[-1][1]
         yaw = math.atan2(-way[0], way[1])
         aside = [("tail" in self.mend or "wing" in self.mend) and b - a > 14 for a, b in self.ups]      # they need the room: it stays up by itself
-        far = (g * 4.6, 2.55)
+        far = (g * 4.6, 2.55) if not self.trip else (g * 1.6, ye + 2.4)          # (not where the car goes)
         path = [(self.T0 - 30, *wait), (self.T0 - .9, *wait), (self.T0 + .25, *spot)]
         for (a, b), q in zip(self.ups, aside):
             if q:
@@ -528,9 +607,11 @@ class Stop:
         X, d = self.laid(p, X, d, (g * 2.3, ye + 1.15, .03), (g, .15, 0), .03)
         R = pf.frame(d, self.at([.02, .05, 1.0]))[:, :, [1, 2, 0]]
         w = np.maximum(plugged, .45 * (1 - off))
-        p.crouch(.27, .72, w, hands=(("L", X + d * .16, p.hold), ("R", X + d * .46, p.hold)))
-        p.reach("L", X + d * .16, p.hold)
-        p.reach("R", X + d * .46, p.hold)
+        f, l = self.body_axes(p)
+        across = pf.nrm(np.cross(d, self.at([0, 0, 1.0])) + 1e-6)
+        across = across * np.sign((across * f).sum(1, keepdims=True) + 1e-6)
+        p.work(.27, .72, w, [dict(s="L", X=X + d * .16 - [0, 0, .02], w=p.hold, palm=self.at([0, 0, 1.0]), point=across, grip=.95),
+                             dict(s="R", X=X + d * .46 + [0, 0, .02], w=p.hold, palm=self.at([0, 0, -1.0]), point=across, grip=.95)])
         p.look(self.at(sock), .8 * (1 - off))
         self.done(p, rig)
         o = _obj("lmu_air_lance", lance_mesh(), self.coll)
@@ -539,10 +620,15 @@ class Stop:
 
     def fuel(self):
         t, g = self.t, self.g
-        a = next((b for _a, b in self.ups if b < self.ups[-1][0]), self.T0 + .6) + .9
-        b = self.ups[-1][0] - (5.2 if self.four and not self.mend else .9)
-        if b - a < 3:
-            b = self.ups[-1][0] - .9
+        a = self.T0 + 1.5
+        if self.trip:
+            b = self.ups[-1][0] - 1.0
+        elif self.mend:                                          # it goes in while they work at the front
+            b = min(a + 38, self.tyres_at - 1.7 if self.four else self.Tgo - 1.9)
+        else:
+            b = self.tyres_at - (5.2 if self.four else 1.9)
+            if b - a < 3:
+                b = self.tyres_at - .9
         if b - a < 3:
             return
         self.fuel_t = (a, b)
@@ -561,10 +647,8 @@ class Stop:
         X, d = self.laid(p, X, self.at([-g, 0, 0]), hung, (-g * .5, 0, -.8), .08)
         y_ = pf.nrm(np.cross(self.at([0, 0, 1.0]), d))
         R = np.stack([d, y_, np.cross(d, y_)], -1)
-        grips = [(s, X + np.array([g * .13, (1 if s == "L" else -1) * (-g) * .13, .03]), p.hold) for s in "LR"]      # (its left is towards -g y)
-        p.crouch(.10, .50, near, hands=grips)
-        for hand_ in grips:
-            p.reach(*hand_)
+        side = lambda s: (1 if s == "L" else -1) * (-g)          # (its left is towards -g y)
+        p.work(.10, .50, near, [dict(s=s, X=X + np.array([g * .06, side(s) * .13, .03]), w=p.hold, palm=self.at([0, -side(s), 0]), point=self.at([-g, 0, -.25]), grip=.85) for s in "LR"])
         p.look(self.at(port), .9)
         self.done(p, rig)
         o = _obj("lmu_fuel_nozzle", nozzle_mesh(), self.coll)
@@ -584,8 +668,8 @@ class Stop:
         f, l = self.body_axes(p)
         X = np.c_[p.xy, np.full(len(t), .62)] + f * .27
         X, _d = self.laid(p, X, f, (g * 3.55, y + 1.3, 0), (0, 1, 0), 0.0)
-        p.reach("R", X + np.array([0, 0, .42]) - l * .03, p.hold)
-        p.reach("L", X + f * .16 + l * .08 + np.array([0, 0, .46]), p.hold)
+        p.reach("R", X + np.array([0, 0, .42]) - l * .03, p.hold, grip=.8)
+        p.reach("L", X + f * .16 + l * .08 + np.array([0, 0, .46]), p.hold, grip=.8)
         p.look(self.at(port), .8)
         self.done(p, rig)
         k = _mat("lmu_gun_black", (.02, .02, .022), .45)
@@ -594,7 +678,7 @@ class Stop:
 
     def screen(self):
         """someone leans over the front and wipes the windscreen while the fuel goes in"""
-        if not hasattr(self, "fuel_t"):
+        if not hasattr(self, "fuel_t") or "nose" in self.mend:
             return
         t, g = self.t, self.g
         a, b = self.fuel_t
@@ -616,10 +700,7 @@ class Stop:
         fc = -g * math.pi / 2
         p, rig = self.man([(self.T0 - 30, *wait), (a - 1.8, *wait), (a, *spot), (b, *spot), (b + 1.6, *wait), (b + 90, *wait)], [(self.T0 - 30, fc), (b + 90, fc)], until=b + 1.7 if self.mend else None)
         w = pf.ease(t, a - .4, a + .2) * (1 - pf.ease(t, b - .1, b + .4))
-        both = (("R", X, w), ("L", self.at([g * (self.half - .28), y0 - .42, z0 - .16]), w))
-        p.crouch(.04, .98, w, hands=both)
-        for hand_ in both:
-            p.reach(*hand_)
+        p.work(.04, .98, w, [dict(s="R", X=X - [0, 0, .03], w=w, palm=self.at([0, 0, -1.0]), grip=.10), dict(s="L", X=self.at([g * (self.half - .28), y0 - .42, z0 - .16]), w=w, palm=self.at([g * .2, 0, -1.0]), grip=.12)])
         p.look(X, .6 * w)
         self.done(p, rig)
         _f, l = self.body_axes(p)
@@ -682,127 +763,230 @@ class Stop:
                 tyre_look.frozen(q, 1.0 if name == "new" else 0.0, 0.0 if name == "new" else float(g[0].inputs["Amount"].default_value))
             shown(q, (1 + (a - self.t0) * self.fps, 1 + (b - self.t0) * self.fps), self.n)
 
+    def runner(self, X2, F2, N2, at_, R, w2):
+        """brings a wheel out of the garage and lays it down at N2 at the time at_"""
+        t, g, M = self.t, self.g, 0.0
+        spot = (N2[0] + g * .52, N2[1] + .10)
+        door = (g * 4.9, N2[1] + 1.15)
+        yaw = -g * math.pi / 2
+        lies = np.array([door[0] - g * .62, door[1], w2])         # it lies by the door
+        k_, was_, self.k = self.k, (self.pick, self.drop), max(0, len(self.spots) - 1)
+        p, rig = self.man([(self.T0 - 40, *door), (at_ - 2.15, *door), (at_ - .55, *spot), (at_ + .22, *spot), (at_ + .75, spot[0] + g * 1.2, spot[1] + .5)], [(self.T0 - 40, yaw), (at_ + 1, yaw)], start=at_ - 8.8, until=at_ + .76)
+        self.k = k_
+        self.pick, self.drop = was_
+        up0 = at_ - 2.85
+        f, l = self.body_axes(p)
+        nose = lambda q: pf.nrm(np.asarray(q, float) + 1e-7)
+        up_ = np.array([0, 0, 1.0])
+        low = np.maximum(pf.ease(t, at_ - .62, at_ - .05) * (1 - pf.ease(t, at_ + .12, at_ + .6)), pf.ease(t, up0 - .40, up0) * (1 - pf.ease(t, up0 + .10, up0 + .62)))
+        hug = np.c_[p.xy, np.full(len(t), .80)] + f * (.17 + .8 * R + .6 * w2 - .02) + l * .05
+        A_ = nose(-f * .62 + up_ * .78 + l * .10)
+        k = pf.ease(t, at_ - .55, at_)[:, None]
+        X, A = hug * (1 - k) + np.asarray(N2) * k, nose(A_ * (1 - k) + up_ * k)
+        k = (1 - pf.ease(t, up0, up0 + .55))[:, None]
+        X, A = X * (1 - k) + lies * k, nose(A * (1 - k) + up_ * k)
+        f_, l_ = nose(f - (f * A).sum(1, keepdims=True) * A), nose(l - (l * A).sum(1, keepdims=True) * A)
+        w = pf.ease(t, up0 - .30, up0 - .02) * (1 - pf.ease(t, at_ + .02, at_ + .20))
+        p.work(.14 + .33 * low, .12 + .85 * low, np.maximum(low, .9 * pf.ease(t, up0, up0 + .3) * (1 - pf.ease(t, at_, at_ + .5))), [dict(s=h, X=X + A * (w2 - .02) - f_ * .06 + l_ * s_ * .165, w=w, palm=-A, point=nose(f_ - l_ * s_ * .5), grip=.95) for h, s_ in (("L", 1.0), ("R", -1.0))], knee=False, wide=.5 * low)
+        p.look(np.broadcast_to(np.asarray(N2, float), X.shape), .7 * low)
+        self.done(p, rig)
+        b = (t < at_)[:, None]
+        return np.where(b, X, X2), np.where(b, A, F2)
+
     def pair(self, end, W):
-        """the gun and the hands at one end of the car: far wheel, then round to the near one"""
+        """Two men at one end of the car, far wheel first, then round to the near one, the way WEC crews do it. The gun: undoes the nut bent
+        over with his feet far apart, pulls the old wheel off himself and lays it down beside him, kneels to do the new one up. The wheel
+        man stands ready with the new one in his arms, steps in when the old one's gone, squats and pushes it on; then he takes the old
+        one along with a hand through its spokes."""
         t, g = self.t, self.g
         U, Dn = self.tyres_at, self.ups[-1][1]
-        ready = U - 11 if self.mend else None                      # after a repair: when that's done
-        k = min((Dn - U) / 9.4, 1.25)
+        own_ = np.random.default_rng(self.seed + (7 if end == "F" else 19))      # two teams, each at its own pace: nobody moves in step
+        U = U + (float(own_.uniform(0, .10)) if end == "F" else float(own_.uniform(.38, .55)))
+        ready = U - 8.4 if self.mend else None                      # after a repair: when that's done
+        k = float(np.clip((Dn - U) / 8.7, .70, 1.25)) * (1.0 if end == "R" else float(own_.uniform(.93, .97)))
         T = lambda x: U + x * k
+        B0 = (0.0, 4.75)                                           # when each wheel begins
         tags = [q for q in W if (W[q][1][1] < 0) == (end == "F")]
         fr = lambda x: int((T(x) - self.t0) * self.fps)
-        c1 = self.corner(next(q for q in tags if W[q][1][0] * g < 0), W, fr(.5))
-        c2 = self.corner(next(q for q in tags if W[q][1][0] * g > 0), W, fr(7.0))
+        C = [self.corner(next(q for q in tags if W[q][1][0] * g < 0), W, fr(.4)), self.corner(next(q for q in tags if W[q][1][0] * g > 0), W, fr(5.1))]
         e = -1.0 if end == "F" else 1.0
-        P1, P2 = c1["at"], c2["at"]
+        P1, P2 = C[0]["at"], C[1]["at"]
+        s1, s2 = C[0]["s"], C[1]["s"]
+        w2, R = C[0]["w2"], C[0]["R"]
         ye = self.ends[0 if end == "F" else 1]
         clear = .95 if end == "F" else 1.15
         side = self.half + .42
         turn = lambda s, more=0.0: (s * side, ye + e * (clear + more))
         yaw = lambda a, b: math.atan2(b[0] - a[0], -(b[1] - a[1]))
         xy = lambda q: (float(q[0]), float(q[1]))
-        s1, s2 = c1["s"], c2["s"]
-        home = {"F": (g * 3.2, ye + .1), "R": (g * 3.6, ye + .1)}[end]
-        flat = np.array([0, 0, 1.0])
-        out1, out2 = np.array([s1, 0, 0]), np.array([s2, 0, 0])
+        home = {"F": (g * 3.95, ye + .1), "R": (g * 4.15, ye + .1)}[end]
+        late_ = end == "F" and "nose" in self.mend and not self.trip               # nothing lies about where they come round with the new nose
+        if late_:
+            home = (g * 4.95, ye + 2.0)
+        flat, up_ = np.array([0, 0, 1.0]), np.array([0, 0, 1.0])
         near = lambda x: int(np.clip(np.searchsorted(t, x), 0, len(t) - 1))
+        O = [c["at"](-.22, 1.38, w2) for c in C]                   # where the old ones are laid down
+        more = .40 if self.trip else 0.0                           # (the car comes by there with men at its sides)
+        N2, D = P2(.86 + more, 1.62, w2), P2(1.42 + more, 2.52, w2)               # the second new one, and where he drops the first old one
+        V = lambda q: np.broadcast_to(np.asarray(q, float), (len(t), 3))
 
-        # ---- the hands
-        N1, O1 = P1(.95, 1.45, c1["w2"]), P1(.95, .64, c1["w2"])                 # new and old wheel at the far side
-        N2, O2 = P2(-.90, 1.45, c2["w2"]), P2(-.92, .64, c2["w2"])               # and at the near one
-        D = P2(.62, 2.05, c1["w2"])                                              # where he drops the first old wheel
-        A1, A2 = P1(.42, .86), P2(-.42, .86)
-        path = [(self.T0 - 40, *home), (U - 5.2, *home), (U - 4.1, *turn(g, .1)), (U - 2.9, *turn(-g, .1)), (U - 1.9, *xy(P1(1.62, 1.15))), (U - 1.0, *xy(P1(1.62, 1.15))), (U - .15, *xy(A1)), (T(1.05), *xy(A1)),
-                (T(1.5), *xy(P1(.32, .98))), (T(1.75), *xy(P1(.30, 1.12))), (T(2.2), *xy(P1(.22, 1.05))), (T(2.6), *xy(P1(.12, .84))), (T(2.8), *xy(P1(.12, .84))), (T(3.05), *xy(P1(.34, .95))), (T(3.3), *xy(P1(.34, .95))),
-                (T(3.95), *turn(s1, .12)), (T(4.75), *turn(s2, .12)), (T(5.2), *xy(P2(1.20, 1.72))), (T(5.45), *xy(P2(1.05, 1.62))), (T(6.0), *xy(A2)), (T(6.5), *xy(A2)), (T(6.95), *xy(P2(-.34, .98))),
-                (T(7.2), *xy(P2(-.32, 1.12))), (T(7.6), *xy(P2(-.22, 1.05))), (T(8.0), *xy(P2(-.12, .84))), (T(8.25), *xy(P2(-.12, .84))), (T(8.9), *xy(P2(-.45, 1.55))), (Dn + .9, *xy(P2(-.45, 1.75))), (Dn + 60, *xy(P2(-.45, 1.9)))]
-        at_ = lambda x: next(q[1:3] for q in reversed(path) if q[0] <= x + 1e-6)
-        face = [(self.T0 - 40, -g * math.pi / 2)] + [(q, yaw(at_(q), b)) for q, b in
-                [(U - 1.9, N1), (U - .7, N1), (U - .15, c1["H"]), (T(1.05), c1["H"]), (T(1.5), O1), (T(1.75), N1), (T(2.2), c1["H"] + [0, 0, 0]), (T(2.8), c1["H"]), (T(3.05), O1), (T(3.3), O1),
-                 (T(5.2), D), (T(5.45), D), (T(6.0), c2["H"]), (T(6.5), c2["H"]), (T(6.95), O2), (T(7.2), N2), (T(7.6), c2["H"]), (T(8.25), c2["H"]), (T(8.9), c2["H"]), (Dn + 60, c2["H"])]]
-        p, rig = self.man(path, face, start=ready)
+        def nose(q):
+            return pf.nrm(np.asarray(q, float) + 1e-7)
+
+        # ---- the wheels' ways, but for when they're in his arms
+        old, new = [], []
+        for c, b, o in zip(C, B0, O):
+            P, H, out = c["at"], c["H"], np.array([c["s"], 0, 0])
+            old.append([(T(b + .72), H, out), (T(b + .90), P(-.02, .30, H[2] - .02), out), (T(b + 1.08), P(-.10, .74, .47), nose(out + up_ * .55)), (T(b + 1.24), P(-.19, 1.14, .33), nose(out * .35 + up_)), (T(b + 1.34), o, flat)])
+            new.append([(T(b + 1.30), P(.16, .74, H[2] + .10), nose(out + [0, e * .25, .06])), (T(b + 1.56), P(.02, .34, H[2] + .02), out), (T(b + 1.74), P(0, .10, H[2] + .006), out), (T(b + 1.90), H, out)])
+
+        rest_ = np.array([home[0] - g * .62, home[1] + e * .1])
+        pk = self.enter if ready is None else ready
+        self.discs += [(*xy(N2), -1e9 if not late_ else U - 7.2, T(5.55)), (*xy(O[0]), T(1.30), T(3.05)), (*xy(D), T(4.98), 1e9), (*xy(O[1]), T(B0[1] + 1.30), T(7.8)), (*xy(P2(-.12, 2.02)), T(8.5), 1e9)] + ([(*xy(rest_), -1e9, pk + 3.0)] if len(self.spots) else [])
+        # ==== the wheel man
+        R1 = P1(1.10, 1.62)
+        A1, A2 = P1(.20, .98), P2(.20, .98)
+        S_d, S_n = P2(2.05 + more, 2.12), P2(1.50 + more, 1.62)                  # where he stands to drop the one and take the other
+        path = [(self.T0 - 40, *home), (U - (4.5 if late_ else 3.45), *home), (U - 2.45, *turn(g, .15)), (U - 1.35, *turn(-g, .15)), (U - .45, *xy(R1)), (T(.90), *xy(R1)), (T(1.36), *xy(A1)), (T(2.62), *xy(A1)),
+                (T(2.86), *xy(P1(.44, 1.36))), (T(3.12), *xy(P1(.46, 1.40))), (T(3.72), *turn(s1, .25)), (T(4.28), *turn(s2, .25)), (T(4.72), *xy(S_d)), (T(4.98), *xy(S_d)), (T(5.22), *xy(S_n)), (T(5.44), *xy(S_n)),
+                (T(5.88), *xy(P2(.55, 1.36))), (T(6.10), *xy(A2)), (T(7.36), *xy(A2)), (T(7.62), *xy(P2(.42, 1.40))), (T(7.88), *xy(P2(.42, 1.44))), (T(8.45), *xy(P2(.56, 2.36))), (T(8.95), *xy(P2(.74, 2.50))), (Dn + 60, *xy(P2(.76, 2.52)))]
+        at_ = lambda x: np.array([np.interp(x, [q[0] for q in path], [q[i] for q in path]) for i in (1, 2)])
+        look = [(U - .5, C[0]["H"]), (T(2.55), C[0]["H"]), (T(2.84), O[0]), (T(3.14), O[0]), (T(4.70), D), (T(4.98), D), (T(5.20), N2), (T(5.46), N2), (T(5.80), C[1]["H"]), (T(7.30), C[1]["H"]), (T(7.60), O[1]), (Dn + 60, O[1])]
+        p, rig = self.man(path, [(self.T0 - 40, -g * math.pi / 2)] + [(q, yaw(at_(q), b)) for q, b in look], start=ready, held=[(T(7.62), T(8.6))])
         f, l = self.body_axes(p)
-        carry, held = np.c_[p.xy, np.full(len(t), .95)] + f * (.20 + c1["w2"]), pf.nrm(f + [0, 0, .12])
-
-        rest = np.array([home[0] - g * .62, home[1] + e * .1, c1["w2"]])
+        S = lambda *q: pf.track(t, [(self.T0 - 2.5, q[0]), (self.T0 - 1.5, q[1]), (U - 3.6, q[1]), (U - 3.2, q[2]), (U - .7, q[2]), (U - .35, q[3])] + [(T(a), v) for a, v in zip(
+            (.88, 1.12, 1.40, 1.96, 2.40, 2.58, 2.80, 3.00, 3.26, 4.44, 4.76, 4.98, 5.18, 5.38, 5.66, 6.00, 6.22, 6.72, 7.16, 7.34, 7.64, 7.86, 8.30, 8.90), q[4:])])
+        #        waits, runs, ready  .88  1.12 1.40 1.96 2.40 2.58 2.80 3.00 3.26 4.44 4.76 4.98 5.18 5.38 5.66 6.00 6.22 6.72 7.16 7.34 7.64 7.86 8.30 8.90
+        down = S(0, .11, 0, .15, .15, .16, .46, .47, .46, .20, .26, .26, .02, .02, .22, .26, .22, .24, .02, .20, .46, .47, .46, .22, .38, .34, .16, 0)
+        lean = S(.1, .45, .05, .20, .22, .45, .60, .62, .60, .72, 1.20, 1.10, .02, .02, .85, 1.15, 1.10, 1.12, .05, .45, .60, .62, .60, .75, 1.15, 1.0, .55, .1)
+        wide = S(0, .6, 0, .55, .50, .1, .30, .30, .30, .5, .85, .8, 0, 0, .6, .8, .7, .8, .1, .1, .30, .30, .30, .45, .45, .40, .2, .1)
+        # a wheel in his arms: tilted, its face to him, the tyre on his hip, both hands in the spokes
+        step = np.sin(np.cumsum(p.speed) * (t[1] - t[0]) * 4.6)[:, None] * np.clip(p.speed / 2.5, 0, 1)[:, None] if hasattr(p, "speed") else 0
+        hug_x = np.c_[p.xy, 1.03 - .85 * down] + f * (.17 + .8 * R + .6 * w2 - .02) + l * .05 + step * np.array([0, 0, .018])
+        hug_a = nose(-f * .62 + up_ * .78 + l * .10 + step * l * .06)
 
         def way(keys, *spans):
-            """keys (time, place, outer face); spans: when he carries it instead"""
+            """keys (time, place, outer face); spans: when it's in his arms instead"""
             X, A = pf.track(t, [(q[0], q[1]) for q in keys]), pf.track(t, [(q[0], q[2]) for q in keys])
             w = np.zeros(len(t))
             for a0, a1, b0, b1 in spans:
                 w = np.maximum(w, pf.ease(t, a0, a1) * (1 - pf.ease(t, b0, b1)))
-            return X * (1 - w[:, None]) + carry * w[:, None], pf.nrm(A * (1 - w[:, None]) + held * w[:, None] + 1e-6)
-
-        def mount(P, O, N, H, out, q, x0):
-            """(old wheel's keys, new wheel's keys) of one corner, x0: when the old one starts to move"""
-            up = pf.nrm(out + [0, 0, .5])
-            sd = pf.nrm(out + [0, 0, 1.2])
-            old = [(T(x0), H, out), (T(x0 + .42), P(0, .50, H[2] - .02), out), (T(x0 + .66), P(q * .46, .66, .50), up), (T(x0 + .98), O, flat)]
-            new = [(T(x0 + 1.12), N, flat), (T(x0 + 1.50), P(q * .42, .98, .46), sd), (T(x0 + 1.80), P(q * .05, .55, H[2] + .01), out), (T(x0 + 2.0), P(0, .30, H[2]), out), (T(x0 + 2.15), H, out)]
-            return old, new
-        o1, n1 = mount(P1, O1, N1, c1["H"], out1, 1.0, .66)
-        o2, n2 = mount(P2, O2, N2, c2["H"], out2, -1.0, 6.02)
-        old1, old1a = way(o1 + [(T(3.0), O1, flat), (T(5.3), D, flat)], (T(3.0), T(3.35), T(5.05), T(5.45)))
-        new1, new1a = way([(U - 40, N1, flat)] + n1, (U - 41, U - 40.5, U - 1.75, U - 1.05))
+            w = w[:, None]
+            hop = np.sin(np.clip(w, 0, 1) * np.pi) * .05
+            return X * (1 - w) + hug_x * w + hop * up_, nose(A * (1 - w) + hug_a * w)
+        rest = np.array([home[0] - g * .62, home[1] + e * .1, w2])
+        X1, F1 = way(new[0], (U - 41, U - 40.5, T(1.00), T(1.36)))
         if len(self.spots):                                      # it lies ready where he'll stand
-            w = (pf.ease(t, self.pick, self.pick + .7) * (t < U - 1.8) + (t >= U - 1.8))[:, None]
-            new1, new1a = rest * (1 - w) + new1 * w, pf.nrm(flat * (1 - w) + new1a * w + 1e-7)
-        old2, old2a = way(o2)
-        new2, new2a = way([(U - 40, N2, flat)] + n2)
-        down = pf.track(t, [(U - 2.0, 0.0), (U - 1.45, .46), (U - .9, .42), (U - .3, .40), (T(.9), .40), (T(1.5), .46), (T(1.8), .46), (T(2.3), .30), (T(2.65), .38), (T(2.85), .38), (T(3.05), .45), (T(3.4), .04),
-                            (T(4.9), .04), (T(5.3), .46), (T(5.5), .42), (T(5.75), .20), (T(6.0), .40), (T(6.4), .40), (T(6.95), .46), (T(7.25), .46), (T(7.7), .30), (T(8.0), .38), (T(8.25), .38), (T(8.8), 0.0)])
-        both, hands = {"L": 1.0, "R": -1.0}, []
-        seg = [(max(self.T0 - 40, self.pick + .3), U - 1.0, new1, new1a), (T(.48), T(1.62), old1, old1a), (T(1.74), T(2.82), new1, new1a), (T(2.98), T(5.47), old1, old1a), (T(5.88), T(7.0), old2, old2a), (T(7.12), T(8.2), new2, new2a)]
-        for h, sgn in both.items():
-            grips = []
-            for a, b, X, A in seg:
-                L = pf.nrm(l - (l * A).sum(1, keepdims=True) * A)
-                u = pf.nrm(np.array([0, 0, 1.0]) - A * A[:, 2:3] + f * .001)
-                low = np.clip(1 - np.abs(A[:, 2:3]) * 1.3, 0, 1)                 # upright: one hand lower than the other
-                grips.append((a, b, X + L * sgn * c1["R"] * .90 + A * c1["w2"] * .35 + u * low * (-.10 if sgn > 0 else .10) * c1["R"] * 2))
-            hands.append((h, *follow(t, grips)))
-        p.crouch(down, .30 + 1.05 * down, np.clip(down / .15, 0, 1), hands=hands)
-        for hand_ in hands:
-            p.reach(*hand_)
-        eyes = pf.track(t, [(U - 1.5, N1), (U - .3, c1["H"]), (T(1.2), c1["H"]), (T(1.6), N1), (T(2.1), c1["H"]), (T(2.9), O1), (T(5.0), D), (T(5.7), c2["H"]), (T(6.6), O2), (T(7.2), N2), (T(7.7), c2["H"])])
-        p.look(eyes, pf.ease(t, U - 2.2, U - 1.6) * (1 - .9 * pf.ease(t, T(3.3), T(3.6)) * (1 - pf.ease(t, T(4.7), T(5.0)))) * (1 - .5 * pf.ease(t, Dn, Dn + 1)))
+            w = (pf.ease(t, self.pick, self.pick + .6) * (t < U - 1.8) + (t >= U - 1.8))[:, None]
+            X1, F1 = rest * (1 - w) + X1 * w, nose(flat * (1 - w) + F1 * w)
+        X1o, F1o = way(old[0] + [(T(2.92), O[0], flat), (T(4.98), D, flat)], (T(2.98), T(3.28), T(4.62), T(4.97)))
+        X2, F2 = way([(U - 40, N2, flat), (T(5.36), N2, flat)] + new[1], (T(5.38), T(5.68), T(5.80), T(6.08)))
+        if late_ and len(self.spots):                            # somebody brings the other one out when the front's done
+            X2, F2 = self.runner(X2, F2, N2, U - 6.6, R, w2)
+        X2o, F2o = way(old[1] + [(T(7.74), O[1], flat), (T(8.45), P2(-.10, 1.98, w2 + .10), nose(flat + np.array([-s2 * .28, 0, 0]))), (T(8.75), P2(-.12, 2.02, w2), flat)])
+
+        def grips(X, A, sgn):
+            """both hands on the tread: at the sides when he looks at the wheel's face, round the front, one low and one high, when he hugs it"""
+            L = nose(l - (l * A).sum(1, keepdims=True) * A)
+            u = nose(up_ - A * A[:, 2:3] + f * .001)
+            lies = np.abs(A[:, 2:3])
+            ang = np.clip(1 - lies * 1.3, 0, 1) * (-.30 if sgn > 0 else .34)
+            a_ = nose(L * sgn * np.cos(ang) + u * np.sin(ang))
+            h = np.clip((np.abs((A * l).sum(1, keepdims=True)) - .45) / .35, 0, 1)
+            b_ = f * .80 + up_ * .60 if sgn > 0 else f * .50 - up_ * .86
+            r = a_ * (1 - h) + b_ * h
+            r = nose(r - (r * A).sum(1, keepdims=True) * A)
+            po = (f * (1.1 - lies) - up_ * .9 * lies) * (1 - h) - l * sgn * h
+            return X + r * (R + .004) + A * sgn * .05 * h, -r, nose(po), .38
+
+        def spoke(X, A, sgn=0.0):
+            """a hand through the spokes"""
+            f_ = nose(f - (f * A).sum(1, keepdims=True) * A)
+            l_ = nose(l - (l * A).sum(1, keepdims=True) * A)
+            return X + A * (w2 - .02) - f_ * (.185 if not sgn else .06) + l_ * sgn * .165, -A, nose(f_ - l_ * sgn * .5), .95
+        air = np.c_[p.xy, np.full(len(t), 1.02)] + l * .66 + f * .05     # the free arm, for balance
+        seg = {"L": [], "R": []}
+        for h, sgn in (("L", 1.0), ("R", -1.0)):
+            seg[h].append((max(self.T0 - 40, self.pick + .3), T(1.08), *spoke(X1, F1, sgn)))
+            seg[h].append((T(1.26), T(1.98), *grips(X1, F1, sgn)))
+            seg[h].append((T(2.93), T(4.95), *spoke(X1o, F1o, sgn)))
+            seg[h].append((T(5.33), T(5.90), *spoke(X2, F2, sgn)))
+            seg[h].append((T(6.06), T(6.72), *grips(X2, F2, sgn)))
+            seg[h].append((T(7.70), T(8.72), *(spoke(X2o, F2o) if h == "R" else (air, -up_, l, .12))))
+        p.work(down, lean, np.clip(down / .06, 0, 1), [dict(s=h, **follow(t, seg[h], .20)) for h in "LR"], knee=False, wide=wide)
+        eyes = pf.track(t, [(q, b) for q, b in look])
+        go = lambda a, b: pf.ease(t, T(a), T(a + .2)) * (1 - pf.ease(t, T(b - .2), T(b)))
+        p.look(eyes, pf.ease(t, U - 1.2, U - .6) * (1 - .9 * go(3.2, 4.6)) * (1 - .5 * pf.ease(t, Dn, Dn + 1)))
         self.done(p, rig)
 
-        # ---- the gun
-        B1, B2 = P1(-.66, .66), P2(.64, .66)
-        path = [(self.T0 - 40, home[0] + g * .1, home[1] - e * .85), (U - 5.6, home[0] + g * .1, home[1] - e * .85), (U - 4.4, *turn(g)), (U - 3.2, *turn(-g)), (U - 2.4, *xy(P1(.5, 1.9))), (U - 1.5, *xy(B1)), (T(3.35), *xy(B1)),
-                (T(3.95), *xy(P1(.75, 1.55))), (T(4.35), *turn(s1)), (T(5.0), *turn(s2)), (T(5.4), *xy(B2)), (T(8.75), *xy(B2)), (T(9.2), *xy(P2(.75, 1.35))), (Dn + .8, *xy(P2(.85, 1.7))), (Dn + 60, *xy(P2(.85, 1.8)))]
-        face = [(self.T0 - 40, -g * math.pi / 2), (U - 1.6, yaw(B1, c1["H"])), (T(3.35), yaw(B1, c1["H"])), (T(5.4), yaw(B2, c2["H"])), (Dn + 60, yaw(B2, c2["H"]))]
-        p, rig = self.man(path, face, start=ready)
+        # ==== the gun
+        B = [c["at"](-.60, .84) for c in C]
+        back = [c["at"](-.74, 1.16) for c in C]
+        path = [(self.T0 - 40, home[0] + g * .1, home[1] - e * .85), (U - (4.8 if late_ else 3.75), home[0] + g * .1, home[1] - e * .85), (U - 2.75, *turn(g)), (U - 1.75, *turn(-g)), (U - 1.0, *xy(P1(.55, 1.50))), (U - .42, *xy(B[0]))]
+        for q, b in enumerate(B0):
+            path += [(T(b + .66), *xy(B[q])), (T(b + 1.10), *xy(back[q])), (T(b + 1.40), *xy(back[q])), (T(b + 1.78), *xy(B[q])), (T(b + 2.62), *xy(B[q]))]
+            if q == 0:
+                path += [(T(2.90), *xy(P1(.02, .74))), (T(3.14), *xy(P1(.70, .80))), (T(3.50), *turn(s1)), (T(3.98), *turn(s2)), (T(4.36), *xy(P2(.45, 1.36))), (T(4.68), *xy(B[1]))]
+        path += [(T(7.75), *xy(P2(-.72, 1.25))), (Dn + .8, *xy(P2(-.98, 1.5))), (Dn + 60, *xy(P2(-1.0, 1.55)))]
+        face, eye = [(self.T0 - 40, -g * math.pi / 2)], []
+        for q, b in enumerate(B0):
+            h = C[q]["H"]
+            face += [(T(b - .25), yaw(B[q], h)), (T(b + .70), yaw(B[q], h)), (T(b + 1.12), yaw(back[q], O[q])), (T(b + 1.38), yaw(back[q], O[q])), (T(b + 1.70), yaw(B[q], h)), (T(b + 2.62), yaw(B[q], h))]
+            eye += [(T(b - .3), h), (T(b + .72), h), (T(b + 1.15), O[q]), (T(b + 1.40), O[q]), (T(b + 1.70), h), (T(b + 2.55), h)]
+        p, rig = self.man(path, face + [(Dn + 60, yaw(B[1], C[1]["H"]))], start=ready)
         f, l = self.body_axes(p)
         nut = lambda c, more: c["H"] + [c["s"] * (c["w2"] - .03 + .20 + more), 0, 0]
-        keys, buzz = [], np.zeros(len(t), bool)
-        ready = {1: P1(-.34, .62, .52), 2: P2(.34, .62, .52)}
-        for c, i, spans in ((c1, 1, ((-.10, .52), (2.82, 3.22))), (c2, 2, ((5.50, 5.90), (8.18, 8.62)))):
-            for a, b in spans:
-                keys += [(T(a - .38), ready[i]), (T(a - .12), nut(c, .10)), (T(a), nut(c, 0)), (T(b), nut(c, 0)), (T(b + .10), nut(c, .10)), (T(b + .32), ready[i])]
-                buzz |= (t > T(a)) & (t < T(b))
-        G = pf.track(t, keys)
-        d = pf.track(t, [(T(3.9), [-s1, 0, 0]), (T(4.6), [-s2 * .3 - s1 * .3, -e, 0]), (T(5.2), [-s2, 0, 0])])
-        w = np.maximum(1 - pf.ease(t, U - 1.5, U - .8), pf.ease(t, T(3.4), T(3.7)) * (1 - pf.ease(t, T(5.0), T(5.35))))
-        w = np.maximum(w, pf.ease(t, T(8.75), T(9.1)))
-        G = G * (1 - w[:, None]) + (np.c_[p.xy, np.full(len(t), .98)] + f * .36 - l * .02) * w[:, None]
-        d = pf.nrm(d * (1 - w[:, None]) + (f + l * .5 + [0, 0, -.25]) * w[:, None] + 1e-6)
-        G, d = self.laid(p, G, d, (home[0] + g * .1 - g * .35, home[1] - e * .85, 1.12), (0, .25, -1.0), .07)
+        keys, dirs, buzz = [], [], np.zeros(len(t), bool)
+        low = np.c_[p.xy, np.full(len(t), .74)] + f * .24 - l * .27          # by his hip when he runs, and while he has the wheel in the other hand
+        away = np.zeros(len(t))
+        for q, (c, b) in enumerate(zip(C, B0)):
+            for a, z in ((b, b + .62), (b + 2.02, b + 2.62)):
+                keys += [(T(a - .30), c["at"](-.22, .60, .50)), (T(a - .08), nut(c, .08)), (T(a), nut(c, 0)), (T(z), nut(c, 0)), (T(z + .08), nut(c, .10)), (T(z + .26), c["at"](-.26, .66, .52))]
+                buzz |= (t > T(a)) & (t < T(z))
+            dirs += [(T(b - .3), [-c["s"], 0, 0]), (T(b + 2.7), [-c["s"], 0, 0])]
+            away = np.maximum(away, pf.ease(t, T(b + .72), T(b + .94)) * (1 - pf.ease(t, T(b + 1.55), T(b + 1.82))))
+        away = np.maximum.reduce([away, 1 - pf.ease(t, U - .62, U - .22), pf.ease(t, T(2.72), T(2.95)) * (1 - pf.ease(t, T(4.36), T(4.60))), pf.ease(t, T(7.46), T(7.75))])
+        G, d = pf.track(t, keys), pf.track(t, dirs)
+        w = away[:, None]
+        G = G * (1 - w) + low * w
+        d = nose(d * (1 - w) + (f * .75 + l * .15 - up_ * .55) * w)
+        put = (home[0] + g * .1 - g * .52, home[1] - e * .85, .058)
+        G, d = self.laid(p, G, d, put, (-g * .55, e * .8, 0), .058, True)
         G = G + buzz[:, None] * np.random.default_rng(self.seed).normal(0, .0035, (len(t), 3))
         y_ = pf.nrm(np.cross(self.at([.02, 0, 1.0]), d))
-        Rg = np.stack([d, y_, np.cross(d, y_)], -1)
-        down = pf.track(t, [(U - 1.5, 0.0), (U - .8, .42), (T(3.3), .42), (T(3.65), .03), (T(5.05), .03), (T(5.4), .42), (T(8.7), .42), (T(9.05), 0.0)])
-        X = G + np.einsum("kij,j->ki", Rg, [.03, 0, .065])
-        up = pf.ease(t, T(8.95), T(9.2)) * (1 - pf.ease(t, Dn + .5, Dn + 1.0))    # hand up: done
-        hi = np.c_[p.xy, np.full(len(t), 1.95)] + f * .15 + l * .32
-        hands = (("R", G + np.einsum("kij,j->ki", Rg, [-.105, 0, -.12]), p.hold), ("L", X * (1 - up[:, None]) + hi * up[:, None], p.hold))
-        p.crouch(down, .25 + 1.0 * down, np.clip(down / .12, 0, 1), hands=hands)
-        for hand_ in hands:
-            p.reach(*hand_)
-        eyes = pf.track(t, [(T(3.2), c1["H"]), (T(4.2), c2["H"])])
-        p.look(eyes, pf.ease(t, U - 2.2, U - 1.6) * (1 - .7 * pf.ease(t, Dn, Dn + 1)))
+        z_ = np.cross(d, y_)
+        lies = (1 - p.hold) * math.pi / 2 if len(self.spots) else 0 * t           # (on its side)
+        cl, sl = np.cos(lies)[:, None], np.sin(lies)[:, None]
+        y_, z_ = y_ * cl + z_ * sl, z_ * cl - y_ * sl
+        Rg = np.stack([d, y_, z_], -1)
+        rg = lambda v: np.einsum("kij,j->ki", Rg, np.array(v, float))
+        # the left hand: on the gun, on the car when he gets there, on the wheel, up in the air when it's done
+        left = [(max(self.T0 - 40, self.pick + .3), U - .75, G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62)]
+        for q, (c, b, (X, A)) in enumerate(zip(C, B0, ((X1o, F1o), (X2o, F2o)))):
+            car = np.array(c["at"](-.34, -.03, 0))
+            near_ = self.skin[np.linalg.norm(self.skin[:, :2] - car[:2], axis=1) < .13]
+            car[2] = float(near_[:, 2].max()) + .062 if len(near_) else .80
+            left.append((T(b - .52), T(b - .14), V(car), -up_, nose(np.array([-c["s"], 0, -.1])), .10))
+            left.append((T(b + .02), T(b + .60), G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62))
+            u = nose(up_ - A * A[:, 2:3] - f * np.abs(A[:, 2:3]))
+            left.append((T(b + .74), T(b + 1.33), X + A * (w2 - .02) + u * .185, -A, nose(-u - (-u * A).sum(1, keepdims=True) * A), .95))
+            left.append((T(b + 1.98), T(b + 2.60), G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62))
+            if q == 0:
+                left.append((T(2.98), T(4.20), np.c_[p.xy, np.full(len(t), 1.02)] + l * .34 + f * (.16 + .20 * np.sin(t * 8.5))[:, None], -l, f, .55))      # (that arm swings)
+        left.append((T(7.85), Dn + .6, np.c_[p.xy, np.full(len(t), 2.02)] + f * .18 + l * .42, f, up_, .05))
+        S = lambda *q: pf.track(t, [(self.T0 - 2.5, q[0]), (self.T0 - 1.5, q[1] + .05), (U - 3.9, q[1] + .05), (U - 3.5, 0.0), (U - 1.0, 0.0)] + [(T(b + a), v) for b in B0 for a, v in zip((-.34, -.06, .62, .80, 1.08, 1.36, 1.62, 1.86, 2.58, 2.84), q[2:])] + [(T(7.95), 0.0)])
+        #              -.34 -.06  .62  .80 1.08 1.36 1.62 1.86 2.58 2.84
+        down = S(0, .06, .10, .25, .27, .16, .20, .34, .34, .42, .42, .05)
+        lean = S(.1, .25, .55, 1.12, 1.15, .80, .88, 1.10, .85, .82, .82, .30)
+        wide = S(0, 0, .6, 1.0, 1.0, .8, .9, .9, .3, 0, 0, 0)
+        knee = np.zeros(len(t))
+        for b in B0:
+            knee = np.maximum(knee, ((t > T(b + 1.55)) & (t < T(b + 2.62))) * 1.0)
+        bow = self.stoop(p)
+        down, lean = np.maximum(down, .40 * bow), np.maximum(lean, .95 * bow)
+        p.work(down, lean, np.clip(down / .06, 0, 1), [dict(s="R", X=G + rg([-.122, -.021, -.11]), w=np.maximum(p.hold, np.clip(bow * 1.6, 0, 1)), palm=rg([0, 1.0, 0]), point=rg([1.0, 0, -.25]), grip=1.0),
+                                                       dict(s="L", **follow(t, left, .18))], knee=knee, wide=wide)
+        p.look(pf.track(t, eye), pf.ease(t, U - 1.7, U - 1.0) * (1 - .9 * pf.ease(t, T(2.75), T(2.95)) * (1 - pf.ease(t, T(4.2), T(4.45)))) * (1 - .7 * pf.ease(t, Dn, Dn + 1)))
         self.done(p, rig)
         gun = _obj("lmu_wheel_gun", gun_mesh(), self.coll)
         key_thing(gun, self.fr, G, Rg, self.J)
@@ -816,14 +1000,14 @@ class Stop:
         self.hang(gun, (-.12, 0, -.24), ro, .42, .0125, "lmu_gun_hose", (.72, .60, .02))
 
         # ---- the wheels: the car's own is gone while it has none on, or a copy
-        for c, X, A, Xn, An, x0 in ((c1, old1, old1a, new1, new1a, .66), (c2, old2, old2a, new2, new2a, 6.02)):
-            a, b = T(x0), T(x0 + 2.15)
+        for c, b0, X, A, Xn, An in ((C[0], B0[0], X1o, F1o, X1, F1), (C[1], B0[1], X2o, F2o, X2, F2)):
+            a, b = T(b0 + .72), T(b0 + 1.90)
             self.wheel_copy(c, X, A, near(a), "old", a, 1e9)
             self.wheel_copy(c, Xn, An, near(b), "new", -1e9, b)
             for o in c["src"]:
                 shown(o, (1 + (a - self.t0) * self.fps, 1 + (b - self.t0) * self.fps), self.n, inside=False)
-            f = lambda q: 1 + (q - self.t0) * self.fps
-            tyre_look.changed(c["src"], f(b), f(self.Tgo + 1.0), 6.0 * self.fps)
+            q = lambda x: 1 + (x - self.t0) * self.fps
+            tyre_look.changed(c["src"], q(b), q(self.Tgo + 1.0), 6.0 * self.fps)
 
 
 BOOM = 2.95
@@ -955,25 +1139,32 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
                 if back is None:
                     continue
                 y = np.array([*back, 0])
+            pt = np.concatenate([x[1] for x in crash.skin(root, objs)])
+            W = crash.wheels(root, objs, n)
+            if len(W) < 4:
+                continue
+            own = plan_of(car, stop, pt, W, hall)
+            if here:
+                f_ = jack.settle(root, objs, W, P, Q, stop, own.lifts, t0, fps, n, animate, cam)
+                if f_ is not None:
+                    p, y = P[f_] * 1.0, crash.qrot(Q[f_], np.array([0, 1.0, 0]))
             gz = ground(p[0], p[1], p[2])
             ya = math.atan2(-y[0], y[1])
             J = np.eye(4)
             J[:2, :2] = [[math.cos(ya), -math.sin(ya)], [math.sin(ya), math.cos(ya)]]
             J[:3, 3] = [p[0], p[1], gz]
-            pt = np.concatenate([x[1] for x in crash.skin(root, objs)])
             ends = np.percentile(pt[:, 1], .3), np.percentile(pt[:, 1], 99.7)
-            W = crash.wheels(root, objs, n)
-            if len(W) < 4:
-                continue
             g = (hall and float(np.sign((np.linalg.inv(J) @ hall["M"][:, 3])[0]))) or (lane and lane(p[:2], J[:2, 0], J[:2, 1])) or -1.0
             coll = bpy.data.collections.new(f"lmu_pit_{car.get('id')}")
             bpy.context.scene.collection.children.link(coll)
             c = team(objs, car)
+            dress.look_up(car.get("id"), objs)
             hub = {"F": np.mean([w[1] for w in W.values() if w[1][1] < 0], 0), "R": np.mean([w[1] for w in W.values() if w[1][1] >= 0], 0)}
             half = float(np.percentile(np.abs(pt[:, 0]), 99))
             pt = pt + [0, 0, np.mean([w[2] - w[1][2] for w in W.values()])]          # (standing on its wheels)
             st = Stop(root, objs, car, stop, J, g, t0, fps, n, c, hub, ends, half, pt, coll, rig_at(J, g) if rig_at else None)
-            st.PQ = (P, Q)
+            st.PQ, st.lift = (P, Q), jack.LIFT
+            st.ups, st.lifts, st.tyres_at = own.ups, own.lifts, own.tyres_at
             if hall and hall["spots"]:
                 I = np.linalg.inv(J) @ hall["M"]
                 for x, y_, w, sits in hall["spots"]:
@@ -981,40 +1172,82 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
                     st.spots.append((v[0], v[1], w + math.atan2(I[1, 0], I[0, 0]), sits))
                 st.gate = tuple((I @ np.array([0, q, 0, 1.0]))[:2] for q in (-.5, .5))
             st.W = W
-            up = stop[2][-1]
-            st.mend = list(stop[5]) if len(stop) > 5 and os.environ.get("LMU_REPAIR", "1") != "0" else []
-            if st.mend and up[1] - up[0] < 15:
-                st.mend = []
-            st.four = four = up[1] - up[0] > (30 if st.mend else 6)
+            up, proto = own.ups[-1], own.proto
+            st.mend, st.four = own.mend, own.four
+            four = st.four
             if st.mend:
-                proto = float(np.percentile(pt[np.abs(pt[:, 0]) < .5][:, 2], 99)) < 1.2 and not re.search(r"gt3|gte", str(car.get("model")), re.I)
                 st.wing_gone = bool(((car.get("health") or {}).get("off") or [(0, 0)])[0][1] & 32) or any(b_ & 32 and t0 + f_ / fps < up[0] for f_, b_ in (car.get("health") or {}).get("off") or [])
-                st.mend = bodywork.kinds_for(st.mend, proto)
-                if four:
-                    st.tyres_at = up[1] - 10.4
                 if hall and hall["spots"]:
                     s_ = -float(np.sign(np.mean([q[0] for q in hall["spots"][:5]])) or 1.0)       # away from the chairs
                     I = np.linalg.inv(J) @ hall["M"]
                     st.den = (s_, I, float(np.sign((I[:3, :3] @ np.array([s_, 0, 0]))[1])))
-                    for j in range(2 * len(st.mend) + 1):        # and where some more wait
-                        v = I @ np.array([-s_ * (.35 + .55 * j), 1.45 + .35 * (j % 2), 0, 1.0])
+                    for j in range(5 * len(st.mend) + 2):        # and where some more wait
+                        v = I @ np.array([-s_ * (.30 + .52 * (j % 4) + .2 * (j // 4 % 2)), 1.45 + .30 * (j % 2) + .75 * (j // 4), 0, 1.0])
                         st.spots.append((v[0], v[1], math.pi * .98 + math.atan2(I[1, 0], I[0, 0]), False))
+            trip = push.plan(st, hall, st.mend, proto) if own.trip else None
+            if trip:                                             # nobody stands about where the car goes
+                for rig, body, x, y_ in hall["people"]:
+                    if abs(x) < 1.7:
+                        body.hide_render = body.hide_viewport = True
             st.booms()
             st.jacks()
             if four:                                             # (they have the chairs: they wait longest)
                 for end in "FR":
                     st.pair(end, W)
-            st.lance()
+            if trip:
+                trip[3]()
+            if st.lifts:
+                st.lance()
             st.fuel()
             st.screen()
-            for j, kind in enumerate(st.mend):
-                bodywork.change(st, kind, proto, up[0], (st.tyres_at - 1.6) if four else up[1] - .8, 4.5 * j, len(st.mend) > 1)
+            done_ = None
+            for j, kind in enumerate(sorted(st.mend, key=lambda q: q == "wing") if trip else st.mend):
+                if trip:
+                    trip[0].seed = st.seed + 40 + 10 * j
+                    late = kind == "tail" and "wing" in st.mend  # (the wing goes on when the tail's there)
+                    z_ = bodywork.change(trip[0], kind, proto, trip[1] if kind != "wing" or done_ is None else done_ + .2, trip[2] - (7.5 if late else 0), .5 * (kind == "nose"), False)
+                    done_ = z_ if kind == "tail" else done_
+                    continue
+                bodywork.change(st, kind, proto, own.ups[0][0] + .40, (st.tyres_at - 2.1) if four else stop[1] - 1.4, 4.5 * j, len(st.mend) > 1)
             put = True
             done += 1
             print(f"pit stop: car {car.get('id')} {stop[1] - stop[0]:.0f} s, " + ("fuel and tyres" if four else "fuel only") + f", garage on its {'left' if g > 0 else 'right'}", flush=True)
         if not put and hall and hall["spots"] and near < 60:
             waiting(hall, objs, car, fps, n)
     return done
+
+
+def plan_of(car, stop, pt, W, hall):
+    """what's done at a stop, and when the car is up on its jacks for it. The replay has it up (for new tyres 6 s and longer, for a
+    repair much longer) at the end of its stop; a crew has it up as long as they work at it.
+    LMU_FORCE_REPAIR=4:nose+wing: car 4 gets a new nose and wing, whatever the replay says (to look at them)."""
+    T0, Tgo = stop[0], stop[1]
+    up = max(stop[2], key=lambda q: q[1] - q[0]) if stop[2] else (Tgo - .6, Tgo - .6)
+    long_ = up[1] - up[0]
+    mend = list(stop[5]) if len(stop) > 5 and os.environ.get("LMU_REPAIR", "1") != "0" and long_ >= 15 else []
+    force = os.environ.get("LMU_FORCE_REPAIR", "")
+    if force.split(":")[0] == str(car.get("id")):
+        mend = force.split(":")[1].split("+")
+    pt = pt + [0, 0, np.mean([w[2] - w[1][2] for w in W.values()])]
+    proto = float(np.percentile(pt[np.abs(pt[:, 0]) < .5][:, 2], 99)) < 1.2 and not re.search(r"gt3|gte", str(car.get("model")), re.I)
+    four = long_ > (30 if mend else 6)
+    mend = bodywork.kinds_for(mend, proto) if mend else []
+    done = min(up[1], Tgo - .35)
+    tyres_at = done - 10.4 if mend and four else up[0] if four else Tgo - .6
+    trip = bool(mend and four and hall and hall.get("spots") and "tail" in mend and long_ > push.LIFT and os.environ.get("LMU_PUSH", "1") != "0")
+    if not mend:
+        lifts = [(up[0], done)] if four else []
+    elif trip:
+        lifts = [(max(up[0], T0 + 1.2), done)]
+    elif mend == ["nose"]:
+        ready = bodywork.front_times(T0 + .95, proto, not proto)["end"] + .5
+        if four:
+            lifts = [(T0 + .55, ready), (tyres_at - 1.15, done)] if tyres_at - 1.15 - ready > 6 else [(T0 + .55, done)]
+        else:
+            lifts = [(T0 + .55, min(ready, Tgo - 1.0))]
+    else:
+        lifts = [(T0 + .55, done if four else Tgo - .8)]
+    return types.SimpleNamespace(mend=mend, proto=proto, four=four, trip=trip, tyres_at=tyres_at, lifts=lifts, ups=lifts or [(Tgo - .6, Tgo - .6)])
 
 
 def team(objs, car):
@@ -1031,10 +1264,13 @@ def waiting(hall, objs, car, fps, n):
     """a crew with nothing to do: on their chairs in front of the screens, some on their feet"""
     rng = np.random.default_rng(int(car.get("id") or 0) + 900)
     c1, c2 = team(objs, car)
+    dress.look_up(car.get("id"), objs)
     key, M = str(car.get("id")), hall["M"]
     for i, (x, y, w, sits) in enumerate(hall["spots"]):
         rig, body = crowd_real.actor("Construction_Male_03", False, hall["coll"])
         body.data = suit("Construction_Male_03", c1, c2, key)
+        if dress.there():
+            dress.put(body)
         put_on(rig, helmet((.72, .62, .02), (.03, .03, .03), "fuel") if i == 6 else helmet(c1, c2, key), hall["coll"])
         C = crowd_real.clips("m", "sit" if sits else "idle")
         crowd_real.play(rig, [(C[rng.integers(len(C))], n / fps + 16)], fps, -rng.uniform(0, 14))
@@ -1097,13 +1333,13 @@ def garages(todo, track_objs, tv, lane):
         key = str(car.get("id"))
         spots = garage.fit(M, L, R, deep - .05, high, c, car.get("number"), driver(car), model_name(car), key, coll, tv or garage.screens({}),
                            wheel_set(root, objs, key), int(car.get("id") or 0) + 3)
-        out[id(car)] = dict(M=M, spots=spots, coll=coll)
+        out[id(car)] = dict(M=M, spots=spots, coll=coll, left=L, right=R, deep=deep, people=[])
         if near < 45:
             wide = 1 if R >= L else -1
             X = L if wide > 0 else R
             for x_, y_, w, kinds in ((-wide * (X - .98), rng.uniform(2.6, 4.4), wide * math.pi / 2, ("idle", "talk")), (rng.uniform(-.9, .9), deep - 2.0, math.pi + rng.uniform(-.3, .3), ("idle", "drink")),
                                      (-wide * (X - .95), 1.9, wide * math.pi * .55, ("film",)))[:3 if near < 28 else 2]:
-                casual(coll, M, x_, y_, w, kinds, c, key, rng, q)
+                out[id(car)]["people"].append(casual(coll, M, x_, y_, w, kinds, c, key, rng, q))
     print(f"garages: {len(got)} open, {len(out)} fitted out", flush=True)
     return out
 
@@ -1165,6 +1401,7 @@ def casual(coll, M, x, y, w, kinds, c, key, rng, q):
     C = crowd_real.clips(P[nm]["g"], *kinds) or crowd_real.clips(P[nm]["g"], "idle")
     crowd_real.play(rig, [(C[int(rng.integers(len(C)))], 600)], FPS[0], -float(rng.uniform(0, 14)))
     stand(rig, M, x, y, w)
+    return rig, body, x, y
 
 
 FPS = [30.0]

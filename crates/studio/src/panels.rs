@@ -1,6 +1,8 @@
 //! The LED panels on the cars' sides. The game draws them while it runs, so its files only have the unlit panel (32 x 24
 //! LEDs). As on the real cars since WEC 2025: the car's position in its class ("14th"), in the class's colour; in the pits
-//! the seconds it has been standing; and along the bottom, as in 2026, the energy it has left.
+//! a clock from the moment it came into the pit lane ("06.9", with a red P while it rolls and a green jack while it stands);
+//! on the
+//! first lap out its class; and along the bottom, as in 2026, the energy it has left, now and then on a screen of its own.
 
 use bevy::gltf::GltfMaterialName;
 use bevy::prelude::*;
@@ -38,42 +40,62 @@ fn energy_left(s: &CarStats, now: f32, t: f32) -> f32 {
 #[derive(Default)]
 pub struct Boards {
     class: HashMap<u8, (&'static str, [u8; 3])>,
-    /// when the car stood still in the pit lane: (from, to)
-    stands: HashMap<u8, Vec<(f32, f32)>>,
+    /// when the car was in the pit lane: (from, to, when it stood there)
+    pits: HashMap<u8, Vec<(f32, f32, Vec<(f32, f32)>)>>,
 }
 
 impl Boards {
     pub fn build(replay: &vcr::Replay, class: HashMap<u8, (&'static str, [u8; 3])>) -> Self {
-        let mut stands = HashMap::new();
+        let mut pits = HashMap::new();
         for (id, car) in &replay.cars {
-            let mut v: Vec<(f32, f32)> = Vec::new();
-            let mut open: Option<(f32, Vec3)> = None;
-            for s in &car.samples {
-                let p = crate::track::to_bevy(s.pos);
-                let still = s.in_pit_lane() && open.is_none_or(|o| o.1.distance(p) < 0.15);
-                match (&open, still) {
-                    (None, true) => open = Some((s.t, p)),
-                    (Some(o), false) => {
-                        if s.t - o.0 > 1.0 {
-                            v.push((o.0, s.t));
-                        }
-                        open = s.in_pit_lane().then_some((s.t, p));
+            let mut v: Vec<(f32, f32, Vec<(f32, f32)>)> = Vec::new();
+            let mut ago = 0;
+            for (i, s) in car.samples.iter().enumerate() {
+                while car.samples[ago].t < s.t - 0.3 {
+                    ago += 1;
+                }
+                if !s.in_pit_lane() {
+                    continue;
+                }
+                match v.last_mut() {
+                    Some(x) if s.t - x.1 < 2.0 => x.1 = s.t,
+                    _ => v.push((s.t, s.t, Vec::new())),
+                }
+                let (a, d) = (&car.samples[ago], s.t - car.samples[ago].t);
+                // (on its jacks the game slides it into place)
+                if ago < i && d < 1.5 && crate::track::to_bevy(a.pos).distance(crate::track::to_bevy(s.pos)) < 1.2 * d {
+                    let on = &mut v.last_mut().unwrap().2;
+                    match on.last_mut() {
+                        Some(x) if s.t - x.1 < 1.0 => x.1 = s.t,
+                        _ => on.push((s.t, s.t)),
                     }
-                    _ => {}
                 }
             }
-            stands.insert(*id, v);
+            // (from the start in there: it never came in)
+            let first = car.samples.first().map_or(0.0, |s| s.t);
+            v.retain(|x| x.0 > first + 1.0 && x.1 - x.0 > 3.0);
+            pits.insert(*id, v);
         }
-        Self { class, stands }
+        Self { class, pits }
     }
 
     /// (text, colour, LEDs of the energy bar) at a moment
     pub fn at(&self, stats: &HashMap<u8, CarStats>, id: u8, t: f32) -> (String, [u8; 3], u8) {
         let (class, colour) = self.class.get(&id).copied().unwrap_or(("hyper", [255, 30, 25]));
-        if let Some(s) = self.stands.get(&id).and_then(|v| v.iter().find(|s| s.0 <= t && t < s.1)) {
-            // (parked for good: the panel goes dark)
-            let sec = t - s.0;
-            return (if sec < 200.0 { format!("{}s", sec as u32) } else { String::new() }, [120, 225, 255], 0);
+        if let Some(s) = self.pits.get(&id).and_then(|v| v.iter().find(|s| s.0 <= t && t < s.1 + 4.0)) {
+            // it counts from the pit lane's entry to its exit and shows the total a moment longer (parked for good: the panel goes dark)
+            let sec = t.min(s.1) - s.0;
+            let sign = if s.2.iter().any(|x| x.0 <= t && t <= x.1 && x.1 - x.0 > 1.5) { 'j' } else { 'p' };
+            let text = match sec {
+                x if x < 99.95 => format!("{:04.1}{sign}", (x * 10.0).floor() / 10.0),
+                x if x < 900.0 => format!("{}{sign}", x as u32),
+                _ => String::new(),
+            };
+            return (text, [70, 200, 255], 0);
+        }
+        // before it has crossed the line for the first time: its class
+        if matches!(class, "hyper" | "gt3" | "lmp2" | "lmp3") && stats.get(&id).is_some_and(|s| s.crossings.first().is_none_or(|c| t < *c)) {
+            return (class.to_string(), colour, 0);
         }
         let Some(mine) = stats.get(&id).and_then(|s| progress_at(s, t)) else { return (String::new(), colour, 0) };
         let ahead = stats
@@ -82,7 +104,11 @@ impl Boards {
             .filter(|(_, s)| progress_at(s, t).is_some_and(|p| p > mine))
             .count();
         let ve = if matches!(class, "hyper" | "gt3") { stats.get(&id).map_or(0.0, |s| energy_left(s, mine, t)) } else { 0.0 };
-        (format!("{}", ahead + 1), colour, (ve * 30.0).ceil() as u8)
+        let ve = (ve * 30.0).ceil() as u8;
+        if ve > 0 && (t + id as f32 * 3.7).rem_euclid(24.0) < 3.0 {
+            return ("ve".to_string(), [70, 200, 255], ve);
+        }
+        (format!("{}", ahead + 1), colour, ve)
     }
 }
 
@@ -99,6 +125,24 @@ const FIGURES: [[&str; 14]; 10] = [
     ["..####..", ".######.", "###..###", "###..###", "###..###", ".######.", "..####..", ".######.", "###..###", "###..###", "###..###", "###..###", ".######.", "..####.."],
     ["..####..", ".######.", "###..###", "###..###", "###..###", "###..###", "###..###", ".#######", "..######", ".....###", ".....###", "###..###", ".######.", "..####.."],
 ];
+
+/// The tenths of the clock (6 x 9).
+const TENTHS: [[&str; 9]; 10] = [
+    [".####.", "######", "##..##", "##..##", "##..##", "##..##", "##..##", "######", ".####."],
+    ["..##..", ".###..", "####..", "..##..", "..##..", "..##..", "..##..", "######", "######"],
+    [".####.", "######", "##..##", "....##", "...##.", "..##..", ".##...", "######", "######"],
+    [".####.", "######", "....##", "....##", "..###.", "....##", "....##", "######", ".####."],
+    ["...##.", "..###.", "..###.", ".####.", "##.##.", "######", "######", "...##.", "...##."],
+    ["######", "######", "##....", "#####.", "######", "....##", "....##", "######", ".####."],
+    [".####.", "######", "##....", "#####.", "######", "##..##", "##..##", "######", ".####."],
+    ["######", "######", "....##", "...##.", "...##.", "..##..", "..##..", ".##...", ".##..."],
+    [".####.", "######", "##..##", "######", ".####.", "##..##", "##..##", "######", ".####."],
+    [".####.", "######", "##..##", "##..##", "######", ".#####", "....##", "######", ".####."],
+];
+
+/// In the pit lane: a P in a red disc. In its box: the green sign of a car on its jacks. (10 x 11: r, g = coloured, w = white)
+const SIGN_P: [&str; 11] = ["...rrrr...", "..rrrrrr..", ".rrwwwwrr.", "rrrwwrwwrr", "rrrwwrwwrr", "rrrwwwwrrr", "rrrwwrrrrr", "rrrwwrrrrr", ".rrwwrrrr.", "..rrrrrr..", "...rrrr..."];
+const SIGN_J: [&str; 11] = [".ggggggggg", ".ggggggggg", ".ggggggggg", "....ggg...", "....ggg...", "....ggg...", "....ggg...", "....ggg...", "...ggggg..", "..ggggggg.", ".ggggggggg"];
 
 /// The raised letters after them (4 x 7).
 fn letter(c: char) -> [&'static str; 7] {
@@ -122,9 +166,88 @@ fn ending(n: u32) -> &'static str {
     }
 }
 
+/// The energy left: ten blocks, as on the 2026 panels: the last one red-pink, two amber, the rest green. They go out from the right
+fn energy(out: &mut [[Option<[u8; 3]>; 32]; 24], ve: u8) {
+    for row in &mut out[17..23] {
+        for block in 0..(ve as usize).div_ceil(3).min(10) {
+            let c = match block {
+                0 => [255, 45, 110],
+                1 | 2 => [255, 190, 60],
+                _ => [30, 235, 150],
+            };
+            row[1 + block * 3] = Some(c);
+            row[2 + block * 3] = Some(c);
+        }
+    }
+}
+
+/// A battery cell with a bolt in it, and a drop: energy and fuel (9 x 12).
+const CELL: [&str; 12] = ["..#####..", "#########", "#########", "####.####", "###..####", "###..####", "##.....##", "####..###", "####..###", "####.####", "#########", "#########"];
+const DROP: [&str; 12] = ["....#....", "....#....", "...###...", "...###...", "..#####..", "..#####..", ".#######.", ".#######.", "#########", "#########", ".#######.", "..#####.."];
+
+/// Letters of the class: small (5 x 7) and big (8 x 14).
+fn small(c: char) -> [&'static str; 7] {
+    match c {
+        'H' => ["#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+        'Y' => ["#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."],
+        'P' => ["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
+        'E' => ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
+        'R' => ["####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"],
+        'L' => ["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
+        _ => ["#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"],
+    }
+}
+
+fn big(c: char) -> [&'static str; 14] {
+    match c {
+        'C' => ["..####..", ".######.", "###..###", "###..###", "###.....", "###.....", "###.....", "###.....", "###.....", "###.....", "###..###", "###..###", ".######.", "..####.."],
+        'A' => ["..####..", ".######.", "###..###", "###..###", "###..###", "###..###", "###..###", "########", "########", "###..###", "###..###", "###..###", "###..###", "###..###"],
+        'R' => ["######..", "#######.", "###..###", "###..###", "###..###", "###..###", "#######.", "######..", "######..", "###.##..", "###.###.", "###..##.", "###..###", "###..###"],
+        'G' => ["..####..", ".######.", "###..###", "###..###", "###.....", "###.....", "###.....", "###.####", "###.####", "###..###", "###..###", "###..###", ".######.", "..####.."],
+        'T' => ["########", "########", "..####..", "..####..", "..####..", "..####..", "..####..", "..####..", "..####..", "..####..", "..####..", "..####..", "..####..", "..####.."],
+        'P' => ["######..", "#######.", "###..###", "###..###", "###..###", "###..###", "#######.", "######..", "###.....", "###.....", "###.....", "###.....", "###.....", "###....."],
+        '2' => FIGURES[2],
+        _ => FIGURES[3],
+    }
+}
+
 /// Which LEDs are on, and in what colour. `ve` = LEDs of the energy bar along the bottom (0 = no bar).
 fn board(text: &str, colour: [u8; 3], ve: u8) -> [[Option<[u8; 3]>; 32]; 24] {
     let mut out = [[None; 32]; 24];
+    if text.ends_with(['p', 'j']) {
+        return clock(text);
+    }
+    if let "hyper" | "gt3" | "lmp2" | "lmp3" = text {
+        let (top, low) = match text {
+            "hyper" => ("HYPER", "CAR"),
+            "gt3" => ("LM", "GT3"),
+            "lmp2" => ("LM", "P2"),
+            _ => ("LM", "P3"),
+        };
+        for (line, y, w) in [(top, 1, 5), (low, 9, 8)] {
+            let x0 = (32 - (line.len() * (w + 1) - 1)) / 2;
+            for (k, c) in line.chars().enumerate() {
+                let rows: Vec<&str> = if w == 5 { small(c).to_vec() } else { big(c).to_vec() };
+                for (r, row) in rows.iter().enumerate() {
+                    for (q, _) in row.bytes().enumerate().filter(|q| q.1 == b'#') {
+                        out[y + r][x0 + k * (w + 1) + q] = Some(colour);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if text == "ve" {
+        for (rows, x0) in [(&CELL, 5), (&DROP, 18)] {
+            for (r, row) in rows.iter().enumerate() {
+                for (q, _) in row.bytes().enumerate().filter(|q| q.1 == b'#') {
+                    out[3 + r][x0 + q] = Some(colour);
+                }
+            }
+        }
+        energy(&mut out, ve);
+        return out;
+    }
     let Ok(n) = text.trim_end_matches("s").parse::<u32>() else { return out };
     let tail = if text.ends_with('s') { "" } else { ending(n) };
     let digits: Vec<usize> = n.to_string().bytes().map(|b| (b - b'0') as usize).collect();
@@ -151,18 +274,50 @@ fn board(text: &str, colour: [u8; 3], ve: u8) -> [[Option<[u8; 3]>; 32]; 24] {
         x += 5;
     }
     if ve > 0 {
-        // ten blocks, as on the 2026 panels: the last one red-pink, two amber, the rest green. They go out from the right
-        for row in &mut out[17..23] {
-            for block in 0..(ve as usize).div_ceil(3).min(10) {
-                let c = match block {
-                    0 => [255, 45, 110],
-                    1 | 2 => [255, 190, 60],
-                    _ => [30, 235, 150],
-                };
-                row[1 + block * 3] = Some(c);
-                row[2 + block * 3] = Some(c);
+        energy(&mut out, ve);
+    }
+    out
+}
+
+/// The clock of the pits: "06.9" with the tenths small and raised, the sign under them.
+fn clock(text: &str) -> [[Option<[u8; 3]>; 32]; 24] {
+    let mut out = [[None; 32]; 24];
+    const BLUE: [u8; 3] = [70, 200, 255];
+    let mut put = |x: i32, y: i32, row: &str, lean: i32| {
+        for (c, ch) in row.bytes().enumerate() {
+            let col = match ch {
+                b'#' => BLUE,
+                b'r' => [255, 25, 45],
+                b'g' => [50, 255, 150],
+                b'w' => [235, 250, 255],
+                _ => continue,
+            };
+            let cx = x + c as i32 + lean;
+            if (0..32).contains(&cx) && (0..24).contains(&y) {
+                out[y as usize][cx as usize] = Some(col);
             }
         }
+    };
+    let (time, sign) = text.split_at(text.len() - 1);
+    let (whole, tenth) = time.split_once('.').unwrap_or((time, ""));
+    let narrow = whole.len() > 2; // (from 100 s on there's no room for the tenths)
+    for (k, b) in whole.bytes().enumerate() {
+        let x = k as i32 * if narrow { 8 } else { 9 };
+        for (r, row) in FIGURES[(b - b'0') as usize].iter().enumerate() {
+            let row = if narrow { format!("{}{}", &row[..3], &row[4..]) } else { row.to_string() };
+            put(x, 6 + r as i32, &row, (13 - r as i32) / 5);
+        }
+    }
+    if let Some(d) = tenth.bytes().next() {
+        for y in [12, 13] {
+            put(18, y, "##", 1);
+        }
+        for (r, row) in TENTHS[(d - b'0') as usize].iter().enumerate() {
+            put(23, 1 + r as i32, row, (8 - r as i32) / 4);
+        }
+    }
+    for (r, row) in if sign == "j" { SIGN_J } else { SIGN_P }.iter().enumerate() {
+        put(22, 11 + r as i32, row, 0);
     }
     out
 }

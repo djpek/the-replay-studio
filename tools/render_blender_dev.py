@@ -5696,14 +5696,24 @@ def readable_uv(me, name="lmu_panel"):
     me.uv_layers[name].data.foreach_set("uv", uv.ravel())
 
 
-def side_panels(objs, panel, n, frames):
+def side_panels(objs, panel, n, frames, out_dir=None):
     """The LED panels on the car's sides, lit with what the studio worked out they say (crates/studio/src/panels.rs): one
-    picture for each thing said during the shot, switched on its frame."""
+    picture for each thing said during the shot, switched on its frame. In the pits it's a clock with tenths: a film then."""
     files, which = panel["files"], np.array(panel["frames"][:n] + panel["frames"][-1:] * max(0, n - len(panel["frames"])))
     if not len(which):
         return 0
     ext = {m.name for o in objs for m in (x.material for x in getattr(o, "material_slots", [])) if m and m.name.upper().startswith("DISPLAY_PANEL_EXT")}
-    made, dark = {}, None
+    made, dark, film = {}, None, None
+    if out_dir and len(set(which.tolist())) > 24:
+        d = os.path.join(out_dir, "panels", re.sub(r"\W+", "_", str(objs[0].name)) if objs else "car")
+        os.makedirs(d, exist_ok=True)
+        for k, i in enumerate(which.tolist()):
+            f = os.path.join(d, f"p_{k + 1:05d}.png")
+            if os.path.lexists(f):
+                os.remove(f)
+            os.symlink(files[i], f)
+        film = bpy.data.images.load(os.path.join(d, "p_00001.png"))
+        film.source = "SEQUENCE"
     for o in objs:
         for slot in getattr(o, "material_slots", []):
             m = slot.material
@@ -5727,7 +5737,14 @@ def side_panels(objs, panel, n, frames):
                         continue
                     last, at = None, nt.nodes.new("ShaderNodeUVMap")
                     at.uv_map = "lmu_panel"
-                    for i in sorted(set(which.tolist())):
+                    if film is not None:
+                        t = nt.nodes.new("ShaderNodeTexImage")
+                        t.image = film
+                        u_ = t.image_user
+                        u_.frame_duration, u_.frame_start, u_.frame_offset, u_.use_auto_refresh = len(which), int(frames[0]), 0, True
+                        nt.links.new(at.outputs[0], t.inputs["Vector"])
+                        last = t.outputs["Color"]
+                    for i in sorted(set(which.tolist())) if film is None else ():
                         t = nt.nodes.new("ShaderNodeTexImage")
                         t.image = bpy.data.images.load(files[i], check_existing=True)
                         nt.links.new(at.outputs[0], t.inputs["Vector"])
@@ -8017,8 +8034,12 @@ def pit_stops(shot, track_objs, cl):
     pics = {}
     if os.environ.get("LMU_GARAGE_TV", "1") != "0" and len(at) and np.linalg.norm(cam[::max(1, len(cam) // 80), None] - at[None], axis=2).min() < 45:
         try:
-            import pit_tv
-            pics = pit_tv.pages(shot)
+            # (the system's Python draws them: Blender's own has no PIL)
+            r_ = subprocess.run(["python3", os.path.join(os.path.dirname(os.path.abspath(__file__)), "pit_tv.py"), os.path.join(shot["out_dir"], "shot.json")],
+                                capture_output=True, text=True, timeout=1800)
+            if r_.returncode:
+                raise RuntimeError((r_.stderr.strip().splitlines() or ["?"])[-1])
+            pics = {k: tuple(v) for k, v in json.loads(r_.stdout.strip().splitlines()[-1]).items()}
         except Exception as e:  # noqa: BLE001
             print(f"garage screens: {type(e).__name__} {e}", flush=True)
     pitcrew.run(cars, shot, [crash.path_of(r, n_) for r, _o, _c in cars], lambda x, y, z: road_z(Vector((x, y, z)), z, True), animate, cam,
@@ -8431,7 +8452,7 @@ def build(shot):
                 apply_plate(copied, car["plate"])
             if car.get("panel"):
                 try:
-                    side_panels(copied, car["panel"], n, frames)
+                    side_panels(copied, car["panel"], n, frames, shot["out_dir"])
                 except Exception as e:  # noqa: BLE001
                     print(f"side panels failed: {e}", flush=True)
             if car.get("dash"):
