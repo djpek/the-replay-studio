@@ -334,8 +334,63 @@ def shell(root, objs, cut, front, skip, frame, deep=None, level=None, block=None
         if got is not None:
             piece.data.vertices.foreach_set("co", got.ravel())
             piece.data.update()
-        out.append((o, piece))
-    return out
+        out.append((o, piece, bool(paint.any()) and not inside and not engine))
+    return _tidy(out, root)
+
+
+def _tidy(out, root):
+    """bolts and strips that hang in the air beside the piece they'd come off with: gone. What's within a few centimetres of the big
+    parts, or of something that is, stays."""
+    G, L = .025, []
+    for n, (_o, q, big) in enumerate(out):
+        p = crash._car_points(q, crash.in_car(q, root))
+        ls, lt, _mi, lv = _polys(q.data)
+        if not len(ls):
+            continue
+        lab = _islands(p, ls, lt, lv, np.ones(len(ls), bool))
+        f = np.repeat(np.arange(len(ls)), lt)
+        names, idx = np.unique(lab, return_inverse=True)
+        idx = idx.ravel()
+        lo, hi = np.full((len(names), 3), 9e9), np.full((len(names), 3), -9e9)
+        np.minimum.at(lo, idx[f], p[lv])
+        np.maximum.at(hi, idx[f], p[lv])
+        nx = np.arange(len(lv)) + 1                              # along every edge a point each 2 cm
+        nx[ls + lt - 1] = ls
+        a, b = p[lv], p[lv[nx]]
+        k = np.clip(np.ceil(np.linalg.norm(b - a, axis=1) / .02), 1, 60).astype(int)
+        e = np.repeat(np.arange(len(lv)), k)
+        u = (np.arange(len(e)) - np.repeat(np.cumsum(k) - k, k)) / k[e]
+        w = np.floor((a[e] + (b[e] - a[e]) * u[:, None]) / G).astype(np.int64) + 4096
+        L.append((n, q, idx, np.linalg.norm(hi - lo, axis=1), w[:, 0] << 26 | w[:, 1] << 13 | w[:, 2], idx[f][e]))
+    if not L:
+        return [(o, q) for o, q, _b in out]
+    vox = np.unique(np.concatenate([q[4] for q in L]))
+    hit = np.zeros(len(vox), bool)
+    for _n, _q, _i, size, w, of in L:
+        hit[np.searchsorted(vox, w[size[of] > .45])] = True
+    nb = [x << 26 for x in (-1, 0, 1)]
+    nb = [x + (y << 13) + z for x in nb for y in (-1, 0, 1) for z in (-1, 0, 1) if x or y or z]
+    new = vox[hit]
+    for _ in range(200):
+        at = np.unique(np.concatenate([new + d for d in nb])) if len(new) else new
+        k = np.searchsorted(vox, at)
+        k = k[(k < len(vox))]
+        k = np.unique(np.searchsorted(vox, at[np.isin(at, vox, assume_unique=True)])) if len(at) else k
+        k = k[~hit[k]]
+        if not len(k):
+            break
+        hit[k] = True
+        new = vox[k]
+    lost = 0
+    for _n, q, idx, size, w, of in L:
+        ok = np.zeros(len(size), bool)
+        ok[of[hit[np.searchsorted(vox, w)]]] = True
+        if not ok.all() and ok.any():
+            crash._keep(q, np.flatnonzero(ok[idx]))
+            lost += int((~ok).sum())
+    if lost:
+        print(f"repair: {lost} loose bits left out", flush=True)
+    return [(o, q) for o, q, _b in out]
 
 
 def bonnet(root, objs, y0, high):
@@ -863,7 +918,7 @@ def change(st, kind, proto, a, b, lead, both):
     # ---- the pieces
     R = np.mean([w[2] for w in st.W.values()])
     wing = [o for o in st.objs if o.type == "MESH" and _is_wing(o, root)]
-    with_wing = kind == "wing" or kind == "tail" and proto
+    with_wing = kind == "wing" or kind == "tail" and (proto or "wing" not in st.mend)       # (it stands on the tail)
     if kind == "wing":
         got = []
     else:
@@ -1058,6 +1113,32 @@ def change(st, kind, proto, a, b, lead, both):
         else:
             pc.shown(o, (F(T["up"][0]), F(T["on"][1])), st.n, inside=False)
 
+    if not pc.DRY[0] and kind != "wing":                         # what stays on the car and was bent there is straightened out meanwhile
+        at_ = T["work"][0] + .7 * work if work else T["on"][1]
+        edge = st.hubs["F"][1] + .30 if front else st.hubs["R"][1] - .40
+        for o in list(st.objs):
+            new = _attr(o.data, "lmu_new") if o.type == "MESH" and o not in here and o not in wings and not o.hide_render else None
+            if new is None or not len(new):
+                continue
+            co, m = _co(o.data), crash.in_car(o, root)
+            y = co @ m[1, :3] + m[1, 3]
+            w = np.clip(((edge - y) if front else (y - edge)) / .25, 0, 1)
+            if np.abs((new - co) * w[:, None]).max() < 1.5e-3:
+                continue
+            h = o.copy()
+            h.name, h.data = o.name + "_mended", o.data.copy()
+            h.animation_data_clear()
+            h.data.vertices.foreach_set("co", (co + (new - co) * w[:, None]).astype(np.float32).ravel())
+            h.data.update()
+            s_ = h.data.attributes.get("lmu_scar")
+            if s_:
+                v_ = np.empty(len(w), np.float32)
+                s_.data.foreach_get("value", v_)
+                _worth(h.data, "lmu_scar", v_ * (1 - w))
+            for c_ in o.users_collection:
+                c_.objects.link(h)
+            pc.shown(h, (F(at_), 1e9), st.n)
+            pc.shown(o, (-1e9, F(at_)), st.n)
     for o in st.objs:                                            # no lamps without the piece they're in
         if base["open"] and here and (o.type == "LIGHT" or o.type == "MESH" and re.search(r"glo|flare|beam", o.name, re.I)):
             y = crash.in_car(o, root)[1, 3]

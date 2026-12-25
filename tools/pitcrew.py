@@ -1023,6 +1023,7 @@ class Stop:
 
 
 BOOM = 2.95
+PROTO = re.compile(r"a424|valkyrie|hybrid_v8|v-lmdh|cadillac|499p|gmr001|tipo6|sc63|oreca|9x8|_963|gr10|sgc|vandervell|lmp|ligier|jsp|duqueine|g61|adess", re.I)      # their nose and tail come off in one piece
 DRY = [False]           # only to see where everybody goes: nothing is built or keyed
 
 
@@ -1268,7 +1269,8 @@ def plan_of(car, stop, pt, W, hall):
     if force.split(":")[0] == str(car.get("id")):
         mend = force.split(":")[1].split("+")
     pt = pt + [0, 0, np.mean([w[2] - w[1][2] for w in W.values()])]
-    proto = float(np.percentile(pt[np.abs(pt[:, 0]) < .5][:, 2], 99)) < 1.2 and not re.search(r"gt3|gte", str(car.get("model")), re.I)
+    nm = str(car.get("model"))
+    proto = bool(PROTO.search(nm)) or not re.search(r"gt3|gte|gt4|cup|992s|challenge|camaro|c8r|rsr|vantage", nm, re.I) and float(np.percentile(pt[np.abs(pt[:, 0]) < .5][:, 2], 99)) < 1.2
     four = long_ > (30 if mend else 6)
     mend = bodywork.kinds_for(mend, proto) if mend else []
     done = min(up[1], Tgo - .35)
