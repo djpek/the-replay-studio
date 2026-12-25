@@ -136,7 +136,7 @@ def track(t, keys):
 class Performer:
     """One person over the times t (s). path: [(time, x, y)] where they stand and walk; face: [(time, yaw)] for when they stand."""
 
-    def __init__(self, t, path, face, g="m", seed=0, idle=None):
+    def __init__(self, t, path, face, g="m", seed=0, idle=None, seats=()):
         self.t, self.S = np.asarray(t, float), skeleton(g)
         S = self.S
         K = len(self.t)
@@ -183,9 +183,33 @@ class Performer:
         Pi, Pw = Pi * [0, 0, 1], Pw * [.3, .3, 1]
         self.L = mix(Li, Lw, go)
         self.pel = Pi * (1 - go[:, None]) + Pw * go[:, None]
+        for a, b in seats:
+            self.sit(a, b, rng, g)
         self.still = 1 - go
         self.speed = speed
         self.fk()
+
+    def sit(self, a, b, rng, g):
+        """on a chair from a to b (s): it lets itself down before a and gets up from b on, the chair is .43 m behind where it stands"""
+        S, t = self.S, self.t
+        c = crowd_real.clips(g, "sit")
+        c = c[rng.integers(len(c))]
+        dn, up = crowd_real.clips(g, "sitdown")[0], crowd_real.clips(g, "standup")[0]
+        nd, nu = (dn["len"] - 1) / 30.0, (up["len"] - 1) / 30.0
+        Ls, Ps = S.pose(c["name"], t + rng.uniform(0, 9))
+        Ld, Pd = S.pose(dn["name"], np.clip(t - (a - nd), 0, nd - .02))
+        Lu, Pu = S.pose(up["name"], np.clip(t - b, 0, nu - .02))
+        _x, d0 = S.pose(dn["name"], np.array([0.0]))
+        _x, u1 = S.pose(up["name"], np.array([nu - .03]))
+        Pd, Pu = Pd - d0 * [1, 1, 0], Pu - u1 * [1, 1, 0]
+        Ps = Ps * [0, 0, 1] + [0, .43, 0]
+        k = ease(t, a - .15, a + .25)
+        L, P = mix(Ld, Ls, k), Pd * (1 - k[:, None]) + Ps * k[:, None]
+        k = ease(t, b, b + .35)
+        L, P = mix(L, Lu, k), P * (1 - k[:, None]) + Pu * k[:, None]
+        w = ease(t, a - nd, a - nd + .35) * (1 - ease(t, b + nu - .35, b + nu))
+        self.L = mix(self.L, L, w)
+        self.pel = self.pel * (1 - w[:, None]) + P * w[:, None]
 
     # ------------------------------------------------------------ joints -> places
     def fk(self, upto=None):

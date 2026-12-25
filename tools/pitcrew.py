@@ -8,10 +8,11 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
-import crash, crowd_real
+import crash, crowd_real, tyre_look
 import performer as pf
 
 RATE = 15.0
+NOT_WHEEL = re.compile(r"(^|_)(bd|dg|disc|disk|brake|caliper|cal|hub|upright|susp)(_|$|\d)|disc.?glow|brake", re.I)
 
 
 def _mat(name, c, r=.5, metal=0.0):
@@ -356,14 +357,63 @@ class Stop:
         if self.second is None:
             self.second = (.85, .55, .02) if .02 < l < .30 else (.75, .75, .75) if l <= .02 else (.02, .02, .025)
         self.key = str(car.get("id"))
+        self.enter = stop[3] if len(stop) > 3 else self.T0 - 12
+        self.enter = min(self.enter, self.T0 - 9)
+        self.spots, self.gate, self.k = [], None, 0
 
     def man(self, path, face, yellow=False):
+        """a member of the crew: waits in the garage until the car is in the pit lane, does its path, goes back"""
         self.seed += 1
-        p = pf.Performer(self.t, path, face, seed=self.seed)
+        k, self.k = self.k, self.k + 1
+        seats, self.pick, self.drop = (), -1e9, 1e9
+        if k < len(self.spots):
+            sx, sy, syaw, sits = self.spots[k]
+            out, inn = self.gate
+            at = lambda q: tuple(float(v) for v in q)
+            w = path[0][1:3]
+            first = path[1][0] if path[1][1:] == path[0][1:] else path[0][0]
+            path = [q for q in path if q[0] > first] or path[-1:]
+            go = self.enter + .4 + .35 * k
+            up = go + (2.1 if sits else .2)
+            side = np.clip((sy + w[1]) / 2 - inn[1], -2.1, 2.1)
+            P = np.array([(sx, sy), (inn[0], inn[1] + side), (out[0], out[1] + side), w])
+            L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+            come = min(up + L[-1] / 1.75, first - .15)
+            up = min(up, come - L[-1] / 4.0)
+            go = min(go, up - 2.1) if sits else go
+            there = [(up + (come - up) * l / L[-1], *at(q)) for l, q in zip(L, P)]
+            path = [(-1e6, sx, sy)] + there + [(first, *w)] + path
+            face = [(-1e6, syaw), (up, syaw), (come, face[0][1])] + [q for q in face[1:] if q[0] > come]
+            self.pick = come + .1
+            home = self.Tgo + 2.4 + .5 * k                       # back in, when it has gone
+            T = np.array([q[0] for q in path])
+            last = np.array([np.interp(home, T, [q[j] for q in path]) for j in (1, 2)])
+            P = np.array([last, (out[0], out[1] + side), (inn[0], inn[1] + side), (sx, sy)])
+            L = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+            path = [q for q in path if q[0] < home] + [(home + l / 1.3, *at(q)) for l, q in zip(L, P)]
+            end = home + L[-1] / 1.3
+            path.append((end + 1e6, sx, sy))
+            face = [q for q in face if q[0] < home] + [(home, face[-1][1]), (end, syaw), (end + 1e6, syaw)]
+            self.drop = home - .5
+            seats = ((-1e6, go), (end + 3.0, 1e7)) if sits else ()
+        p = pf.Performer(self.t, path, face, seed=self.seed, seats=seats)
+        p.hold = pf.ease(self.t, self.pick, self.pick + .7) * (1 - pf.ease(self.t, self.drop, self.drop + .6))
         rig, body = crowd_real.actor("Construction_Male_03", False, self.coll)
         body.data = suit("Construction_Male_03", self.colour, self.second, self.key)
         put_on(rig, helmet((.72, .62, .02), (.03, .03, .03), "fuel") if yellow else helmet(self.colour, self.second, self.key), self.coll)
         return p, rig
+
+    def laid(self, p, X, D, place, way, floor):
+        """a tool X (it points along D) lies at `place` until he picks it up, and on the ground where he puts it down afterwards"""
+        if not len(self.spots):
+            return X, D
+        i = int(np.clip(np.searchsorted(self.t, self.drop), 0, len(self.t) - 1))
+        after = X[i] * [1, 1, 0] + [0, 0, floor]
+        late = (self.t > (self.pick + min(self.drop, self.t[-1] + 1e3)) / 2)[:, None]
+        w = p.hold[:, None]
+        flat = pf.nrm(D[i:i + 1] * [1, 1, 0] + 1e-6)[0]
+        return (np.where(late, after, np.asarray(place, float)) * (1 - w) + X * w,
+                pf.nrm(np.where(late, flat, np.asarray(way, float)) * (1 - w) + D * w + 1e-7))
 
     def done(self, p, rig):
         p.key(rig, self.fr, self.J)
@@ -404,7 +454,11 @@ class Stop:
         self.boom_y = {"F": self.ends[0] + .25, "R": self.hubs["R"][1] + .35}
         for e, y in self.boom_y.items():
             x0, x1, z = g * 5.7, -g * 2.1, BOOM
-            parts = [((x0, y, 0), (x0, y, z + .25), .055, .055, k), ((x0, y, z), (x1, y, z), .030, .030, k), ((x0, y, z + .20), (x1 + g * 2.6, y, z + .20), .018, .018, k),
+            wall = [((x0, y, 0), (x0, y, z + .25), .055, .055, k)]
+            if len(self.spots):                                  # the door's open: it hangs on the wall over it
+                x0 = float(self.gate[0][0] * .5 + self.gate[1][0] * .5) - g * .05
+                wall = [((x0, y, z - .12), (x0, y, z + .42), .05, .05, k), ((x0, y, z + .42), (x0 - g * 1.5, y, z + .20), .012, .012, k)]
+            parts = wall + [((x0, y, z), (x1, y, z), .030, .030, k), ((x0, y, z + .20), (x1 + g * 2.6, y, z + .20), .018, .018, k),
                      ((x1 + g * 2.6, y, z + .20), (x1 + g * 1.9, y, z), .018, .018, k)]
             for q in np.arange(x1 * g + 2.6, x0 * g - .3, .55) * g:
                 parts += [((q, y, z + .20), (q + g * .28, y, z), .009, .009, k), ((q + g * .28, y, z), (q + g * .55, y, z + .20), .009, .009, k)]
@@ -463,11 +517,12 @@ class Stop:
         X = sock + (1 - plugged[:, None]) * (way * .30 + [0, 0, .08])
         X = X * (1 - off[:, None]) + (np.c_[p.xy, np.full(len(t), .82)] + f * .55) * off[:, None]
         d = pf.nrm(way * (1 - off[:, None]) + (-f + [0, 0, .35]) * off[:, None])            # (the lance's own +y)
-        R = pf.frame(d, self.at([0, 0, 1.0]))[:, :, [1, 2, 0]]
+        X, d = self.laid(p, X, d, (g * 2.3, ye + 1.15, .03), (g, .15, 0), .03)
+        R = pf.frame(d, self.at([.02, .05, 1.0]))[:, :, [1, 2, 0]]
         w = np.maximum(plugged, .45 * (1 - off))
         p.crouch(.30, .72, w)
-        p.reach("L", X + d * .16, 1.0)
-        p.reach("R", X + d * .46, 1.0)
+        p.reach("L", X + d * .16, p.hold)
+        p.reach("R", X + d * .46, p.hold)
         p.look(self.at(sock), .8 * (1 - off))
         self.done(p, rig)
         o = _obj("lmu_air_lance", lance_mesh(), self.coll)
@@ -494,11 +549,14 @@ class Stop:
         near = pf.ease(t, a - 1.2, a - .4) * (1 - pf.ease(t, b + .4, b + 1.2))
         X = carry * (1 - near[:, None]) + (port + np.array([g * .30, 0, .05])) * near[:, None]
         X = X * (1 - inn[:, None]) + (port + np.array([g * .05, 0, 0])) * inn[:, None]
-        R = np.repeat((I3 if g < 0 else np.diag([-1.0, -1.0, 1.0]))[None], len(t), 0)
+        hung = np.array([*(self.rig_at if self.rig_at is not None else (g * 4.9, y + 1.2, 0))[:2], 1.15]) - [g * .42, 0, 0]
+        X, d = self.laid(p, X, self.at([-g, 0, 0]), hung, (-g * .5, 0, -.8), .08)
+        y_ = pf.nrm(np.cross(self.at([0, 0, 1.0]), d))
+        R = np.stack([d, y_, np.cross(d, y_)], -1)
         p.crouch(.10, .50, near)
         for s in "LR":
             k = (1 if s == "L" else -1) * (-g)                  # (its left is towards -g y)
-            p.reach(s, X + np.array([g * .13, k * .13, .03]), 1.0)
+            p.reach(s, X + np.array([g * .13, k * .13, .03]), p.hold)
         p.look(self.at(port), .9)
         self.done(p, rig)
         o = _obj("lmu_fuel_nozzle", nozzle_mesh(), self.coll)
@@ -517,8 +575,9 @@ class Stop:
                           [(self.T0 - 30, -g * 1.2), (b + 90, -g * 1.2)], True)
         f, l = self.body_axes(p)
         X = np.c_[p.xy, np.full(len(t), .62)] + f * .27
-        p.reach("R", X + np.array([0, 0, .42]) - l * .03, 1.0)
-        p.reach("L", X + f * .16 + l * .08 + np.array([0, 0, .46]), 1.0)
+        X, _d = self.laid(p, X, f, (g * 3.55, y + 1.3, 0), (0, 1, 0), 0.0)
+        p.reach("R", X + np.array([0, 0, .42]) - l * .03, p.hold)
+        p.reach("L", X + f * .16 + l * .08 + np.array([0, 0, .46]), p.hold)
         p.look(self.at(port), .8)
         self.done(p, rig)
         k = _mat("lmu_gun_black", (.02, .02, .022), .45)
@@ -569,8 +628,8 @@ class Stop:
         M = crash.in_car(tyre, self.root)[:3, :3]
         w2 = float(np.ptp(v.reshape(-1, 3) @ M.T, axis=0)[0]) / 2
         H = np.array([hub[0], hub[1], R + .062])
-        if 0 <= frame < self.n and self.PQ is not None:          # where it really hangs on the jacks
-            P, Q = self.PQ
+        P, Q = self.PQ
+        if 0 <= frame < self.n and np.linalg.norm(P[frame][:2] - self.J[:2, 3]) < 1.2:       # where it really hangs on the jacks
             h = P[frame] + crash.qrot(Q[frame], crash.hub_track(tyre, self.root, self.n)[frame])
             H = np.linalg.inv(self.J)[:3, :3] @ (h - self.J[:3, 3])
         s = 1.0 if hub[0] > 0 else -1.0
@@ -580,7 +639,7 @@ class Stop:
             q, yes, no = o, False, False
             while q and q != self.root:
                 yes |= bool(re.search(r"tire|tyre|rim|wheel", q.name, re.I))
-                no |= bool(re.search(r"(^|_)(bd|dg|disc|disk|brake|caliper|cal|hub|upright|susp)(_|$|\d)|disc.?glow|brake", q.name, re.I))
+                no |= bool(NOT_WHEEL.search(q.name))
                 q = q.parent
             if yes and not no:
                 src.append(o)
@@ -610,6 +669,9 @@ class Stop:
             q.matrix_parent_inverse = Matrix.Identity(4)
             q.delta_location, q.delta_rotation_quaternion = (0, 0, 0), (1, 0, 0, 0)
             q.matrix_basis = Matrix(m.tolist())
+            g = tyre_look.groups(o.active_material)
+            if g:
+                tyre_look.frozen(q, 1.0 if name == "new" else 0.0, 0.0 if name == "new" else float(g[0].inputs["Amount"].default_value))
             shown(q, (1 + (a - self.t0) * self.fps, 1 + (b - self.t0) * self.fps), self.n)
 
     def pair(self, end, W):
@@ -653,6 +715,8 @@ class Stop:
         f, l = self.body_axes(p)
         carry, held = np.c_[p.xy, np.full(len(t), .95)] + f * (.20 + c1["w2"]), pf.nrm(f + [0, 0, .12])
 
+        rest = np.array([home[0] - g * .62, home[1] + e * .1, c1["w2"]])
+
         def way(keys, *spans):
             """keys (time, place, outer face); spans: when he carries it instead"""
             X, A = pf.track(t, [(q[0], q[1]) for q in keys]), pf.track(t, [(q[0], q[2]) for q in keys])
@@ -672,13 +736,16 @@ class Stop:
         o2, n2 = mount(P2, O2, N2, c2["H"], out2, -1.0, 6.02)
         old1, old1a = way(o1 + [(T(3.0), O1, flat), (T(5.3), D, flat)], (T(3.0), T(3.35), T(5.05), T(5.45)))
         new1, new1a = way([(U - 40, N1, flat)] + n1, (U - 41, U - 40.5, U - 1.75, U - 1.05))
+        if len(self.spots):                                      # it lies ready where he'll stand
+            w = (pf.ease(t, self.pick, self.pick + .7) * (t < U - 1.8) + (t >= U - 1.8))[:, None]
+            new1, new1a = rest * (1 - w) + new1 * w, pf.nrm(flat * (1 - w) + new1a * w + 1e-7)
         old2, old2a = way(o2)
         new2, new2a = way([(U - 40, N2, flat)] + n2)
         down = pf.track(t, [(U - 2.0, 0.0), (U - 1.45, .46), (U - .9, .42), (U - .3, .40), (T(.9), .40), (T(1.5), .46), (T(1.8), .46), (T(2.3), .30), (T(2.65), .38), (T(2.85), .38), (T(3.05), .45), (T(3.4), .04),
                             (T(4.9), .04), (T(5.3), .46), (T(5.5), .42), (T(5.75), .20), (T(6.0), .40), (T(6.4), .40), (T(6.95), .46), (T(7.25), .46), (T(7.7), .30), (T(8.0), .38), (T(8.25), .38), (T(8.8), 0.0)])
         p.crouch(down, .30 + 1.25 * down, np.clip(down / .15, 0, 1))
         both = {"L": 1.0, "R": -1.0}
-        seg = [(self.T0 - 40, U - 1.0, new1, new1a), (T(.48), T(1.62), old1, old1a), (T(1.74), T(2.82), new1, new1a), (T(2.98), T(5.47), old1, old1a), (T(5.88), T(7.0), old2, old2a), (T(7.12), T(8.2), new2, new2a)]
+        seg = [(max(self.T0 - 40, self.pick + .3), U - 1.0, new1, new1a), (T(.48), T(1.62), old1, old1a), (T(1.74), T(2.82), new1, new1a), (T(2.98), T(5.47), old1, old1a), (T(5.88), T(7.0), old2, old2a), (T(7.12), T(8.2), new2, new2a)]
         for h, sgn in both.items():
             grips = []
             for a, b, X, A in seg:
@@ -712,16 +779,17 @@ class Stop:
         w = np.maximum(w, pf.ease(t, T(8.75), T(9.1)))
         G = G * (1 - w[:, None]) + (np.c_[p.xy, np.full(len(t), .98)] + f * .36 - l * .02) * w[:, None]
         d = pf.nrm(d * (1 - w[:, None]) + (f + l * .5 + [0, 0, -.25]) * w[:, None] + 1e-6)
+        G, d = self.laid(p, G, d, (home[0] + g * .1 - g * .35, home[1] - e * .85, 1.12), (0, .25, -1.0), .07)
         G = G + buzz[:, None] * np.random.default_rng(self.seed).normal(0, .0035, (len(t), 3))
-        y_ = pf.nrm(np.cross(self.at([0, 0, 1.0]), d))
+        y_ = pf.nrm(np.cross(self.at([.02, 0, 1.0]), d))
         Rg = np.stack([d, y_, np.cross(d, y_)], -1)
         down = pf.track(t, [(U - 1.5, 0.0), (U - .8, .42), (T(3.3), .42), (T(3.65), .03), (T(5.05), .03), (T(5.4), .42), (T(8.7), .42), (T(9.05), 0.0)])
         p.crouch(down, .25 + 1.1 * down, np.clip(down / .12, 0, 1))
-        p.reach("R", G + np.einsum("kij,j->ki", Rg, [-.105, 0, -.12]), 1.0)
+        p.reach("R", G + np.einsum("kij,j->ki", Rg, [-.105, 0, -.12]), p.hold)
         X = G + np.einsum("kij,j->ki", Rg, [.03, 0, .065])
         up = pf.ease(t, T(8.95), T(9.2)) * (1 - pf.ease(t, Dn + .5, Dn + 1.0))    # hand up: done
         hi = np.c_[p.xy, np.full(len(t), 1.95)] + f * .15 + l * .32
-        p.reach("L", X * (1 - up[:, None]) + hi * up[:, None], 1.0)
+        p.reach("L", X * (1 - up[:, None]) + hi * up[:, None], p.hold)
         eyes = pf.track(t, [(T(3.2), c1["H"]), (T(4.2), c2["H"])])
         p.look(eyes, pf.ease(t, U - 2.2, U - 1.6) * (1 - .7 * pf.ease(t, Dn, Dn + 1)))
         self.done(p, rig)
@@ -743,6 +811,8 @@ class Stop:
             self.wheel_copy(c, Xn, An, near(b), "new", -1e9, b)
             for o in c["src"]:
                 shown(o, (1 + (a - self.t0) * self.fps, 1 + (b - self.t0) * self.fps), self.n, inside=False)
+            f = lambda q: 1 + (q - self.t0) * self.fps
+            tyre_look.changed(c["src"], f(b), f(self.Tgo + 1.0), 6.0 * self.fps)
 
 
 BOOM = 2.95
@@ -829,26 +899,52 @@ def shown(o, span, n, inside=True):
             ANIMATE[0](o, p, [h[k].astype(float).tolist()], f[k].astype(np.float32), "CONSTANT")
 
 
-def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None):
-    """cars: [(root, its objects, car with its health)]. lane(place, backwards): +1 when the garage is on
-    the car's left (+x), -1 on its right, None when nobody knows. rig_at(J, side): where the track has a fuel tower, in job axes."""
+def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_objs=(), boxes=None, tv=None):
+    """cars: [(root, its objects, car with its health)], everybody in the shot. lane: where cars drive past (lanes()). rig_at(J, side):
+    where the track has a fuel tower, in job axes. boxes: {car: its pit box and visits} (car_health.pits)."""
     if os.environ.get("LMU_PIT", "1") == "0" or not os.path.exists(crowd_real.LIB):
         return 0
     ANIMATE[0] = animate
+    FPS[0] = float(shot["fps"])
     t0, fps, n = float(shot.get("start_time") or 0), float(shot["fps"]), int(shot["frame_count"])
-    done = 0
+    t1 = t0 + n / fps
+    boxes = boxes or {}
+    todo = []
     for (root, objs, car), (P, Q) in zip(cars, paths):
-        for stop in (car.get("health") or {}).get("stops") or []:
-            a, b = (stop[0] - t0) * fps, (stop[1] - t0) * fps
-            i, j = int(np.clip(a + .7 * fps, 0, n - 1)), int(np.clip(b - .3 * fps, 0, n - 1))
-            if b < 2 or a + .7 * fps > n - 2 or j < i:
-                continue
-            low = i + int(P[i:j + 1, 2].argmin())
-            p = P[low]
-            if cam is not None and np.linalg.norm(cam[np.clip(np.arange(max(0, i), j + 1), 0, len(cam) - 1)] - p, axis=1).min() > 90:
-                continue
+        stops = [x for x in (car.get("health") or {}).get("stops") or [] if x[1] > t0 and x[0] < t1 or len(x) > 4 and x[3] < t1 and x[4] > t0]
+        at = boxes.get(int(car.get("id", -1)), {}).get("box")
+        at = np.array([at[0], -at[2], at[1]]) if at else None
+        if at is None and stops:
+            f = np.clip([int((stops[0][0] + 1 - t0) * fps), int((stops[0][1] - .5 - t0) * fps)], 0, n - 1)
+            at = P[(f[0] + f[1]) // 2]
+        if at is None:
+            continue
+        near = 0.0 if cam is None else float(np.linalg.norm(cam[::max(1, len(cam) // 60)] - at, axis=1).min())
+        todo.append((near, root, objs, car, P, Q, stops, at))
+    todo.sort(key=lambda q: q[0])
+    if not todo or todo[0][0] > 160:
+        return 0
+    halls = garages(todo, track_objs, tv, lane)
+    done = 0
+    for near, root, objs, car, P, Q, stops, at in todo:
+        hall = halls.get(id(car))
+        if near > 90:
+            continue
+        put = False
+        for stop in stops[:2]:
+            f0, f1 = (int(np.clip((q - t0) * fps, 0, n - 1)) for q in (stop[0] + .7, stop[1] - .3))
+            here = [f for f in range(f0, f1 + 1) if np.linalg.norm(P[f][:2] - at[:2]) < 1.5] if f1 >= f0 else []
+            if here:                                             # it stands there: its own place and direction
+                low = here[int(P[here, 2].argmin())]
+                p = P[low]
+                y = crash.qrot(Q[low], np.array([0, 1.0, 0]))
+            else:                                                # not yet, or not any more in this shot
+                p = at
+                back = lane.back(at[:2]) if lane else None
+                if back is None:
+                    continue
+                y = np.array([*back, 0])
             gz = ground(p[0], p[1], p[2])
-            y = crash.qrot(Q[low], np.array([0, 1.0, 0]))
             ya = math.atan2(-y[0], y[1])
             J = np.eye(4)
             J[:2, :2] = [[math.cos(ya), -math.sin(ya)], [math.sin(ya), math.cos(ya)]]
@@ -858,31 +954,234 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None):
             W = crash.wheels(root, objs, n)
             if len(W) < 4:
                 continue
-            g = -1.0
-            if lane is not None:
-                g = lane(p[:2], J[:2, 0], J[:2, 1], stop) or g                              # which side cars drive past on: the garage is on the other
+            g = (hall and float(np.sign((np.linalg.inv(J) @ hall["M"][:, 3])[0]))) or (lane and lane(p[:2], J[:2, 0], J[:2, 1])) or -1.0
             coll = bpy.data.collections.new(f"lmu_pit_{car.get('id')}")
             bpy.context.scene.collection.children.link(coll)
-            c = paint(objs)
-            if c is None:
-                c = tuple(np.clip(np.array(car.get("color") or (.1, .1, .12), float) ** 2.2 * .8 + .008, .008, .7)), None
+            c = team(objs, car)
             hub = {"F": np.mean([w[1] for w in W.values() if w[1][1] < 0], 0), "R": np.mean([w[1] for w in W.values() if w[1][1] >= 0], 0)}
             half = float(np.percentile(np.abs(pt[:, 0]), 99))
-            pt = pt + [0, 0, p[2] - gz]
+            pt = pt + [0, 0, np.mean([w[2] - w[1][2] for w in W.values()])]          # (standing on its wheels)
             st = Stop(root, objs, car, stop, J, g, t0, fps, n, c, hub, ends, half, pt, coll, rig_at(J, g) if rig_at else None)
             st.PQ = (P, Q)
+            if hall and hall["spots"]:
+                I = np.linalg.inv(J) @ hall["M"]
+                for x, y_, w, sits in hall["spots"]:
+                    v = I @ np.array([x, y_, 0, 1.0])
+                    st.spots.append((v[0], v[1], w + math.atan2(I[1, 0], I[0, 0]), sits))
+                st.gate = tuple((I @ np.array([0, q, 0, 1.0]))[:2] for q in (-.5, .5))
             st.four = four = stop[2][-1][1] - stop[2][-1][0] > 6
             st.booms()
             st.jacks()
+            if four:                                             # (they have the chairs: they wait longest)
+                for end in "FR":
+                    st.pair(end, W)
             st.lance()
             st.fuel()
             st.screen()
-            if four:
-                for end in "FR":
-                    st.pair(end, W)
+            put = True
             done += 1
             print(f"pit stop: car {car.get('id')} {stop[1] - stop[0]:.0f} s, " + ("fuel and tyres" if four else "fuel only") + f", garage on its {'left' if g > 0 else 'right'}", flush=True)
+        if not put and hall and hall["spots"] and near < 60:
+            waiting(hall, objs, car, fps, n)
     return done
+
+
+def team(objs, car):
+    c = paint(objs)
+    if c is None:
+        c = tuple(np.clip(np.array(car.get("color") or (.1, .1, .12), float) ** 2.2 * .8 + .008, .008, .7)), None
+    if c[1] is None:
+        l = float(np.dot(c[0], [.3, .6, .1]))
+        c = c[0], (.85, .55, .02) if .02 < l < .30 else (.75, .75, .75) if l <= .02 else (.02, .02, .025)
+    return c
+
+
+def waiting(hall, objs, car, fps, n):
+    """a crew with nothing to do: on their chairs in front of the screens, some on their feet"""
+    rng = np.random.default_rng(int(car.get("id") or 0) + 900)
+    c1, c2 = team(objs, car)
+    key, M = str(car.get("id")), hall["M"]
+    for i, (x, y, w, sits) in enumerate(hall["spots"]):
+        rig, body = crowd_real.actor("Construction_Male_03", False, hall["coll"])
+        body.data = suit("Construction_Male_03", c1, c2, key)
+        put_on(rig, helmet((.72, .62, .02), (.03, .03, .03), "fuel") if i == 6 else helmet(c1, c2, key), hall["coll"])
+        C = crowd_real.clips("m", "sit" if sits else "idle")
+        crowd_real.play(rig, [(C[rng.integers(len(C))], n / fps + 16)], fps, -rng.uniform(0, 14))
+        stand(rig, M, x - (.43 * math.sin(w) if sits else 0), y + (.43 * math.cos(w) if sits else 0), w)
+
+
+def stand(rig, M, x, y, w):
+    v = M @ np.array([x, y, 0, 1.0])
+    rig.rotation_mode = "XYZ"
+    rig.location, rig.rotation_euler, rig.scale = v[:3].tolist(), (0, 0, w + math.atan2(M[1, 0], M[0, 0])), (1, 1, 1)
+
+
+def garages(todo, track_objs, tv, lane):
+    """opens the shutter by each team's box and fits the nearest ones out (garage.py): {id(car): dict(M, spots, coll)}"""
+    import garage
+    if os.environ.get("LMU_GARAGE", "1") == "0" or not track_objs:
+        return {}
+    doors = garage.shutters([o for o in track_objs if not o.hide_render])
+    if not doors:
+        return {}
+    got, used = {}, set()
+    for q in todo:
+        near, car, at = q[0], q[3], q[7]
+        L = sorted((float(np.linalg.norm(d[1][:2] - at[:2])), k) for k, d in doors.items() if k not in used)
+        if not L or L[0][0] > 16:
+            continue
+        used.add(L[0][1])
+        got[id(car)] = (near, q, doors[L[0][1]])
+    if not got:
+        return {}
+    fitted = sorted(got.values(), key=lambda q: q[0])[:int(os.environ.get("LMU_GARAGES", "12"))]
+    fitted = [q for q in fitted if q[0] < 75]
+    walls, props = [], []
+    for o in track_objs if fitted else ():
+        if o.type != "MESH" or o.hide_render or not 3 < len(o.data.polygons) < 300000 or any(o is d[0] for d in doors.values()):
+            continue
+        b = np.array([tuple(o.matrix_world @ Vector(c)) for c in o.bound_box])
+        if not any((b.min(0)[:2] < q[2][1][:2] + 14).all() and (b.max(0)[:2] > q[2][1][:2] - 14).all() for q in fitted):
+            continue
+        (props if re.search(r"pitbox_?props|garage_?props", o.name, re.I) else walls).append(o)
+    cast = garage.rays(walls) if fitted else None
+    out = {}
+    rng = np.random.default_rng(77)
+    for near, q, d in got.values():
+        d[0].hide_render = d[0].hide_viewport = True
+    for i, (near, q, d) in enumerate(fitted):
+        root, objs, car, at = q[1], q[2], q[3], q[7]
+        M = garage.frame(d, at)
+        x, y, m = M[:3, 0], M[:3, 1], M[:3, 3]
+        up = np.array([0, 0, 1.0])
+        L, R = (min(cast(m + y * 4 + up * 1.2, s * x) or 9, 3.16) - .03 for s in (-1, 1))
+        deep = min((cast(m + y * .4 + up * 2.2, y) or 0) + .3, 9.4)
+        high = min((cast(m + y * 4 + up * 1.2, up) or 1.8) + 1.2, 3.6)
+        if L < 1.7 or R < 1.7 or deep < 4.6 or high < 2.4:      # nothing behind that door
+            continue
+        coll = bpy.data.collections.new(f"lmu_garage_{car.get('id')}")
+        bpy.context.scene.collection.children.link(coll)
+        garage.tidy(props, M, -L - .1, R + .1, -.2, deep + .2)
+        c = team(objs, car)
+        key = str(car.get("id"))
+        spots = garage.fit(M, L, R, deep - .05, high, c, car.get("number"), driver(car), model_name(car), key, coll, tv or garage.screens({}),
+                           wheel_set(root, objs, key), int(car.get("id") or 0) + 3)
+        out[id(car)] = dict(M=M, spots=spots, coll=coll)
+        if near < 45:
+            wide = 1 if R >= L else -1
+            X = L if wide > 0 else R
+            for x_, y_, w, kinds in ((-wide * (X - .98), rng.uniform(2.6, 4.4), wide * math.pi / 2, ("idle", "talk")), (rng.uniform(-.9, .9), deep - 2.0, math.pi + rng.uniform(-.3, .3), ("idle", "drink")),
+                                     (-wide * (X - .95), 1.9, wide * math.pi * .55, ("film",)))[:3 if near < 28 else 2]:
+                casual(coll, M, x_, y_, w, kinds, c, key, rng, q)
+    print(f"garages: {len(got)} open, {len(out)} fitted out", flush=True)
+    return out
+
+
+SHIRTS = ("Male_Adult_01", "Male_Adult_03", "Male_Adult_05", "Male_Adult_08", "Male_Adult_11", "Male_Adult_14")
+
+
+def shirt(name, c1, key):
+    """somebody's clothes as a team shirt and black trousers. A mesh to share."""
+    k = f"lmu_team_{key}_{name}"
+    me = bpy.data.meshes.get(k)
+    if me:
+        return me
+    L = crowd_real.library()
+    src = L["ob"][name]
+    me = src.data.copy()
+    me.name = k
+    n = len(me.vertices)
+    v = np.empty(n * 3, np.float32)
+    me.vertices.foreach_get("co", v)
+    v = v.reshape(-1, 3)
+    B = L["ob"]["rig_" + L["people"][name]["g"]].data.bones
+    waist = float(B["Bip01 Pelvis"].head_local[2]) + .075
+    nm = {g.index: g.name[6:] for g in src.vertex_groups}
+    dom = [nm.get(max(x.groups, key=lambda q: q.weight).group, "") if len(x.groups) else "" for x in me.vertices]
+    arm = np.array([any(q in d for q in ("Arm", "arm", "Hand", "Finger", "Clavicle")) for d in dom])
+    a = me.attributes.new("lmu_waist", "FLOAT", "POINT")
+    a.data.foreach_set("value", np.where(arm, .5, v[:, 2] - waist).astype(np.float32))
+    for i, m in enumerate(crowd_real._suit(name, c1, f"team_{key}_{name}")):
+        if m is None or i >= len(me.materials):
+            continue
+        me.materials[i] = m
+        if m.name.startswith("lmu_suit_") and not m.get("lmu_shirt"):
+            m["lmu_shirt"] = 1
+            nt = m.node_tree
+            bs = next(x for x in nt.nodes if x.type == "BSDF_PRINCIPLED")
+            top = next((x for x in nt.nodes if x.type == "VECT_MATH" and x.operation == "SCALE"), None)
+            if top is None:
+                continue
+            at, gt, mx = nt.nodes.new("ShaderNodeAttribute"), nt.nodes.new("ShaderNodeMath"), nt.nodes.new("ShaderNodeMix")
+            at.attribute_name = "lmu_waist"
+            gt.operation = "GREATER_THAN"
+            gt.inputs[1].default_value = 0.0
+            nt.links.new(at.outputs["Fac"], gt.inputs[0])
+            mx.data_type = "RGBA"
+            nt.links.new(gt.outputs[0], mx.inputs["Factor"])
+            mx.inputs["A"].default_value, mx.inputs["B"].default_value = (.018, .018, .02, 1), (*c1, 1)
+            nt.links.new(mx.outputs["Result"], top.inputs[0])
+    return me
+
+
+def casual(coll, M, x, y, w, kinds, c, key, rng, q):
+    """team people without helmets"""
+    P = crowd_real.library()["people"]
+    nm = [k for k in SHIRTS if k in P] or [k for k in P if k.startswith("Male_Adult")]
+    nm = nm[int(rng.integers(len(nm)))]
+    rig, body = crowd_real.actor(nm, False, coll)
+    body.data = shirt(nm, c[0], key)
+    C = crowd_real.clips(P[nm]["g"], *kinds) or crowd_real.clips(P[nm]["g"], "idle")
+    crowd_real.play(rig, [(C[int(rng.integers(len(C)))], 600)], FPS[0], -float(rng.uniform(0, 14)))
+    stand(rig, M, x, y, w)
+
+
+FPS = [30.0]
+
+
+def driver(car):
+    return re.sub(r"#\d+$", "", str(car.get("name") or "")).strip()
+
+
+def model_name(car):
+    v = re.search(r"Vehicles/([^/]+)/", str(car.get("model") or ""))
+    v = re.sub(r"\s+", " ", re.sub(r"_?(19|20)\d\d$", "", v[1]).replace("_", " ")).strip() if v else ""
+    return re.sub(r"(?<=[a-z0-9])(?=GT3|Evo|LMGT3|RSR)", " ", v)
+
+
+def wheel_set(root, objs, key):
+    """the car's own wheels as things to stack: [collection of a front one, of a rear one], on new tyres, outside at -x"""
+    out = []
+    W = crash.wheels(root, objs, 1)
+    for tag, (tyre, _h, _R, _rim, L) in W.items():
+        if tyre is None or crash.in_car(tyre, root)[0, 3] > 0:  # (the right side's)
+            continue
+        c = bpy.data.collections.new(f"lmu_wheel_{key}_{tag}")
+        mid = crash.hub_track(tyre, root, 1)[0]
+        for o in L:
+            q, yes, no = o, False, False
+            while q and q != root:
+                yes |= bool(re.search(r"tire|tyre|rim|wheel", q.name, re.I))
+                no |= bool(NOT_WHEEL.search(q.name))
+                q = q.parent
+            if not yes or no or re.search("blur", o.name, re.I):
+                continue
+            m = crash.at_frame(o, root, 0)
+            m[:3, 3] -= mid
+            q = o.copy()
+            c.objects.link(q)
+            q.animation_data_clear()
+            q.hide_render = q.hide_viewport = False
+            for md in list(q.modifiers):
+                if md.name.startswith("lmu_soft"):
+                    q.modifiers.remove(md)
+            q.parent = None
+            q.delta_location, q.delta_rotation_quaternion, q.delta_scale = (0, 0, 0), (1, 0, 0, 0), (1, 1, 1)
+            q.matrix_basis = Matrix(m.tolist())
+            tyre_look.frozen(q, 1.0, 0.0)
+        if len(c.objects):
+            out.append(c)
+    return out
 
 
 def lanes(shot):
@@ -905,19 +1204,34 @@ def lanes(shot):
         S = np.zeros(B.shape[:2], np.float32)
         S[:, 1:-1] = np.linalg.norm(B[:, 2:] - B[:, :-2], axis=-1) * h["hz"] / 2
         ok = (S > 8) & (S < 30)
-        got["B"] = B[ok].astype(float)
+        V = np.zeros_like(B)
+        V[:, 1:-1] = B[:, 2:] - B[:, :-2]
+        got["B"], got["V"] = B[ok].astype(float), V[ok].astype(float)
 
-    def lane(p, x, y, stop):
+    def ready():
         try:
             if "B" not in got:
                 load()
         except Exception as e:  # noqa: BLE001
             print(f"pit stop: which side the garage is on: {type(e).__name__} {e}", flush=True)
-            got["B"] = np.zeros((0, 2))
+            got["B"] = got["V"] = np.zeros((0, 2))
+
+    def back(p):
+        """against the way cars go past this place"""
+        ready()
+        k = np.linalg.norm(got["B"] - p, axis=1) < 7
+        if k.sum() < 3:
+            return None
+        v = -np.median(got["V"][k], axis=0)
+        return v / max(1e-6, np.linalg.norm(v))
+
+    def lane(p, x, y):
+        ready()
         D = got["B"] - p
         al, la = D @ y, D @ x
         la = la[(np.abs(al) < 5) & (np.abs(la) > 2.0) & (np.abs(la) < 14)]
         return None if len(la) < 5 else -1.0 if np.median(la) > 0 else 1.0
+    lane.back = back
     return lane
 
 

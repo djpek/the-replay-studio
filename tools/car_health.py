@@ -41,6 +41,31 @@ def get(shot):
     return out
 
 
+_P = {}
+
+
+def pits(shot):
+    """{car id: {box: its place in the pit lane (studio axes), visits: [(into the lane, stands, goes, out of the lane, longest on
+    its jacks)]}}, over the whole replay"""
+    rp = shot.get("replay_path")
+    if rp not in _P:
+        _P[rp] = {}
+        if rp and os.path.exists(rp) and os.path.exists(EXE):
+            try:
+                J = json.loads(subprocess.run([EXE, rp, "--pits"], capture_output=True, text=True, timeout=180, check=True).stdout)
+                _P[rp] = {int(k): v for k, v in J.items()}
+            except Exception as e:  # noqa: BLE001
+                print(f"pit stops: {type(e).__name__} {e}", flush=True)
+    return _P[rp]
+
+
+def tyre_age(shot, car):
+    """for how long (s) a car has been on these tyres when the shot starts"""
+    t = float(shot.get("start_time") or 0)
+    v = [x[2] for x in (pits(shot).get(int(car.get("id", -1))) or {}).get("visits", []) if x[2] <= t and x[4] > 6]
+    return max(0.0, t - (max(v) if v else 0.0))
+
+
 def flats(A, off, t0, t1, fps):
     """A tyre without air is smaller, so it turns more per metre than the other three do: 10-25 % (measured in race replays)."""
     if len(A) < 25:

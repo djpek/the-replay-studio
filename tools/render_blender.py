@@ -7861,20 +7861,23 @@ def near_side(f, cam):
 def lived_in(shot, car_paths, track_objs, cl):
     """Used cars and tyres, a road with a history, people in the stands, wind and litter (car_wear.py, road_wear.py, crowd3d.py, trackside.py)."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import car_wear, crowd3d, loose_parts, road_wear, trackside
+    import car_health, car_wear, crowd3d, loose_parts, road_wear, trackside, tyre_look
     lens = lambda P: _lens_distance(shot, P)
     wet = max(float(shot.get("rain") or 0), float(shot.get("wetness") or 0))
     done = 0
     kids = child_map()
+    shod = 0
     for root, _objs, car in WEAR_CARS:
         objs = descendants(root, kids)                      # (as it is now: parts were joined and dropped since)
+        shod += tyre_look.dress(objs, car, wet) > 0
         near = car_min_cam_dist(car, shot)
         if near is not None and near > 400:
             continue
         seed = float(car.get("id") or 0)
         a = car_wear.amount_of(car, seed, float(shot.get("start_time") or 0)) * (1 - .6 * wet)
         done += car_wear.dirty_car(root, objs, a, seed * .137) > 0
-        car_wear.worn_tyres(objs, .85 * float(os.environ.get("LMU_WEAR", "1")), seed * .211)
+        age = car_health.tyre_age(shot, car)
+        car_wear.worn_tyres(objs, (.22 + .70 * min(1.0, age / 2700)) * float(os.environ.get("LMU_WEAR", "1")), seed * .211)
         car_wear.cloth_folds(objs)
         if near is None or near < 70:
             try:
@@ -7884,7 +7887,7 @@ def lived_in(shot, car_paths, track_objs, cl):
                 import traceback
                 traceback.print_exc()
                 print(f"loose parts failed: {e}", flush=True)
-    print(f"wear: {done} cars dirty from the race", flush=True)
+    print(f"wear: {done} cars dirty from the race, {shod} on the game's own tyres", flush=True)
     road_wear.roads(track_objs, shot)
     dg = bpy.context.evaluated_depsgraph_get()
 
@@ -7987,18 +7990,31 @@ def crashes(shot, track_objs, cl, cam_ob=None):
 
 
 def pit_stops(shot, track_objs, cl):
-    """Cars that stand in their pit box: the crew comes out (pitcrew.py), at the times the replay gives."""
-    kids = child_map()
-    cars = [(r, descendants(r, kids), c) for r, c in CAR_ROOTS if (c.get("health") or {}).get("stops")]
-    if not cars:
+    """The pit lane: garages with their teams in them, and crews that come out for a car, at the times the replay gives (pitcrew.py,
+    garage.py; what their screens show: pit_tv.py)."""
+    import car_health
+    boxes = car_health.pits(shot)
+    if not boxes and not any((c.get("health") or {}).get("stops") for _r, c in CAR_ROOTS):
         return
-    import crash, pitcrew
+    cam = np.array([tuple(v) for v in cl], float)
+    at = np.array([[v["box"][0], -v["box"][2], v["box"][1]] for v in boxes.values()]).reshape(-1, 3)
+    if len(at) and np.linalg.norm(cam[::max(1, len(cam) // 80), None] - at[None], axis=2).min() > 160:
+        return
+    import crash, garage, pitcrew
+    kids = child_map()
+    cars = [(r, descendants(r, kids), c) for r, c in CAR_ROOTS]
     if not _ROAD_PARTS:
         set_road_parts(track_objs)
     n_ = shot["frame_count"]
-    cam = np.array([tuple(v) for v in cl], float)
+    pics = {}
+    if os.environ.get("LMU_GARAGE_TV", "1") != "0" and len(at) and np.linalg.norm(cam[::max(1, len(cam) // 80), None] - at[None], axis=2).min() < 45:
+        try:
+            import pit_tv
+            pics = pit_tv.pages(shot)
+        except Exception as e:  # noqa: BLE001
+            print(f"garage screens: {type(e).__name__} {e}", flush=True)
     pitcrew.run(cars, shot, [crash.path_of(r, n_) for r, _o, _c in cars], lambda x, y, z: road_z(Vector((x, y, z)), z, True), animate, cam,
-                pitcrew.lanes(shot), pitcrew.towers(track_objs))
+                pitcrew.lanes(shot), pitcrew.towers(track_objs), track_objs, boxes, garage.screens(pics))
 
 
 MARSHALS = [None]

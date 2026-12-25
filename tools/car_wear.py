@@ -231,7 +231,8 @@ def _tyre_group():
     g = bpy.data.node_groups.new("lmu_tyre_wear", "ShaderNodeTree")
     I = g.interface.new_socket
     for n, t, d in (("Color", "NodeSocketColor", (.03, .03, .03, 1)), ("Roughness", "NodeSocketFloat", .8), ("Place", "NodeSocketVector", (0, 0, 0)), ("Radius", "NodeSocketFloat", .35),
-                    ("Half width", "NodeSocketFloat", .15), ("Amount", "NodeSocketFloat", .6), ("Seed", "NodeSocketFloat", 0.0), ("Normal", "NodeSocketVector", (0, 0, 0))):
+                    ("Half width", "NodeSocketFloat", .15), ("Amount", "NodeSocketFloat", .6), ("Seed", "NodeSocketFloat", 0.0), ("Normal", "NodeSocketVector", (0, 0, 0)), ("New", "NodeSocketFloat", 0.0),
+                    ("Cells", "NodeSocketFloat", 0.0), ("Grooves", "NodeSocketFloat", 0.0)):
         s = I(n, in_out="INPUT", socket_type=t)
         s.default_value = d
     for n, t in (("Color", "NodeSocketColor"), ("Roughness", "NodeSocketFloat"), ("Normal", "NodeSocketVector")):
@@ -280,13 +281,13 @@ def _tyre_group():
         for k, v in kw.items():
             n.inputs[k].default_value = v
         return n
-    grain = tex("n", 1.2, 30.0, 1.6, Detail=3.0, Roughness=.7).outputs[0]            # tears across the tread
+    grain = tex("n", 13.0, 26.0, 1.6, Detail=4.0, Roughness=.75).outputs[0]          # torn a little, no lines: a slick has none
     band = tex("n", 5.0, .3, 1.3, Detail=2.0).outputs[0]                              # worn in rings
     blob = tex("v", 7.0, 17.0, 1.0)
     pick = m("MULTIPLY", ramp(blob.outputs["Distance"], .36, .20), ramp(blob.outputs["Color"], .62, .74))
     edge = ramp(m("ABSOLUTE", across), .45, .9)
     a = i.outputs["Amount"]
-    shine = m("MULTIPLY", m("MULTIPLY", tread, ramp(band, .42, .60)), a)
+    shine = m("MULTIPLY", m("MULTIPLY", tread, ramp(band, .42, .60, 0.0, .55)), a)
     graind = m("MULTIPLY", m("MULTIPLY", tread, ramp(grain, .46, .62)), m("MULTIPLY", a, m("ADD", m("MULTIPLY", edge, .7), .3)))
     picked = m("MULTIPLY", m("MULTIPLY", tread, pick), m("MULTIPLY", a, .9))
 
@@ -307,7 +308,54 @@ def _tyre_group():
     ro = mixr(i.outputs["Roughness"], .86, tread)
     ro = mixr(ro, .46, m("MULTIPLY", shine, .8))
     ro = mixr(ro, .95, m("MAXIMUM", graind, picked))
-    h = m("ADD", m("MULTIPLY", graind, .35), picked)
+    h = m("ADD", m("MULTIPLY", graind, .22), picked)
+    # straight out of the mould: smooth dark rubber with a satin shine, thin seams, and on some a net of dull lines between the
+    # shiny cells. All of it is gone after a few hundred metres.
+    new = i.outputs["New"]
+    co = N("ShaderNodeCombineXYZ")
+    L(x, co.inputs[0])
+    L(m("MULTIPLY", m("COSINE", ang), m("MULTIPLY", i.outputs["Radius"], .74)), co.inputs[1])
+    L(m("MULTIPLY", m("SINE", ang), m("MULTIPLY", i.outputs["Radius"], .74)), co.inputs[2])
+    wa = N("ShaderNodeTexNoise")
+    L(co.outputs[0], wa.inputs["Vector"])
+    wa.inputs["Scale"].default_value, wa.inputs["Detail"].default_value = 7.0, 1.0
+    wv = N("ShaderNodeVectorMath")
+    wv.operation = "MULTIPLY_ADD"
+    L(wa.outputs["Color"], wv.inputs[0])
+    wv.inputs[1].default_value = (.055, .055, .055)
+    L(co.outputs[0], wv.inputs[2])
+
+    def cells(feature):
+        v = N("ShaderNodeTexVoronoi")
+        v.feature = feature
+        v.inputs["Scale"].default_value, v.inputs["Randomness"].default_value = 21.0, .92
+        L(wv.outputs[0], v.inputs["Vector"])
+        return v
+    net = ramp(cells("DISTANCE_TO_EDGE").outputs["Distance"], .050, .068, 1.0, 0.0)
+    wide = ramp(rel, .925, .945)                                                      # it runs over the shoulder
+    net = m("MULTIPLY", m("MULTIPLY", net, wide), i.outputs["Cells"])
+    seam = m("MULTIPLY", ramp(m("ABSOLUTE", m("SINE", m("MULTIPLY", ang, 4.5))), .0, .012, 1.0, 0.0), tread)
+    fresh = blend(i.outputs["Color"], (.017, .017, .018), m("MULTIPLY", tread, .8))
+    fresh = blend(fresh, (.0045, .0045, .005), net)
+    n_ = N("ShaderNodeMix")
+    n_.data_type = "RGBA"
+    L(m("MULTIPLY", new, wide), n_.inputs["Factor"])
+    L(col, n_.inputs[6])
+    L(fresh, n_.inputs[7])
+    col = n_.outputs[2]
+    rf = mixr(i.outputs["Roughness"], .40, tread)
+    rf = mixr(rf, .92, net)
+    n_ = N("ShaderNodeMix")
+    L(m("MULTIPLY", new, wide), n_.inputs["Factor"])
+    L(ro, n_.inputs[2])
+    L(rf, n_.inputs[3])
+    ro = n_.outputs[0]
+    n_ = N("ShaderNodeMix")
+    L(new, n_.inputs["Factor"])
+    L(h, n_.inputs[2])
+    L(m("ADD", m("MULTIPLY", net, -.12), m("MULTIPLY", seam, .10)), n_.inputs[3])
+    h = n_.outputs[0]
+    # the wets' grooves come with their own picture: down there it's black
     b = N("ShaderNodeBump")
     b.inputs["Strength"].default_value, b.inputs["Distance"].default_value = .8, .004
     L(h, b.inputs["Height"])
@@ -319,6 +367,7 @@ def _tyre_group():
 
 
 def worn_tyres(objs, amount, seed):
+    """amount: 0 = scrubbed in, 1 = at the end of its stint"""
     n = 0
     for k, o in enumerate(o for o in objs if o.type == "MESH" and re.search(r"tire|tyre", o.name, re.I) and len(o.data.polygons)):
         co = np.empty(len(o.data.vertices) * 3, np.float32)
@@ -356,7 +405,7 @@ def worn_tyres(objs, amount, seed):
             else:
                 nt.links.new(nt.nodes.new("ShaderNodeNewGeometry").outputs["Normal"], gr.inputs["Normal"])
             nt.links.new(gr.outputs["Normal"], bs.inputs["Normal"])
-            for q, v in (("Radius", float(max(d[1], d[2]) / 2)), ("Half width", float(d[0] / 2)), ("Amount", amount), ("Seed", seed + k * .37)):
+            for q, v in (("Cells", float(m.get("lmu_cells") or 0)), ("Grooves", float(m.get("lmu_tyre") == "W")), ("Radius", float(max(d[1], d[2]) / 2)), ("Half width", float(d[0] / 2)), ("Amount", amount * (.35 if m.get("lmu_tyre") == "W" else 1.0)), ("Seed", seed + k * .37)):
                 gr.inputs[q].default_value = v
             n += 1
     return n

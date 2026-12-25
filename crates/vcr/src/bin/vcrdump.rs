@@ -111,6 +111,28 @@ fn main() {
         }
         return;
     }
+    // `vcrdump <file> --pits`: every car's stops in the whole replay: where its box is and when it comes in, stands, goes and is
+    // out of the pit lane again, and the longest it was up on its jacks (6 s and more: new tyres), as JSON.
+    if args.iter().any(|a| a == "--pits") {
+        let mut out = Vec::new();
+        for (id, c) in &r.cars {
+            let v = pit_stops(&c.samples, f32::MIN, f32::MAX);
+            if v.is_empty() {
+                continue;
+            }
+            let mid = &v[v.len() / 2];
+            let t: Vec<String> = v
+                .iter()
+                .map(|p| {
+                    let up = p.ups.iter().map(|u| u.1 - u.0).fold(0.0, f32::max);
+                    format!("[{:.2},{:.2},{:.2},{:.2},{up:.1}]", p.enter, p.stop, p.go, p.leave)
+                })
+                .collect();
+            out.push(format!("\"{id}\":{{\"box\":[{:.3},{:.3},{:.3}],\"visits\":[{}]}}", mid.at[0], mid.at[1], -mid.at[2], t.join(",")));
+        }
+        println!("{{{}}}", out.join(","));
+        return;
+    }
     // `vcrdump <file> --health <t0> <t1>`: per car what has come off (bits, see Sample::off) each time that changes, from the
     // start of the replay to t1, and the brake discs' temperatures between t0 and t1, as JSON.
     if let Some(i) = args.iter().position(|a| a == "--health") {
@@ -155,59 +177,13 @@ fn main() {
                     w.push(a.wheel.map(|x| x as f32 / 16.0 / v));
                 }
             }
-            // pit stops: standing still and lifted off its springs (on its air jacks) at least once. [stopped, away, [[up, down], ..]]
-            let (s, mut stops, mut i) = (&c.samples, Vec::new(), 0usize);
-            let still = |i: usize| {
-                let j = s[i..].iter().position(|x| x.t >= s[i].t + 0.3).map(|k| i + k);
-                j.is_some_and(|j| {
-                    let d = (0..3).map(|k| (s[j].pos[k] - s[i].pos[k]).powi(2)).sum::<f32>().sqrt();
-                    d < 0.12 && s[j].t - s[i].t < 1.5
+            let stops: Vec<String> = pit_stops(&c.samples, t0 - 150.0, t1 + 120.0)
+                .iter()
+                .map(|p| {
+                    let u: Vec<String> = p.ups.iter().map(|(a, b)| format!("[{a:.2},{b:.2}]")).collect();
+                    format!("[{:.2},{:.2},[{}],{:.2},{:.2}]", p.stop, p.go, u.join(","), p.enter, p.leave)
                 })
-            };
-            while i < s.len() && s[i].t <= t1 + 120.0 {
-                if s[i].t < t0 - 150.0 || !still(i) {
-                    i += 1;
-                    continue;
-                }
-                let a = i;
-                while i + 1 < s.len() && (still(i + 1) || s[i + 1..].iter().take_while(|x| x.t < s[i].t + 1.2).enumerate().any(|(k, _)| still(i + 1 + k))) {
-                    i += 1;
-                }
-                let e = i;
-                i += 1;
-                if s[e].t - s[a].t < 3.0 || s[e].t - s[a].t > 400.0 {
-                    continue;
-                }
-                let mut ys: Vec<f32> = s[a..=e].iter().map(|x| x.pos[1]).collect();
-                ys.sort_by(f32::total_cmp);
-                let low = ys[ys.len() / 50];
-                let hang = |x: &vcr::Sample| x.susp.iter().map(|v| *v as f32).sum::<f32>() / 4.0;
-                let mut hs: Vec<f32> = s[a..=e].iter().map(hang).collect();
-                hs.sort_by(f32::total_cmp);
-                let stand = hs[hs.len() - 1 - hs.len() / 50];
-                let (mut ups, mut from) = (Vec::new(), None);
-                for x in &s[a..=e] {
-                    let up = x.pos[1] - low > 0.022 && stand - hang(x) > 25.0;
-                    match (up, from) {
-                        (true, None) => from = Some(x.t),
-                        (false, Some(f)) => {
-                            if x.t - f > 1.0 {
-                                ups.push(format!("[{f:.2},{:.2}]", x.t));
-                            }
-                            from = None;
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(f) = from {
-                    if s[e].t - f > 1.0 {
-                        ups.push(format!("[{f:.2},{:.2}]", s[e].t));
-                    }
-                }
-                if !ups.is_empty() {
-                    stops.push(format!("[{:.2},{:.2},[{}]]", s[a].t, s[e].t, ups.join(",")));
-                }
-            }
+                .collect();
             out.push(format!("\"{id}\":{{\"stops\":[{}],\"off\":[{}],\"roll\":[{}],\"discs\":[{}]}}", stops.join(","), ch.join(","), roll.join(","), discs.join(",")));
         }
         println!("{{{}}}", out.join(","));
@@ -235,4 +211,95 @@ fn main() {
     for ((c, t), n) in &r.stats.counts {
         println!("  ({c}, {t:2}) {n}");
     }
+}
+
+/// A stop in the car's own pit box.
+struct Stop {
+    /// Into the pit lane, standing, driving off, out of the pit lane (s).
+    enter: f32,
+    stop: f32,
+    go: f32,
+    leave: f32,
+    /// When it's up on its air jacks.
+    ups: Vec<(f32, f32)>,
+    at: [f32; 3],
+}
+
+/// Pit stops: standing still and lifted off its springs (on its air jacks) at least once.
+fn pit_stops(s: &[vcr::Sample], from: f32, to: f32) -> Vec<Stop> {
+    let (mut out, mut i) = (Vec::new(), 0usize);
+    let still = |i: usize| {
+        let j = s[i..].iter().position(|x| x.t >= s[i].t + 0.3).map(|k| i + k);
+        j.is_some_and(|j| {
+            let d = (0..3).map(|k| (s[j].pos[k] - s[i].pos[k]).powi(2)).sum::<f32>().sqrt();
+            d < 0.12 && s[j].t - s[i].t < 1.5
+        })
+    };
+    while i < s.len() && s[i].t <= to {
+        if s[i].t < from || !still(i) {
+            i += 1;
+            continue;
+        }
+        let a = i;
+        while i + 1 < s.len() && (still(i + 1) || s[i + 1..].iter().take_while(|x| x.t < s[i].t + 1.2).enumerate().any(|(k, _)| still(i + 1 + k))) {
+            i += 1;
+        }
+        let e = i;
+        i += 1;
+        if s[e].t - s[a].t < 3.0 || s[e].t - s[a].t > 400.0 {
+            continue;
+        }
+        let mut ys: Vec<f32> = s[a..=e].iter().map(|x| x.pos[1]).collect();
+        ys.sort_by(f32::total_cmp);
+        let low = ys[ys.len() / 50];
+        let hang = |x: &vcr::Sample| x.susp.iter().map(|v| *v as f32).sum::<f32>() / 4.0;
+        let mut hs: Vec<f32> = s[a..=e].iter().map(hang).collect();
+        hs.sort_by(f32::total_cmp);
+        let stand = hs[hs.len() - 1 - hs.len() / 50];
+        let (mut ups, mut since) = (Vec::new(), None);
+        for x in &s[a..=e] {
+            let up = x.pos[1] - low > 0.022 && stand - hang(x) > 25.0;
+            match (up, since) {
+                (true, None) => since = Some(x.t),
+                (false, Some(f)) => {
+                    if x.t - f > 1.0 {
+                        ups.push((f, x.t));
+                    }
+                    since = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(f) = since {
+            if s[e].t - f > 1.0 {
+                ups.push((f, s[e].t));
+            }
+        }
+        if ups.is_empty() {
+            continue;
+        }
+        // in the pit lane = at the limiter's speed or slower (60 km/h, some places 80) right up to the stop
+        let speed = |i: usize, k: usize| {
+            let d = (0..3).map(|q| (s[k].pos[q] - s[i].pos[q]).powi(2)).sum::<f32>().sqrt();
+            d / (s[k].t - s[i].t).max(1e-3)
+        };
+        let (mut enter, mut k) = (s[a].t, a);
+        while let Some(i) = s[..k].iter().rposition(|x| x.t <= s[k].t - 0.5) {
+            if speed(i, k) > 24.0 || s[a].t - s[i].t > 90.0 {
+                break;
+            }
+            enter = s[i].t;
+            k = i;
+        }
+        let (mut leave, mut k) = (s[e].t, e);
+        while let Some(i) = s[k..].iter().position(|x| x.t >= s[k].t + 0.5).map(|q| q + k) {
+            if speed(k, i) > 24.0 || s[i].t - s[e].t > 90.0 {
+                break;
+            }
+            leave = s[i].t;
+            k = i;
+        }
+        out.push(Stop { enter, stop: s[a].t, go: s[e].t, leave, ups, at: s[(a + e) / 2].pos });
+    }
+    out
 }
