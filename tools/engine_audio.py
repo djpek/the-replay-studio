@@ -1949,6 +1949,15 @@ def main():
         my_mic, my_rpm = my_mic or mm_, my_rpm if my_rpm is not None else mr_
         if sp_ is not None and (onboard_speed is None or sp_[0] > onboard_speed[0]):
             onboard_speed = sp_
+    try:                                                              # wheel guns, air jacks, the pit lane
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import pit_audio
+        got = pit_audio.add(shot, cam, right, in_cabin or cockpit_bank, n, SR, core_sound, wav_file, float(np.percentile(np.abs(L + R), 99)) or 0.2)
+        if got:
+            L += got[0]
+            R += got[1]
+    except Exception as e:  # noqa: BLE001
+        print(f"  pit sounds failed: {type(e).__name__} {e}")
     mic = os.environ.get("LMU_MIC", "auto")
     onboard = onboard_speed is not None and mic != "off" or mic == "onboard"
     # inside a car there's no trackside reverb to speak of
