@@ -4680,6 +4680,8 @@ def disc_glow_material(src, name, T, k, frames):
     bb, kk = N("ShaderNodeBlackbody"), N("ShaderNodeMath")
     bb.name, em.name, kk.name, kk.operation = "lmu_disc_bb", "lmu_disc_em", "lmu_disc_k", "MULTIPLY"
     kk.inputs[0].default_value = 1.0
+    if hasattr(m, "surface_render_method"):
+        m.surface_render_method = "BLENDED"                     # (EEVEE leaves out light on something see-through otherwise)
     if img:
         tx, bw, mu = N("ShaderNodeTexImage"), N("ShaderNodeRGBToBW"), N("ShaderNodeMath")
         tx.image, mu.operation = img, "MULTIPLY"
@@ -4719,7 +4721,7 @@ def disc_glow_material(src, name, T, k, frames):
     L(tr.outputs[0], add.inputs[0])
     L(em.outputs[0], add.inputs[1])
     L(add.outputs[0], out.inputs["Surface"])
-    animate(nt, 'nodes["lmu_disc_bb"].inputs[0].default_value', [list(np.asarray(T) + 273.0 + 170.0)], frames)     # cameras show it more orange than a pure black body
+    animate(nt, 'nodes["lmu_disc_bb"].inputs[0].default_value', [list(np.asarray(T) + 273.0 + 430.0)], frames)     # cameras show it far more orange than a pure black body
     animate(nt, 'nodes["lmu_disc_k"].inputs[1].default_value', [list(glow_strength(T, k))], frames)
     return m
 
