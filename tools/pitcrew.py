@@ -566,11 +566,20 @@ class Stop:
                 q.parent = o
                 q.matrix_basis = Matrix.Translation((0, side * (D / 2 + .003), 0)) @ Matrix(((-side, 0, 0), (0, 0, side), (0, 1, 0))).to_4x4()
 
+    def heard(self, kind, a, b, x):
+        """something that makes a noise at that place (job axes) from a to b (s)"""
+        if not DRY[0]:
+            w = self.J[:3, :3] @ np.asarray(x, float) + self.J[:3, 3]
+            HEARD.append([kind, round(float(a), 3), round(float(b), 3), *[round(float(v), 2) for v in w], self.key])
+
     def jacks(self):
         """the car's own legs: out while it's up"""
         t = self.t
         up = np.zeros(len(t))
         for a, b in self.ups if not self.trip else self.ups[:-1] + [(self.ups[-1][0], self.trip["p0"] - .45), (self.trip["q1"] + .15, self.ups[-1][1])]:
+            if b - a > .5:
+                self.heard("up", a - .12, a + .45, (0, self.ends[1] - .2, .4))
+                self.heard("down" if not (self.trip and abs(b - self.trip["p0"]) < 1) else "eased", b - .02, b + .6, (0, 0, .3))
             up = np.maximum(up, pf.ease(t, a - .12, a + .05) * (1 - pf.ease(t, b - .02, b + .25)))
         k, m = _mat("lmu_gun_steel", (.55, .55, .57), .28, 1.0), _mat("lmu_gun_black", (.02, .02, .022), .45)
         parts = []
@@ -641,6 +650,8 @@ class Stop:
         if b - a < 3:
             return
         self.fuel_t = (a, b)
+        self.heard("couple", a, a + .2, (g * self.half, self.hubs["R"][1] - .62, .9))
+        self.heard("uncouple", b, b + .3, (g * self.half, self.hubs["R"][1] - .62, .9))
         y = self.hubs["R"][1] - .62
         port = np.array([g * (self.half - .02), y, .90])
         spot = (g * (self.half + .56), y + .16)
@@ -954,6 +965,8 @@ class Stop:
             for a, z in ((b, b + .62), (b + 2.02, b + 2.62)):
                 keys += [(T(a - .30), c["at"](-.22, .60, .50)), (T(a - .08), nut(c, .08)), (T(a), nut(c, 0)), (T(z), nut(c, 0)), (T(z + .08), nut(c, .10)), (T(z + .26), c["at"](-.26, .66, .52))]
                 buzz |= (t > T(a)) & (t < T(z))
+                self.heard("gun", T(a), T(z), c["H"])
+            self.heard("wheel", T(b + 1.32), T(b + 1.4), O[q])
             dirs += [(T(b - .3), [-c["s"], 0, 0]), (T(b + 2.7), [-c["s"], 0, 0])]
             away = np.maximum(away, pf.ease(t, T(b + .72), T(b + .94)) * (1 - pf.ease(t, T(b + 1.55), T(b + 1.82))))
         away = np.maximum.reduce([away, 1 - pf.ease(t, U - .62, U - .22), pf.ease(t, T(2.72), T(2.95)) * (1 - pf.ease(t, T(4.36), T(4.60))), pf.ease(t, T(7.46), T(7.75))])
@@ -1025,6 +1038,8 @@ class Stop:
 BOOM = 2.95
 PROTO = re.compile(r"a424|valkyrie|hybrid_v8|v-lmdh|cadillac|499p|gmr001|tipo6|sc63|oreca|9x8|_963|gr10|sgc|vandervell|lmp|ligier|jsp|duqueine|g61|adess", re.I)      # their nose and tail come off in one piece
 DRY = [False]           # only to see where everybody goes: nothing is built or keyed
+JOBS = {}               # {car: where its box is: 4 x 4}
+HEARD = []              # what makes a noise: [kind, from, to, where (x, y, z), the car] -> pit_events.json, for pit_audio.py
 
 
 def paint(objs):
@@ -1116,6 +1131,8 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
     if os.environ.get("LMU_PIT", "1") == "0" or not os.path.exists(crowd_real.LIB):
         return 0
     ANIMATE[0] = animate
+    HEARD.clear()
+    JOBS.clear()
     FPS[0] = float(shot["fps"])
     t0, fps, n = float(shot.get("start_time") or 0), float(shot["fps"]), int(shot["frame_count"])
     t1 = t0 + n / fps
@@ -1180,6 +1197,7 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
             pt = pt + [0, 0, np.mean([w[2] - w[1][2] for w in W.values()])]          # (standing on its wheels)
             st = Stop(root, objs, car, stop, J, g, t0, fps, n, c, hub, ends, half, pt, coll, rig_at(J, g) if rig_at else None)
             st.PQ, st.lift = (P, Q), jack.LIFT
+            JOBS[st.key] = np.asarray(J).round(4).tolist()
             st.ups, st.lifts, st.tyres_at = own.ups, own.lifts, own.tyres_at
             if hall and hall["spots"]:
                 I = np.linalg.inv(J) @ hall["M"]
@@ -1254,6 +1272,10 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
             print(f"pit stop: car {car.get('id')} {stop[1] - stop[0]:.0f} s, " + ("fuel and tyres" if four else "fuel only") + f", garage on its {'left' if g > 0 else 'right'}", flush=True)
         if not put and hall and hall["spots"] and near < 60:
             waiting(hall, objs, car, fps, n)
+    if shot.get("out_dir") and os.path.isdir(shot["out_dir"]):
+        import json
+        with open(os.path.join(shot["out_dir"], "pit_events.json"), "w") as f:
+            json.dump(dict(start_time=t0, events=sorted(HEARD, key=lambda q: q[1]), boxes=JOBS), f)
     return done
 
 

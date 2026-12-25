@@ -29,6 +29,7 @@ SR = 48000
 LMU = os.path.expanduser(os.environ.get("LMU_ASSETS", "~/lmu-analysis"))
 VEH = os.path.join(LMU, "batch_output", "Vehicles")
 SPEED_OF_SOUND = 343.0
+FIXED = float(os.environ.get("LMU_AUDIO_FIXED") or 0)     # how loud a car at 4 m is taken to be, instead of listening to it
 CORE_SOUNDS = os.path.expanduser(os.environ.get(
     "LMU_CORE_SOUNDS",
     "~/lmu-analysis/analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/all_core_remaining/Sounds"))
@@ -1736,6 +1737,15 @@ def main():
             mono = synth_car(loops, car_dir, env, n) * cut
         if os.environ.get("LMU_NO_EXTRAS") != "1":
             mono = mono + car_extras(car_dir, rpm, thr, spd, brk, shifts, n, down_at=down_at)
+        try:                                                          # the engine is off while they work at it, and started again
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import pit_audio
+            runs = pit_audio.engine_runs(shot, car, t_emit + float(shot.get("start_time") or 0.0), car_dir, load_wav, SR, bool(_rides))
+            if runs is not None:
+                mono = (mono * runs[0] + runs[1]).astype(np.float32)
+                print(f"  car {car.get('id', '?')}: engine off for {100 * (runs[0] < .5).mean():.0f}% of the time, in the pits")
+        except Exception as e:  # noqa: BLE001
+            print(f"  engine off in the pits: {type(e).__name__} {e}")
         # our own tyre squeal on top of the game's (its skid loops are mixed far under
         # the engine and were inaudible on video). Matched to real GT3 squeal
         # (trackside clips, Dec 15): a narrow band at ~1-1.25 kHz with bands at
@@ -1952,7 +1962,7 @@ def main():
     try:                                                              # wheel guns, air jacks, the pit lane
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import pit_audio
-        got = pit_audio.add(shot, cam, right, in_cabin or cockpit_bank, n, SR, core_sound, wav_file, float(np.percentile(np.abs(L + R), 99)) or 0.2)
+        got = pit_audio.add(shot, cam, right, in_cabin or cockpit_bank, n, SR, core_sound, wav_file, FIXED or max(float(np.percentile(np.abs(L + R), 99)), 0.05))
         if got:
             L += got[0]
             R += got[1]
@@ -2012,6 +2022,10 @@ def main():
     # kerb hit or crash used to pull the whole video ~8 dB down) and round off
     # the few peaks above it with a soft limiter
     ref = float(np.percentile(np.abs(mix), 99.9))
+    if os.environ.get("LMU_AUDIO_LEVEL"):
+        print(f"  level {ref:.4f}")
+    if FIXED:                                          # (pieces of one clip that have to stay as loud as they are beside each other)
+        ref = FIXED * 4.0
     if ref > 0:
         mix = mix / ref * 0.7
         mix = (np.tanh(mix / 0.89) * 0.89).astype(np.float32)

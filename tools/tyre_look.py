@@ -38,7 +38,7 @@ def compound(which, car, wet):
         return "W"
     if which == "LM100":                                         # GT3 and LMP2 have one slick
         return "M"
-    return "MMSHMS"[(int(car.get("id") or 0) * 7 + 3) % 6]
+    return "H"                                                   # (and the hypercars, says the garage screen in his telemetry: hard or wet)
 
 
 def dress(objs, car, wet=0.0):

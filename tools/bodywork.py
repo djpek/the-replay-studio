@@ -1113,6 +1113,21 @@ def change(st, kind, proto, a, b, lead, both):
         else:
             pc.shown(o, (F(T["up"][0]), F(T["on"][1])), st.n, inside=False)
 
+    # ---- what's to be heard of it
+    side_ = [np.array([s * (hw + .02), cut + e * .10, .62]) for s in (g, -g)]
+    for i, w in enumerate(side_):
+        if base["open"]:
+            st.heard("clips", T["open"][0] + .1 * i, T["open"][1] - .25, w)
+        st.heard("clips", T["shut"][0] + .15 + .1 * i, T["shut"][1] - .1, w)
+    st.heard("seat", T["on"][0] + .72 * (T["on"][1] - T["on"][0]), T["on"][1], [0, yc, .55])
+    if base["open"]:
+        st.heard("off", T["up"][0], T["up"][1], [0, yc, .55])
+        st.heard("laid", *((T["down"][1] - .18, T["down"][1]) if front else (T["lay"][1] - .1, T["lay"][1])), (spot if front else down_) + [0, yc, .1])
+    if front and lid is not None:
+        st.heard("lid", T["lid"][0] - .05, T["lid"][0] + .2, [0, ye + .9, .9])
+        st.heard("lid", T["lid"][1] + .36, T["lid"][1] + .95, [0, ye + .9, .9])
+    if work:
+        st.heard("driver", T["work"][0] + .3, T["work"][1] - .2, [g * .8, cut + e * .3, .5])
     if not pc.DRY[0] and kind != "wing":                         # what stays on the car and was bent there is straightened out meanwhile
         at_ = T["work"][0] + .7 * work if work else T["on"][1]
         edge = st.hubs["F"][1] + .30 if front else st.hubs["R"][1] - .40
