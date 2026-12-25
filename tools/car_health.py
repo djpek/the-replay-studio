@@ -11,7 +11,7 @@ _C = {}
 
 def get(shot):
     """{car id: {off: [(frame, bits)] (the first is how the shot starts), flat: [(wheel 0-3, frame from, frame to, how much
-    smaller it rolls)], discs: frames x 4 deg C or None, stops: [(stops, goes, [[up on its jacks, down], ..])] (s of the replay)}}"""
+    smaller it rolls)], discs: frames x 4 deg C or None, stops: [(stands, goes, [[up on its jacks, down], ..], into the pit lane, out of it)] (s of the replay)}}"""
     key = (shot.get("replay_path"), shot.get("start_time"), shot.get("frame_count"), shot.get("fps"))
     if key in _C:
         return _C[key]
@@ -37,7 +37,7 @@ def get(shot):
         off = [(0, now)] + off
         T = np.array(d["discs"], float).reshape(-1, 5)
         discs = np.stack([np.interp(t, T[:, 0], T[:, 1 + k]) for k in range(4)], 1) if len(T) > 1 else None
-        out[int(c)] = dict(off=off, flat=flats(np.array(d.get("roll") or [], float).reshape(-1, 5), d["off"], t0, t1, fps), discs=discs, stops=[x for x in d.get("stops") or [] if x[1] > t0 and x[0] < t1])
+        out[int(c)] = dict(off=off, flat=flats(np.array(d.get("roll") or [], float).reshape(-1, 5), d["off"], t0, t1, fps), discs=discs, stops=[x for x in d.get("stops") or [] if x[4] > t0 and x[3] < t1])
     return out
 
 
