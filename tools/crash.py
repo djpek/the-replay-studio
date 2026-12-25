@@ -11,6 +11,7 @@ from mathutils.bvhtree import BVHTree
 import soft
 
 NOT_BODY = re.compile(r"COCKPIT|DRIVER|HELMET|WHEEL|[LR][FR](TIRE|TYRE|SPINDLE)|DISPLAYPANEL|SEAT", re.I)
+LAMP = re.compile(r"light|lamp|glo_", re.I)
 SOFT = re.compile(r"ty[ri]e|tire|barrier|armco|rail|guard|tecpro|foam|hay", re.I)
 
 
@@ -382,7 +383,7 @@ def panels(S, body, D, W, lo, hi, n, rng, most=5):
         f = int(np.argmax(far > lim))
         got = []
         for o, p, m in S:
-            if re.search(r"glass|window|light|lamp|led|cage|chassis|engine|susp|floor|aerial|wiper|rwing|_wing|plate|cable|tow", o.name, re.I) or len(o.data.polygons) < 12:
+            if re.search(r"glass|window|light|lamp|led|cage|chassis|engine|susp|floor|aerial|wiper|rwing|_wing|plate|cable|tow", o.name, re.I) or LAMP.search(o.name) or len(o.data.polygons) < 12:
                 continue
             inside = ((p > a) & (p < b)).all(1)
             if inside.sum() < 4:
@@ -448,8 +449,39 @@ def panels(S, body, D, W, lo, hi, n, rng, most=5):
             _keep(o, np.flatnonzero(rest))
             got.append((o, cover, piece, m))
         if got and sum(len(g[2].data.polygons) for g in got) > 30:
+            if "bumper" in name:
+                got += _lamps_in(S, a, b, name)
             out.append((name, f, got))
             S = [(o, _car_points(o, m), m) for o, _p, m in S]
+    return out
+
+
+def _lamps_in(S, a, b, name):
+    """the lamps that sit in that panel: they go with it, whole ones only"""
+    from bodywork import _islands, _polys
+    out = []
+    a, b = (a - .05, b + .05) if "rear" in name else (a, b)
+    for o, _p, m in S:
+        if not LAMP.search(o.name) or not len(o.data.polygons):
+            continue
+        p = _car_points(o, m)
+        if not ((p > a) & (p < b)).all(1).any():
+            continue
+        ls, lt, _mi, lv = _polys(o.data)
+        f = np.repeat(np.arange(len(ls)), lt)
+        lab = _islands(p, ls, lt, lv, np.ones(len(ls), bool))
+        lo, hi = np.full((len(ls), 3), 99.0), np.full((len(ls), 3), -99.0)
+        np.minimum.at(lo, lab[f], p[lv])
+        np.maximum.at(hi, lab[f], p[lv])
+        c = (lo + hi) / 2
+        sel = np.flatnonzero(((c > a) & (c < b)).all(1)[lab])
+        if not len(sel):
+            continue
+        if o.data.users > 1:
+            o.data = o.data.copy()
+        piece, cover = (_part(o, sel, f"lmu_{w}_{name.replace(' ', '_')}_lamp") for w in ("panel", "cover"))
+        _keep(o, np.setdiff1d(np.arange(len(ls)), sel))
+        out.append((o, cover, piece, m))
     return out
 
 
@@ -461,6 +493,7 @@ def _car_points(o, m):
 
 def fly_panels(B, P_, body, D, ci, P, Q, dl, good, vel, n, fps, rng):
     """hangs each panel on a thing of its own, bent as it was when its mounts went"""
+    from bodywork import unplugged
     for name, f, got in P_:
         f = int(np.clip(f, 1, n - 3))
         pts, parts = [], []
@@ -483,6 +516,7 @@ def fly_panels(B, P_, body, D, ci, P, Q, dl, good, vel, n, fps, rng):
             pc.matrix_basis = Matrix.Identity(4)
             pc.modifiers.clear()
             thick(pc, 3)
+            unplugged(pc)                                         # (its cable's torn: no lamp in it burns any more)
             _hide(pc, f, False)
         h = min(good, key=lambda h: abs(h["f"] - f))
         B["ride"][len(B["ob"])] = (ci, mid, np.array([1.0, 0, 0, 0]), False)
@@ -1609,6 +1643,12 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
         fly_panels(B, off_, body, D, ci, P, Q, dl, good, vel, n, fps, rng)
         if off_:
             print(f"crash: car {car.get('id')} loses " + ", ".join(f"{p_[0]} (frame {p_[1] + 1})" for p_ in off_), flush=True)
+        for name, f_, _got in off_:                               # and the lamps in it light nothing any more
+            s_ = {"front bumper": -1, "rear bumper": 1}.get(name)
+            for o in objs if s_ else ():
+                if (o.type == "LIGHT" or o.type == "MESH" and re.search(r"flare|beam", o.name, re.I)) and not o.hide_render and in_car(o, root)[1, 3] * s_ > .9 \
+                        and not any(c.data_path == "hide_render" for c in _curves(o)):
+                    _hide(o, int(np.clip(f_, 1, n - 3)), True)
         for o, cover, hi_, pieces, m in torn:
             f = min(n - 3, good[hi_]["f"] + int(round(.035 * fps)))     # it holds for a moment
             cover.hide_render = cover.hide_viewport = False
