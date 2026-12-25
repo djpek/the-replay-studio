@@ -6090,6 +6090,52 @@ def marbles_at(x, y):
     return 0.0
 
 
+def session_line(shot, car_paths, reach=450.0):
+    """Where everybody has driven up to this moment, out of the replay itself: both tyre tracks of every car, half a metre apart,
+    round where the shot is. A photo (or a short clip) then has the line the whole session laid down."""
+    exe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "vcrdump")
+    rp = shot.get("replay_path")
+    if not rp or not os.path.exists(rp) or not os.path.exists(exe):
+        return None
+    tmp = os.path.join(shot["out_dir"], "positions.bin")
+    try:
+        subprocess.run([exe, rp, "--positions", tmp, "12"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=True)
+        with open(tmp, "rb") as fh:
+            h = json.loads(fh.readline())
+            A = np.frombuffer(fh.read(), "<f4").reshape(len(h["cars"]), h["n"], 3)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    t = h["start"] + np.arange(h["n"]) / h["hz"]
+    A = A[:, t <= float(shot.get("start_time") or 0) + 1.0]
+    here = np.concatenate([np.array([tuple(v) for v in p[::15]], float).reshape(-1, 3) for p in car_paths if len(p)])[:, :2]
+    here = here[np.unique(np.round(here / 40), axis=0, return_index=True)[1]]
+    out = []
+    for c in A:
+        P = np.c_[c[:, 0], -c[:, 2]].astype(np.float64)
+        d = np.diff(P, axis=0)
+        L = np.linalg.norm(d, axis=1)
+        ok = np.isfinite(L) & (L * h["hz"] > 9.0) & (L * h["hz"] < 110.0)
+        near = np.zeros(len(L), bool)
+        i = np.flatnonzero(ok)
+        for q in np.array_split(i, max(1, len(i) // 20000)):
+            near[q] = (((P[q, None] - here[None]) ** 2).sum(2).min(1) < reach ** 2) if len(q) else False
+        i = np.flatnonzero(near)
+        if not len(i):
+            continue
+        k = np.maximum(1, np.ceil(L[i] / .5).astype(int))
+        j = np.repeat(i, k)
+        u = (np.arange(len(j)) - np.repeat(np.cumsum(k) - k, k)) / np.repeat(k, k)
+        Q = P[j] + d[j] * u[:, None]
+        s_ = np.stack([d[j, 1], -d[j, 0]], 1) / L[j][:, None]
+        out += [Q + s_ * .8, Q - s_ * .8]
+    if not out:
+        return None
+    out = np.concatenate(out)
+    print(f"racing line: {len(out)} tyre marks from the session so far", flush=True)
+    return out
+
+
 def add_track_rubber(shot, car_paths, track_objs):
     """Rubbered-in track like real race footage: where the tyres run (the
     racing line, and the kerbs cars use) the asphalt is darker and a little
@@ -6114,6 +6160,12 @@ def add_track_rubber(shot, car_paths, track_objs):
         side = np.stack([f[:, 1], -f[:, 0]], axis=1)
         for r in (0.8, -0.8):                       # left / right tyre lines
             pts.append((P[:, :2] + side * r)[ok])
+    try:
+        whole = session_line(shot, car_paths)
+        if whole is not None and len(whole) > 400:
+            pts = [whole]
+    except Exception as e:  # noqa: BLE001
+        print(f"session line failed: {type(e).__name__} {e}", flush=True)
     if not pts:
         return
     pts = np.concatenate(pts)
@@ -7774,6 +7826,94 @@ def car_motion_jolts(shot, cl, cr, car_paths):
     return out_l, out_r
 
 
+WEAR_CARS = []
+
+
+def near_side(f, cam):
+    """How far to focus on a car (its frame f from the shot): the bodywork nearest the lens, not the middle of the car, so the
+    nose, lights and badge are what's sharp when it comes towards you."""
+    c = cv(f[:3]) + Vector((0, 0, 0.45))
+    v = c - cam
+    d = v.length
+    if d < 4.0 or len(f) < 7:
+        return d
+    u, q = v / d, cq(f[3:7])
+    reach = 2.25 * abs(u.dot(q @ Vector((0, 1, 0)))) + 0.95 * abs(u.dot(q @ Vector((1, 0, 0))))
+    return max(1.0, d - 0.82 * reach)
+
+
+def lived_in(shot, car_paths, track_objs, cl):
+    """Used cars and tyres, a road with a history, people in the stands, wind and litter (car_wear.py, road_wear.py, crowd3d.py, trackside.py)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import car_wear, crowd3d, loose_parts, road_wear, trackside
+    lens = lambda P: _lens_distance(shot, P)
+    wet = max(float(shot.get("rain") or 0), float(shot.get("wetness") or 0))
+    done = 0
+    kids = child_map()
+    for root, _objs, car in WEAR_CARS:
+        objs = descendants(root, kids)                      # (as it is now: parts were joined and dropped since)
+        near = car_min_cam_dist(car, shot)
+        if near is not None and near > 400:
+            continue
+        seed = float(car.get("id") or 0)
+        a = car_wear.amount_of(car, seed, float(shot.get("start_time") or 0)) * (1 - .6 * wet)
+        done += car_wear.dirty_car(root, objs, a, seed * .137) > 0
+        car_wear.worn_tyres(objs, .85 * float(os.environ.get("LMU_WEAR", "1")), seed * .211)
+        car_wear.cloth_folds(objs)
+        if near is None or near < 70:
+            try:
+                got = loose_parts.loosen(root, objs, car, shot["fps"], animate, shot.get("still_frame") is not None)
+                print(f"loose parts of car {car.get('id')}: {got[0]} aerials, {got[1]} wipers", flush=True)
+            except Exception as e:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+                print(f"loose parts failed: {e}", flush=True)
+    print(f"wear: {done} cars dirty from the race", flush=True)
+    road_wear.roads(track_objs, shot)
+    # who the crowd looks at: at each moment the car nearest to what the camera sees
+    n = max((len(p) for p in car_paths), default=0)
+    at = []
+    if n:
+        C = np.array([[tuple(p[min(i, len(p) - 1)]) for p in car_paths] for i in range(n)], float)
+        cam = np.array([tuple(v) for v in cl], float)
+        cam = cam[np.minimum(np.arange(n), len(cam) - 1)]
+        look = np.array([tuple(cam_q(c[3:7]) @ Vector((0, 0, -1))) for c in shot["camera"]])[np.minimum(np.arange(n), len(shot["camera"]) - 1)]
+        d = C - cam[:, None]
+        far = np.linalg.norm(d, axis=2)
+        off = 1 - (d * look[:, None]).sum(2) / np.maximum(far, .1)
+        score = far * (1 + 12 * off)
+        best, now = [], int(score[0].argmin())
+        for i in range(n):                                  # they don't switch for every small difference
+            k = int(score[i].argmin())
+            if score[i, k] < .7 * score[i, now]:
+                now = k
+            best.append(now)
+        at = C[np.arange(n), best]
+        k = min(n, int(shot["fps"] * .5) | 1)
+        if k > 2 and shot.get("still_frame") is None:
+            pad = np.pad(at, ((k // 2, k // 2), (0, 0)), mode="edge")
+            at = np.stack([np.convolve(pad[:, j], np.ones(k) / k, "valid") for j in range(3)], 1)
+        at = [tuple(v) for v in at]
+        ob = crowd3d.add_crowd(shot, track_objs, lens, at, np.concatenate([np.array([tuple(v) for v in p[::10]], float).reshape(-1, 3) for p in car_paths if len(p)]))
+        if ob is not None:
+            track_objs.append(ob)
+        crowd3d.marshals_look(track_objs, at, lens)
+    dg = bpy.context.evaluated_depsgraph_get()
+
+    def ground(P):
+        """The road under each place, straight down from just above it (not the bridge over it)."""
+        z = np.full(len(P), np.nan)
+        for i, p in enumerate(P):
+            ok, loc, nr, _i, ob_, _m = bpy.context.scene.ray_cast(dg, Vector((p[0], p[1], p[2] + 1.2)), Vector((0, 0, -1)), distance=3.0)
+            if ok and nr.z > .8 and not ob_.name.startswith(("lmu_", "car_", "fx_")):
+                z[i] = loc.z
+        return z
+    cen = np.concatenate([np.array([tuple(v) for v in p[::max(1, len(p) // 600)]], float).reshape(-1, 3) for p in car_paths if len(p)])
+    trackside.rubber(RUBBER_MAP[0], lens, ground, cen)
+    if shot.get("still_frame") is None:
+        trackside.sway()
+
+
 def rest_scatter(on):
     """on: the trees, grass and ferns (hundreds of thousands of copies) stay out of the scene Blender keeps up to date while
     it's being built (renders have them either way): with them every small update took half a second. off: back in, for the file."""
@@ -8141,6 +8281,7 @@ def build(shot):
         if car.get("model") and car["model"].endswith(".blend"):
             copied = single_interior([o for o in cars_coll.objects if o.parent and descends(o, root)])
             solid_rims(copied)
+            WEAR_CARS.append((root, copied, car))
             try:
                 standin_materials(copied)
                 alcantara(copied, shot["out_dir"])
@@ -8325,6 +8466,12 @@ def build(shot):
     except Exception as e:  # noqa: BLE001
         print(f"track rubber failed: {e}", flush=True)
     try:
+        lived_in(shot, car_paths, track_objs, cl)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print(f"wear and life failed: {e}", flush=True)
+    try:
         add_car_fx(scene, shot, car_paths, cl, track_objs)
     except Exception as e:  # noqa: BLE001
         import traceback
@@ -8341,12 +8488,13 @@ def build(shot):
         # always in CAR_ROOTS order, so the old lookup could pick another car)
         fr = _tap_car["frames"]
         last = None
+        lastf = None
         focus = []
         for i in range(len(cl)):
             f = fr[i] if i < len(fr) else None
             if f is not None:
-                last = cv(f[:3]) + Vector((0, 0, 0.6))
-            focus.append(max(0.3, (last - cl[i]).length) if last is not None else float(shot.get("focus_distance", 30.0)))
+                last, lastf = cv(f[:3]) + Vector((0, 0, 0.6)), f
+            focus.append(max(0.3, near_side(lastf, cl[i])) if last is not None else float(shot.get("focus_distance", 30.0)))
         print(f"focus: car {tap_car} (from its frames)", flush=True)
     elif tap_car is not None and tap_car in ids and ids.index(tap_car) < len(car_paths):
         # tapped a car in the studio: keep it sharp all shot
@@ -8369,7 +8517,7 @@ def build(shot):
             half_v = math.radians(cf[i][7]) / 2.0
             half_h = math.atan(math.tan(half_v) * aspect)
             best = None
-            for pth in car_paths:
+            for pth, (_r, car_) in zip(car_paths, CAR_ROOTS):
                 if i >= len(pth):
                     continue
                 v = pth[i] + Vector((0, 0, 0.6)) - cl[i]
@@ -8385,7 +8533,8 @@ def build(shot):
                     continue
                 score = max(ax, ay) + dist / 300.0
                 if best is None or score < best[0]:
-                    best = (score, dist)
+                    f_ = car_["frames"][i] if i < len(car_["frames"]) else None
+                    best = (score, near_side(f_, cl[i]) if f_ is not None else dist)
             raw.append(best[1] if best else None)
         first = next((d for d in raw if d is not None), float(shot.get("focus_distance", 30.0)))
         focus, cur = [], first
@@ -8609,6 +8758,9 @@ def build(shot):
             # (the Spa two-lap video's: outdoors in the sun the rest changes nothing)
             cyc.max_bounces, cyc.diffuse_bounces, cyc.glossy_bounces, cyc.transmission_bounces = 4, 1, 2, 4
             cyc.caustics_reflective = cyc.caustics_refractive = False
+            if shot.get("still_frame") is not None:
+                # a photo has the time: shade picks up the colour of what's beside it
+                cyc.max_bounces, cyc.diffuse_bounces, cyc.glossy_bounces, cyc.transmission_bounces = 8, 3, 4, 8
         if scene.world:
             # the sky is smooth: where its light comes from is known well enough at 512 (4096 took 0.5 s a frame)
             scene.world.cycles.sampling_method, scene.world.cycles.sample_map_resolution = "MANUAL", 512
@@ -10162,6 +10314,12 @@ def main():
             if subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", photo, "-vf", vf.replace(":allf=t", ""),
                                tmp]).returncode == 0:
                 os.replace(tmp, photo)
+        elif not vf and os.path.exists(photo):
+            try:
+                import trackside
+                trackside.grain(photo)
+            except Exception as e:  # noqa: BLE001
+                print(f"grain failed: {e}", flush=True)
         say("FRAME", f"1 1 {time.time() - t0:.1f}")
         jellyfin_sync(out)
         say("VIDEO", photo)
