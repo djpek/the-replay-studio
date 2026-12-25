@@ -795,10 +795,32 @@ def lid_man(c, lid):
         m[:3, 3] -= m_
         c_.parent, c_.matrix_parent_inverse, c_.matrix_basis = E, Matrix.Identity(4), Matrix(m.tolist())
         pc.shown(c_, (F(off_), F(on_)), st.n)
-        pc.shown(q_, (F(off_), F(on_)), st.n, inside=False)
+        was, made_ = _co(q_.data), _attr(q_.data, "lmu_new")
+        bent_ = made_ is not None and len(made_) == len(was) and np.linalg.norm(made_ - was, axis=1).max() > 2e-3
+        if bent_:                                                # the bent nose held it out of shape: it springs back once it's loose,
+            c_.data = c_.data.copy()                             # and lies flat when it's put back on
+            c_.data.vertices.foreach_set("co", made_.astype(np.float32).ravel())
+            c_.data.update()
+            h = q_.copy()
+            h.name, h.data = q_.name + "_mended", c_.data.copy()
+            h.animation_data_clear()
+            for o_ in q_.users_collection:
+                o_.objects.link(h)
+            pc.shown(h, (F(on_), 1e9), st.n)
+            pc.shown(q_, (-1e9, F(off_)), st.n)
+        else:
+            pc.shown(q_, (F(off_), F(on_)), st.n, inside=False)
         crash.thick(c_, 4)
         if fx is not None:
             fx.put_on(c_, m, pc.ANIMATE[0], st.t0, st.fps, st.n)
+            if bent_:
+                if not c_.data.shape_keys:
+                    c_.shape_key_add(name="Basis", from_mix=False)
+                k_ = c_.shape_key_add(name="bent", from_mix=False)
+                k_.data.foreach_set("co", was.astype(np.float32).ravel())
+                k_.slider_min = -1.0
+                x_ = np.clip(st.t0 + np.arange(st.n) / st.fps - l0, 0, 20)
+                pc.ANIMATE[0](c_.data.shape_keys, 'key_blocks["bent"].value', [(np.exp(-x_ * 8) * np.cos(x_ * 15)).tolist()], np.arange(1, st.n + 1, dtype=np.float32))
     at = lambda v: X + np.einsum("kij,kj->ki", Rm, np.broadcast_to(np.array(v, float), X.shape) + (fx.at(v) if fx is not None else 0.0))
     two = tuple(at([g * (wd - .01), d, -.01]) for d in (-.30, .30))
     if (two[0][0, 1] > two[1][0, 1]):
