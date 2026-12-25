@@ -234,7 +234,7 @@ def _linear(o):
 
 
 # ------------------------------------------------------------------ marshals
-def _suit(name, colour, key):
+def _suit(name, colour, key, shade=(3.2, .25)):
     """the overalls of `name` in another colour (its picture's light and dark kept)"""
     L = library()
     out = []
@@ -252,7 +252,7 @@ def _suit(name, colour, key):
             nt.links.new(t.outputs["Color"], bw.inputs[0])
             sc = nt.nodes.new("ShaderNodeMath")
             sc.operation = "MULTIPLY_ADD"
-            sc.inputs[1].default_value, sc.inputs[2].default_value = 3.2, .25
+            sc.inputs[1].default_value, sc.inputs[2].default_value = shade
             nt.links.new(bw.outputs[0], sc.inputs[0])
             v = nt.nodes.new("ShaderNodeVectorMath")
             v.operation = "SCALE"
@@ -273,6 +273,29 @@ def wear(body, mats):
     for i, m in enumerate(mats):
         if m is not None and i < len(body.data.materials):
             body.data.materials[i] = m
+
+
+def shoes(body, mats, boots, top=.095):
+    """what's lower than that on the overalls is his boots"""
+    me = body.data
+    n = len(me.materials)
+    v = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", v)
+    v = v.reshape(-1, 3)
+    z = v[:, 2] if np.ptp(v[:, 2]) > np.ptp(v[:, 1]) else v[:, 1]
+    z = (z - z.min()) / max(1e-6, np.ptp(z)) * 1.8
+    lv, lt = np.empty(len(me.loops), np.int32), np.empty(len(me.polygons), np.int32)
+    me.loops.foreach_get("vertex_index", lv)
+    me.polygons.foreach_get("loop_total", lt)
+    c = np.bincount(np.repeat(np.arange(len(lt)), lt), z[lv], len(lt)) / lt
+    mi = np.empty(len(lt), np.int32)
+    me.polygons.foreach_get("material_index", mi)
+    for i, (a, b) in enumerate(zip(mats, boots)):
+        if a is not b and a is not None:
+            me.materials.append(b)
+            mi[(mi == i) & (c < top)] = len(me.materials) - 1
+    me.polygons.foreach_set("material_index", mi)
+    me.update()
 
 
 def swing_flag(rig, t0, secs, fps):
@@ -357,7 +380,9 @@ def marshals(track_objs, car_at, view, fps, frames, hits, ground=None):
     coll = bpy.data.collections.new("lmu_marshals")
     L["col"].children.link(coll)
     done = 0
-    mats = _suit("Construction_Male_03", (.80, .16, .02), "marshal")
+    who = ("Construction_Male_03", "Construction_Male_01")
+    mats = [_suit(who[0], (.80, .16, .02), "marshal0"), _suit(who[1], (.80, .16, .02), "marshal1", (.8, .62))]      # (his shirt is checked)
+    boots = [_suit(w, (.035, .032, .03), f"marshal{i}_boots") for i, w in enumerate(who)]
     for o in list(track_objs):
         try:
             if o.type != "MESH" or not re.search(r"(corner|flag|safety|starter)worker|marshal_(?!booth|post|light)", o.name, re.I) or o.hide_render:
@@ -382,8 +407,11 @@ def marshals(track_objs, car_at, view, fps, frames, hits, ground=None):
         if view(mid[None])[0] > 260:
             continue
         o.hide_render = True
-        rig, body = actor("Construction_Male_03", view(mid[None])[0] > 40, coll)
-        wear(body, mats)
+        flag = not re.search(r"safety|starter", o.name, re.I)     # two at a post: one has the flag, the other one looks out with him
+        w = 0 if flag else 1
+        rig, body = actor(who[w], view(mid[None])[0] > 40, coll)
+        wear(body, mats[w])
+        shoes(body, mats[w], boots[w], (.075, .095)[w])
         rig.rotation_mode = "XYZ"
         i0 = len(car_at) // 2
         yaw = math.atan2(car_at[i0][0] - mid[0], -(car_at[i0][1] - mid[1]))
@@ -393,7 +421,7 @@ def marshals(track_objs, car_at, view, fps, frames, hits, ground=None):
         I, W = clips("m", "idle"), clips("m", "wave")
         pre = rng.uniform(0, 12)
         c = I[rng.integers(len(I))]
-        if near:
+        if near and flag:
             t = min(near) / fps + rng.uniform(.7, 1.6)
             play(rig, [(c, secs + pre + 2)], fps, -pre)
             swing_flag(rig, t, max(.5, secs - t + 1), fps)
@@ -410,6 +438,8 @@ def marshals(track_objs, car_at, view, fps, frames, hits, ground=None):
                 fl.hide_render = h
                 fl.keyframe_insert("hide_render", frame=max(1, f))
         else:
+            T = clips("m", "talk")
+            c = T[rng.integers(len(T))] if near and T else c      # (he's on the radio about it)
             play(rig, [(c, secs + pre + 2)], fps, -pre)
         step = max(1, len(car_at) // 60)
         a = np.unwrap([math.atan2(p[0] - mid[0], -(p[1] - mid[1])) for p in car_at])

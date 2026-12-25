@@ -9148,7 +9148,8 @@ def image_to_file(im, limit=0):
     else:
         return False
     stem = re.sub(r"[^\w.-]", "_", os.path.splitext(os.path.basename(im.filepath_raw.replace("\\", "/")) or im.name)[0])
-    d = os.path.join(TEX_DIR, f"{key}_{limit}")
+    mask = im.alpha_mode in ("CHANNEL_PACKED", "NONE")            # its alpha is a mask: the colour stays where it's 0
+    d = os.path.join(TEX_DIR, f"{key}_{limit}" + ("m" if mask and limit else ""))
     os.makedirs(d, exist_ok=True)
     if data is not None:
         full = os.path.join(TEX_DIR, f"{key}_0", stem + ext)
@@ -9163,7 +9164,10 @@ def image_to_file(im, limit=0):
     else:
         dst = os.path.join(d, stem + ".png")
         if not os.path.exists(dst):
-            buf = oiio.ImageBuf(src)
+            how = oiio.ImageSpec()
+            if mask:
+                how.attribute("oiio:UnassociatedAlpha", 1)
+            buf = oiio.ImageBuf(src, 0, 0, how)
             sp = buf.spec()
             k = limit / max(sp.width, sp.height, 1)
             if buf.has_error or sp.width == 0:
@@ -9172,6 +9176,8 @@ def image_to_file(im, limit=0):
                 buf = oiio.ImageBufAlgo.resize(buf, roi=oiio.ROI(0, max(1, int(sp.width * k)), 0, max(1, int(sp.height * k)),
                                                                  0, 1, 0, sp.nchannels))
             buf.set_write_format(oiio.UINT8)
+            if mask:
+                buf.specmod().attribute("oiio:UnassociatedAlpha", 1)
             if not buf.write(dst + ".tmp.png"):
                 return False
             os.replace(dst + ".tmp.png", dst)

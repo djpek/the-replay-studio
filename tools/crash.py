@@ -1122,7 +1122,15 @@ def soft_hits(S, good, P, Q, paths, n, fps, ground, walls):
                 if k is not None:
                     top = max(top, z)
             at = np.array([h["wall"][0], h["wall"][1], gz])
-            wall = soft.Tyres(at, t1, h["nw"], gz, gz + min(top, 1.35)) if h["tyres"] else soft.Rail(at, t1, h["nw"], gz, gz + min(top, 1.3), not h["soft"])
+            span = [0.0, 0.0]                                     # how far the wall goes on to both sides: many hits are at an end of one
+            for e, sg in enumerate((-1, 1)):
+                for s in np.arange(.6, 8.6, .6):
+                    if not any(walls.nearest(at + t1 * sg * s + [0, 0, z], .85) is not None for z in (.35, .7)):
+                        break
+                    span[e] = sg * float(s)
+            h["span"] = span
+            wall = soft.Tyres(at, t1, h["nw"], gz, gz + min(top, 1.35), span=span) if h["tyres"] else \
+                soft.Rail(at, t1, h["nw"], gz, gz + min(top, 1.3), not h["soft"], span=span)
         R = soft.collide(body, wall, P, Q, fps, h["f"] - max(2, int(.03 * fps)), h["f"] + int(1.3 * fps), h["nw"] if h["what"] is not None else None)
         fr = R["frames"]
         D[fr] = R["car"]

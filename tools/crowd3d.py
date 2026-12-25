@@ -180,6 +180,13 @@ def add_crowd(shot, track_objs, view, car_at, road=None, ground=None):
             A[i, 4] += math.pi
     fps = float(shot.get("fps") or 30)
     frames = int(shot["frame_count"])
+    if ground is not None:                                      # one flat card has several people on it: on a slope each gets down (or up) to the grass
+        st = np.flatnonzero(A[:, 5] < .5)
+        if len(st):
+            z = ground(A[st, :3] + [0, 0, .35]) - A[st, 2]
+            on = np.isfinite(z) & (z > -1.6) & (z < .3)
+            A[st[on], 2] += z[on]
+            print(f"crowd: {on.sum()} of {len(st)} standing ones set on the ground, {np.percentile(z[on], 5) if on.any() else 0:.2f} to {np.percentile(z[on], 95) if on.any() else 0:.2f} m", flush=True)
     # some are on their way somewhere: along the stand, or leaving
     if ground is not None:
         st = np.flatnonzero((A[:, 5] < .5) & (far[keep] < 160))

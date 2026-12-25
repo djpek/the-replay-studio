@@ -107,8 +107,9 @@ class Tyres:
     """Stacks of old tyres, two deep, strapped to their neighbours, in front of something solid."""
     R, T = .30, .21
 
-    def __init__(self, at, t1, nw, ground, top, reach=8.5, deep=2):
+    def __init__(self, at, t1, nw, ground, top, reach=8.5, deep=2, span=(-99, 99)):
         s = np.arange(-reach, reach + .01, .61)
+        s = s[(s > min(span[0], -.7) - .3) & (s < max(span[1], .7) + .3)]      # (only where there is a wall)
         nz = max(2, min(7, int(round((top - ground) / self.T))))
         S, D, Z = np.meshgrid(np.arange(len(s)), np.arange(deep), np.arange(nz), indexing="ij")
         self.shape = S.shape
@@ -204,8 +205,9 @@ class Tyres:
 class Rail:
     """A steel guard rail on posts (or, solid: concrete that doesn't move): one row of masses that only go back."""
 
-    def __init__(self, at, t1, nw, ground, top, solid=False, reach=8.5):
+    def __init__(self, at, t1, nw, ground, top, solid=False, reach=8.5, span=(-99, 99)):
         self.s = np.arange(-reach, reach + .01, .5)
+        self.s = self.s[(self.s > min(span[0], -.6) - .3) & (self.s < max(span[1], .6) + .3)]
         self.at, self.t1, self.nw, self.solid = at, t1, nw, solid
         self.zmid, self.half = (ground + top) / 2, (top - ground) / 2 + .12
         n = len(self.s)
@@ -222,7 +224,7 @@ class Rail:
         k = g.astype(int)
         w = g - k
         pen = d - (self.u[k] * (1 - w) + self.u[k + 1] * w)
-        on = (pen > 0) & (pen < 1.2) & (np.abs(x[:, 2] - self.zmid) < self.half) & (np.abs(s) < -self.s[0])
+        on = (pen > 0) & (pen < 1.2) & (np.abs(x[:, 2] - self.zmid) < self.half) & (s > self.s[0]) & (s < self.s[-1])
         Fc = np.zeros_like(x)
         self.load[:] = 0
         if not on.any():
@@ -307,14 +309,30 @@ def collide(body, wall, P, Q, fps, f0, f1, nw=None, free=True, dt=1.0e-4):
     out_c, out_w, out_y, out_f = [body.local - body.X0], [wall.moved()], [0.0], [0.0]
     if hasattr(wall, "t"):
         wall.t = f0 / fps
+    # The replay has a place every few hundredths of a second: between two of them the car goes on smoothly (without that its
+    # speed would jump at each, and the far end of the car crumple from its own weight).
+    U = np.array(Q, float)
+    for i in range(1, n):
+        if U[i] @ U[i - 1] < 0:
+            U[i] = -U[i]
+    dU, dP = np.gradient(U, axis=0), V / fps
+    p_, q_ = P[f0], U[f0] / np.linalg.norm(U[f0])
+    vr_, loose = None, ~core
+    most = 25 * 9.81 * dt                                        # what its own weight does to it, up to so many g; the rest is the replay's jumps
     for i in range(f0, f1):
         peak = 0.0
-        q0, q1 = Q[i], Q[i + 1] if Q[i] @ Q[i + 1] >= 0 else -Q[i + 1]
         for s in range(sub):
             w = (s + 1) / sub
-            q = q0 * (1 - w) + q1 * w
+            h0, h1, g0, g1 = 2 * w ** 3 - 3 * w * w + 1, 3 * w * w - 2 * w ** 3, w ** 3 - 2 * w * w + w, w ** 3 - w * w
+            q = h0 * U[i] + h1 * U[i + 1] + g0 * dU[i] + g1 * dU[i + 1]
             q = q / np.linalg.norm(q)
-            p = P[i] * (1 - w) + P[i + 1] * w - nw * y
+            p = h0 * P[i] + h1 * P[i + 1] + g0 * dP[i] + g1 * dP[i + 1] - nw * y
+            vr = (p + _rot(q[None], _rot((q_ * [1, -1, -1, -1])[None], x - p_)) - x) / dt
+            if vr_ is not None:
+                dv = vr - vr_
+                g = np.sqrt((dv * dv).sum(1))
+                v[loose] += (dv * np.maximum(0, 1 - most / np.maximum(g, 1e-9))[:, None])[loose]
+            vr_, p_, q_ = vr, p, q
             F = body.forces(x, v)
             Fc, Ft, tot = wall.contact(x[shell], v[shell], r)
             F[shell] += Fc
