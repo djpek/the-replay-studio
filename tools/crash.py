@@ -1030,6 +1030,16 @@ def push_barrier(o, h, n, animate, only=None):
         y[fr] = w
         y[fr[-1]:] = w[-1]
         _key(sk, ob.data, y, n, animate)
+    names = lambda q: q.name + " " + " ".join(m.name for m in q.data.materials if m)
+    if o != h["what"] and re.search(r"canvas|cover|banner|belt", names(h["what"]), re.I) and not re.search(r"canvas|cover|banner|belt|_?ad_?\d", names(o), re.I):
+        # the tyres behind a cover: each bends over its own faces, so they'd come through it here and there. A little further back
+        near = np.clip(1 - np.abs((p - h["wall"]) @ h["nw"]) / .9, 0, 1)[:, None]
+        sk = ob.shape_key_add(name="behind", from_mix=False)
+        sk.data.foreach_set("co", (v - h["nw"][None] * .09 * near * edge @ inv.T).astype(np.float32).ravel())
+        big = np.zeros(n)
+        big[fr] = np.abs(M_).reshape(len(fr), -1).max(1)
+        big[fr[-1]:] = big[fr[-1]]
+        _key(sk, ob.data, np.clip(big / .02, 0, 1), n, animate)
     return ob
 
 
