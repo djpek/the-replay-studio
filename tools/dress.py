@@ -170,11 +170,16 @@ def overalls(key, name, c1, steel):
 BAND = (.60, .80)
 
 
-def arms(me, rig):
+def arms(body, rig):
     """for the overalls' colours: how far down its upper arm every place of the sleeves is (lmu_arm: 0 shoulder, 1 elbow; -1 elsewhere), and
     how much it's on the side of the body or the underside of an arm (lmu_side: 0..1), where the cloth is black"""
+    me = body.data
     if me.attributes.get("lmu_arm") or not len(me.vertices):
         return
+    names = {g.index: bool(re.search("UpperArm|Forearm|Hand|Finger", g.name)) for g in body.vertex_groups}
+    mine = np.array([sum(g.weight * names.get(g.group, False) for g in x.groups) > .5 * max(1e-6, sum(g.weight for g in x.groups)) for x in me.vertices])         # (what moves with an arm; the ribs beside it don't)
+    if not mine.any():
+        mine[:] = True
     v = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get("co", v)
     v = v.reshape(-1, 3)
@@ -191,7 +196,7 @@ def arms(me, rig):
             k = (v - P[i]) @ d / (d @ d)
             r = v - P[i] - k[:, None] * d
             far = np.linalg.norm(r, axis=1)
-            q = (far < .12) & (k > (.12 if i == 0 else -.02)) & (k < 1.05)
+            q = mine & (far < .14) & (k > (-.05 if i == 0 else -.02)) & (k < 1.05)
             if i == 0:
                 down = np.where(q, k, down)
             e = d / np.linalg.norm(d)

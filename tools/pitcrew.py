@@ -505,7 +505,7 @@ class Stop:
         body.data = suit("Construction_Male_03", coat or self.wear, self.second, f"{self.key}_lead" if coat else self.key)
         if dress.there():
             dress.put(body)
-            dress.arms(body.data, rig)
+            dress.arms(body, rig)
         body["lmu_band"] = float(band and not yellow)
         put_on(rig, lid_for(self.car, yellow, self.colour, self.second, self.key), self.coll)
         return p, rig
@@ -1651,7 +1651,7 @@ def waiting(hall, objs, car, fps, n):
         body.data = suit("Construction_Male_03", c1, c2, key)
         if dress.there():
             dress.put(body)
-            dress.arms(body.data, rig)
+            dress.arms(body, rig)
         body["lmu_band"] = float(i in (0, 2, 3))
         put_on(rig, lid_for(car, i == 6, c1, c2, key), hall["coll"])
         C = crowd_real.clips("m", "sit" if sits else "idle")
