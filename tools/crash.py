@@ -603,25 +603,64 @@ def _car_points(o, m):
     return v.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
 
 
+def shape_of(pts, tris):
+    """What a loose panel really is to the road: sheets of one weight. pts: its corners, tris: its triangles -> (middle of its weight, its
+    own axes as rows, inertia per kg about them, 16 points it can touch down on: the ones that stick out the furthest)"""
+    T = pts[tris]
+    a = np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1) + 1e-9
+    a /= a.sum()
+    mid = (T.mean(1) * a[:, None]).sum(0)
+    c = np.concatenate([T[:, 0] + T[:, 1], T[:, 1] + T[:, 2], T[:, 2] + T[:, 0]]) / 2 - mid      # (exact for flat triangles)
+    w = np.tile(a, 3) / 3
+    ax = np.linalg.eigh((c * w[:, None]).T @ c)[1].T[::-1]
+    if np.linalg.det(ax) < 0:
+        ax[2] *= -1
+    l = c @ ax.T
+    m2 = (l ** 2 * w[:, None]).sum(0)
+    L = (pts - mid) @ ax.T
+    k = np.arange(400) + .5                                     # its outline: the furthest point each way
+    ph, th = np.arccos(1 - 2 * k / 400), math.pi * (1 + 5 ** .5) * k
+    E = L[np.unique((L @ np.stack([np.cos(th) * np.sin(ph), np.sin(th) * np.sin(ph), np.cos(ph)])).argmax(0))]
+    got = [int(np.linalg.norm(E, axis=1).argmax())]
+    d = np.linalg.norm(E - E[got[0]], axis=1)
+    while len(got) < 16:
+        got.append(int(d.argmax()))
+        d = np.minimum(d, np.linalg.norm(E - E[got[-1]], axis=1))
+    return mid, ax, m2.sum() - m2 + 1e-4, E[got]
+
+
 def fly_panels(B, P_, moved_, ci, P, Q, dl, good, vel, n, fps, rng):
     """hangs each panel on a thing of its own, bent as it was when its mounts went"""
     from bodywork import unplugged
     for name, f, got in P_:
         f = int(np.clip(f, 1, n - 3))
-        pts, parts = [], []
+        pts, parts, tris = [], [], []
         for o, cover, pc, m in got:
             _hide(cover, f, True)
             c = _car_points(pc, m)
             c = c + moved_(c, f)
+            pc.data.calc_loop_triangles()
+            t_ = np.empty(len(pc.data.loop_triangles) * 3, np.int32)
+            pc.data.loop_triangles.foreach_get("vertices", t_)
+            tris.append(t_.reshape(-1, 3) + sum(map(len, pts)))
             pts.append(c)
             parts.append((pc, c))
-        A = np.concatenate(pts)
-        mid = (A.min(0) + A.max(0)) / 2
-        half = np.maximum(np.ptp(A, axis=0) / 2, .02) * [.96, .96, .9]
+        A, tris = np.concatenate(pts), np.concatenate(tris)
+        if len(tris):                                            # (a cut-out piece still has the rest of the car's points, in no face)
+            u_, tris = np.unique(tris, return_inverse=True)
+            A, tris = A[u_], tris.reshape(-1, 3)
+        lid = name in ("bonnet", "boot lid")
+        mid, half, qc = (A.min(0) + A.max(0)) / 2, np.maximum(np.ptp(A, axis=0) / 2, .02) * [.96, .96, .9], np.array([1.0, 0, 0, 0])
+        ax = np.eye(3)
+        if not lid and len(tris):                                # a bumper is an open shell, not a crate: it stands on its edges and goes over
+            mid, ax, in_, foot = shape_of(A, tris)
+            half = np.maximum(np.ptp(foot, axis=0) / 2, .02)
+            qc = np.array(tuple(Matrix(ax.T.tolist()).to_quaternion()))
+            B.setdefault("shape", {})[len(B["ob"])] = (foot, in_, min(good, key=lambda h: abs(h["f"] - f))["nw"])
         e = bpy.data.objects.new(f"lmu_off_{name.replace(' ', '_')}", None)
         bpy.context.scene.collection.objects.link(e)
         for pc, c in parts:
-            pc.data.vertices.foreach_set("co", (c - mid).astype(np.float32).ravel())
+            pc.data.vertices.foreach_set("co", ((c - mid) @ ax.T).astype(np.float32).ravel())
             pc.data.update()
             pc.parent = e
             pc.matrix_parent_inverse = Matrix.Identity(4)
@@ -631,15 +670,14 @@ def fly_panels(B, P_, moved_, ci, P, Q, dl, good, vel, n, fps, rng):
             unplugged(pc)                                         # (its cable's torn: no lamp in it burns any more)
             _hide(pc, f, False)
         h = min(good, key=lambda h: abs(h["f"] - f))
-        B["ride"][len(B["ob"])] = (ci, mid, np.array([1.0, 0, 0, 0]), False)
+        B["ride"][len(B["ob"])] = (ci, mid, qc, False)
         area = float(np.sort(half)[1:].prod() * 4)
         kg = max(1.5, 6.0 * area)
-        add(B, e, P[f] + dl[f] + qrot(Q[f], mid), Q[f].copy(), half, .01, f, h, vel, P, Q, mid, rng, .8, sail=.6 * area / kg)
+        add(B, e, P[f] + dl[f] + qrot(Q[f], mid), qmul(Q[f], qc), half, .01, f, h, vel, P, Q, mid, rng, .8, sail=.6 * area / kg)
         # as in real crashes: the bonnet is thrown up, higher than the fence, and sails back down for some seconds; doors and wings
-        # go out sideways and flap over; a bumper is torn off low down and slides along with the car
+        # go out sideways and flap over; a bumper is torn off low down, its lower edge catches the road and it goes over and over
         E = min(h["v"], 26.0)
         across = qrot(Q[f], np.array([1.0, 0, 0]))
-        lid = name in ("bonnet", "boot lid")
         up_ = rng.uniform(.62, .95) * E if lid else rng.uniform(.16, .36) * E if "bumper" not in name else rng.uniform(.03, .10) * E
         if "bumper" in name:
             B.setdefault("low", []).append(len(B["ob"]) - 1)
@@ -654,6 +692,9 @@ def fly_panels(B, P_, moved_, ci, P, Q, dl, good, vel, n, fps, rng):
             if "bumper" not in name and out_ @ h["nw"] > -.4:
                 V += out_ * rng.uniform(.05, .22) * E
             B["w"][-1] = B["w"][-1] * .35 + across * rng.normal(0, 2.0)
+            if "bumper" in name:                                  # (the way it's going, about its own length)
+                roll = float(np.cross([0, 0, 1.0], V) @ across)
+                B["w"][-1] = B["w"][-1] * .5 + across * (np.sign(roll) or 1) * rng.uniform(3.5, 7.5)
 
 
 def _cut_with_keys(o, keep):
@@ -694,7 +735,7 @@ def crumb_mesh(rng, i, mat):
 
 
 # ------------------------------------------------------------------ flying, bouncing, skidding
-def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, ring=None, sail=None, low=None):
+def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, ring=None, sail=None, low=None, shape=None):
     """Loose boxes: positions and turns per frame. ground(x, y, z) -> height; cars: [(P, Q, hx, hy)] that kick what lies in their way.
     sail: for sheets (bonnet, torn bodywork), how many square metres catch the air per kg (0: something compact): the air pushes across the
     sheet, and in front of its middle, so it flutters, tumbles and sails instead of dropping like a stone."""
@@ -706,16 +747,31 @@ def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, 
     disc = np.concatenate([np.c_[np.cos(an), np.sin(an), np.full(8, z)] for z in (-1, 1)])
     ring = np.zeros(m, bool) if ring is None else ring
     loc = np.where(ring[:, None, None], disc[None], np.concatenate([corners, corners])[None]) * half[:, None]     # (tyres roll)
+    shape = shape or {}                                           # {which: (points it touches down on, inertia per kg, away from the wall it hit)}: what isn't a box
+    grip = np.full((m, 1), .48)
+    for k, (foot, _i, _n) in shape.items():
+        loc[k], grip[k] = foot, .68                                # torn edges catch
     sail = np.zeros(m) if sail is None else np.asarray(sail, float)
-    low = np.zeros(m, bool) if low is None else np.asarray(low, bool)      # a whole bumper is long and heavy: it slides and rolls over, it doesn't leap
-    up_, spin = np.where(low, 1.6, 99.0), np.where(low, 5.0, 70.0)[:, None]
+    low = np.zeros(m, bool) if low is None else np.asarray(low, bool)      # a whole bumper is long and heavy: it rolls over and over, it doesn't leap
+    up_, spin = np.where(low, 2.6, 99.0), np.where(low, 16.0, 70.0)[:, None]
     thin = np.eye(3)[half.argmin(1)]
     size = np.where(thin > 0, 0, half)                             # (half its length each way, along the sheet)
     I = np.stack([half[:, 1] ** 2 + half[:, 2] ** 2, half[:, 0] ** 2 + half[:, 2] ** 2, half[:, 0] ** 2 + half[:, 1] ** 2], 1) / 3 + 1e-5     # per kg
+    for k, (_f, in_, _n) in shape.items():
+        I[k] = in_
     sub = max(1, int(math.ceil(480 / fps)))
     dt = 1 / fps / sub
     gz = np.array([ground(*p) for p in x])
     seen = x.copy()
+    inside = {}                                                  # what comes off while the barrier is pushed in starts behind where that
+    for k, (_f, _i, nw) in shape.items() if walls is not None else ():      # stands: it comes out with it before it can hit it
+        at, d = x[k], 0.0
+        while d < 1.7:
+            h = walls.ray(at + nw * d, nw, 1.7 - d)
+            if h is None:
+                break
+            d += float((h[0] - at - nw * d) @ nw) + .02
+            inside[k] = (float(at @ nw) + d + .30, nw)
     rng = np.random.default_rng(seed)
     still = np.zeros(m, int)
     kicked = np.full(m, -10**6)
@@ -773,7 +829,7 @@ def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, 
                     vt[..., 2] = 0
                     st = np.linalg.norm(vt, axis=-1)
                     td = vt / np.maximum(st, 1e-6)[..., None]
-                    jt = np.minimum(np.where(hit, st / solve(td), 0) / cnt, .48 * jn)
+                    jt = np.minimum(np.where(hit, st / solve(td), 0) / cnt, grip[a] * jn)
                     J = jn[..., None] * up - jt[..., None] * td
                     v[a] += J.sum(1)
                     L = np.cross(r, J).sum(1)
@@ -787,6 +843,12 @@ def simulate(x, q, v, w, half, drag, born, n, fps, ground, walls, cars, seed=0, 
                 q[a] /= np.linalg.norm(q[a], axis=1, keepdims=True)
             # walls: what would have gone through comes back
             for k, j in enumerate(a):
+                if j in inside:
+                    lim, nw = inside[j]
+                    if x[j] @ nw < lim:
+                        v[j] += nw * max(0.0, 3.0 - v[j] @ nw) * min(1.0, 25 / fps)
+                        continue
+                    del inside[j]
                 step = x[j] - xo[k]
                 L = float(np.linalg.norm(step))
                 if L < .004 or walls is None:
@@ -2049,7 +2111,7 @@ def run(cars, n, fps, track_objs, ground, animate, cam=None, near=140.0):
         born = np.clip(np.array(B["born"], int), 0, n - 2)
         kick = [(P, Q, ci if any(j[0] == ci for j in jobs) else None, 1.0, 2.35) for ci, (P, Q) in enumerate(paths)]
         X, R = simulate(A["x"], A["q"], A["v"], A["w"], A["half"], A["drag"], born, n, fps, ground, walls, kick, ring=np.array(B["ring"], bool),
-                        sail=np.array((B.get("sail", []) + [0.0] * len(B["ob"]))[:len(B["ob"])]), low=np.isin(np.arange(len(B["ob"])), B.get("low", [])))
+                        sail=np.array((B.get("sail", []) + [0.0] * len(B["ob"]))[:len(B["ob"])]), low=np.isin(np.arange(len(B["ob"])), B.get("low", [])), shape=B.get("shape"))
         for k, ob in enumerate(B["ob"]):
             if k in B["ride"]:                                     # on the car until then
                 ci, mid, qc, hide = B["ride"][k]
