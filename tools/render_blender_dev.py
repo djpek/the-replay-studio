@@ -8983,6 +8983,15 @@ def build(shot):
         real_daylight(scene, shot)
     except Exception as e:  # noqa: BLE001
         print(f"real daylight failed: {e}", flush=True)
+    try:
+        if shot.get("look") == "gopro" and not shot.get("still_frame"):
+            import nose_cam
+            nose_cam.bits(scene, shot, cl, cr, FX_EVENTS, animate, shutter_frames(shot), 1.0 - DAYLIGHT, max(rain, wetness))
+            nose_cam.grade(scene, shot, 1.0 - DAYLIGHT)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        print(f"nose camera bits failed: {e}", flush=True)
     if shot["engine"] == "CYCLES":
         r.engine = "CYCLES"
         cyc = scene.cycles
@@ -9186,11 +9195,22 @@ def shutter_frames(shot):
         return float(sh) * shot["fps"]
     if shot.get("shutter_frac") is not None:
         # the studio's motion blur slider (share of a frame the shutter is open)
-        return max(0.01, float(shot["shutter_frac"]))
+        return nose_shutter(shot, max(0.01, float(shot["shutter_frac"])))
     if shot.get("look") == "iphone" and float(shot.get("sun_elevation", 30.0)) > 5.0:
         # a phone in daylight picks a fast shutter: crisp frames, little blur
         return float(os.environ.get("LMU_PHONE_SHUTTER", "0.12"))
-    return 0.5
+    return nose_shutter(shot, 0.5)
+
+
+def nose_shutter(shot, usual):
+    """An action camera in the grille at night leaves its shutter open (nose_cam.py)."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import nose_cam
+        return nose_cam.shutter(shot, usual)
+    except Exception as e:  # noqa: BLE001
+        print(f"nose camera shutter failed: {e}", flush=True)
+        return usual
 
 
 def photo_motion_steps(scene, shot):

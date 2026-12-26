@@ -439,7 +439,7 @@ pub fn convert(c: &CarCams, ride: f32, model: &str, player: &PlayerCam) -> Vec<O
 /// Real-world onboard camera mounts (from IMSA / WEC footage), placed from
 /// each car's own cockpit eyepoint. Appended after the game's views so saved
 /// camera paths keep their view numbers.
-pub const MOUNT_NAMES: [&str; 3] = ["Helmet cam (GoPro)", "Cage cam (TV)", "Dash cam (TV)"];
+pub const MOUNT_NAMES: [&str; 4] = ["Helmet cam (GoPro)", "Cage cam (TV)", "Dash cam (TV)", "Nose cam (GoPro)"];
 
 pub fn add_mounts(views: &mut Vec<OnboardView>) {
     let Some(ck) = views.iter().find(|v| v.name == "Cockpit").cloned() else { return };
@@ -477,6 +477,16 @@ pub fn add_mounts(views: &mut Vec<OnboardView>) {
     let dash = eye + Vec3::new(side * 0.48, 0.08, 0.38);
     views.push(mk(MOUNT_NAMES[2], dash, aim(dash, dash + Vec3::new(-side * 0.10, -0.12, 1.0)), 66.0,
         [ck.vib[0] * 1.1, ck.vib[1] * 1.1], 0.0));
+    // action camera in the grille: where the car's own front bumper view sits, but wide and tipped up a
+    // little, so the road rushes in under the lens and the car ahead stands against the sky
+    let bump = views.iter().find(|v| {
+        let n = v.name.to_lowercase();
+        (n.contains("bumper") || n == "nose cam") && (v.base.1 * Vec3::Z).z > 0.5
+    });
+    let nose = bump.map_or(Vec3::new(0.0, 0.28, 2.35), |v| v.base.0);
+    let nose = Vec3::new(0.0, nose.y.clamp(0.28, 0.42), nose.z);
+    views.push(mk(MOUNT_NAMES[3], nose, Quat::from_rotation_x(-3.5f32.to_radians()), 74.0,
+        [ck.vib[0] * 1.3, ck.vib[1] * 1.3], 0.0));
 }
 
 /// Generic views for cars without camera data.
@@ -555,7 +565,7 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
         let n = view.to_lowercase();
         let k = if n == "cockpit" {
             0.7
-        } else if n.contains("bumper") || n.contains("wing") || n.contains("splitter") {
+        } else if n.contains("bumper") || n.contains("wing") || n.contains("splitter") || n.contains("nose cam") {
             2.0
         } else {
             1.2
@@ -585,7 +595,7 @@ pub fn shake_offset(replay: &vcr::Replay, id: u8, t: f32, view: &str, vib: [f32;
         let on = (0..5).map(|i| (tyres_on_kerb(replay, id, t - i as f32 * 0.05) > 0) as u8 as f32 * (-(i as f32) * 0.05 / 0.12).exp()).fold(0.0, f32::max);
         if on > 0.02 {
             let n = view.to_lowercase();
-            let kv = if n.contains("bumper") || n.contains("wing") || n.contains("splitter") { 1.6 } else { 1.0 };
+            let kv = if n.contains("bumper") || n.contains("wing") || n.contains("splitter") || n.contains("nose cam") { 1.6 } else { 1.0 };
             let sp = (speed / 45.0).clamp(0.4, 1.4).powf(set.kerb_speed.min(1.5));
             let a = set.kerb * sp * on * kv;
             // unit noise around 8-13 Hz, made of sines that never line up
@@ -774,7 +784,7 @@ pub fn onboard(
         }
     };
     // view 200+: the added mounts by name (scripted paths: 200 = helmet GoPro,
-    // 201 = cage TV, 202 = dash TV) wherever they sit in this car's list
+    // 201 = cage TV, 202 = dash TV, 203 = nose GoPro) wherever they sit in this car's list
     let by_mount = (view >= 200)
         .then(|| MOUNT_NAMES.get((view - 200) as usize))
         .flatten()
