@@ -631,8 +631,11 @@ def _texture_index():
 PROP_ALIASES = {
     "cmwladvertled": ("advertisementsled", "advertisements_led"),    # LED screens on the overhead gantries
     "cmwladvertpanel": ("advertisementswec",),
+    "fences_typea_chroma": ("fences_a2",),                            # Watkins Glen's catch fences: chain link and cables on one sheet
+    "fences_typeb_chroma": ("fences_a2",),
 }
 LED_MATERIALS = ("cmwladvertled",)
+SEE_THROUGH = re.compile(r"^FENCES?_(?!POLES)", re.I)
 
 
 def _prop_family(name, idx):
@@ -649,6 +652,8 @@ def _prop_family(name, idx):
             return f
     if m in idx and has_alb(m):
         return m
+    if m.startswith("gstand"):                                      # every track has its own grandstands: another one's come with its banners
+        return None
     c = [f for f in idx if (f.startswith(m + "_") or f == m.rstrip("s") or f + "s" == m
                             or (m.startswith(f) and len(f) >= 6 and len(m) - len(f) <= 6)) and has_alb(f)]
     if not c and len(m) >= 12:
@@ -1194,7 +1199,7 @@ def fill_untextured_props(objs):
     idx = _texture_index()
     if not idx:
         return
-    seen, done, skipped, tinted = set(), [], [], []
+    seen, done, skipped, tinted, fences = set(), [], [], [], []
     for o in objs:
         for slot in getattr(o, "material_slots", []):
             m = slot.material
@@ -1232,6 +1237,16 @@ def fill_untextured_props(objs):
             tex.image = img
             tex.location = (bs.location.x - 400, bs.location.y)
             nt.links.new(tex.outputs["Color"], bs.inputs["Base Color"])
+            if SEE_THROUGH.search(m.name) and not bs.inputs["Alpha"].is_linked:      # a fence is mostly holes
+                nt.links.new(tex.outputs["Alpha"], bs.inputs["Alpha"])
+                bs.inputs["Roughness"].default_value, bs.inputs["Metallic"].default_value = .45, .7
+                try:
+                    m.surface_render_method = "DITHERED"
+                except Exception:  # noqa: BLE001
+                    pass
+                fences.append(base_name(m.name))
+                done.append(f"{base_name(m.name)}<-{os.path.basename(alb)}")
+                continue
             if "alba" in maps and alb == maps.get("alba") or os.path.basename(alb).lower().find("_alba") >= 0:
                 if _tint_by_mask(nt, bs, tex, m.name):
                     tinted.append(base_name(m.name))
@@ -1266,10 +1281,24 @@ def fill_untextured_props(objs):
             done.append(f"{base_name(m.name)}<-{os.path.basename(alb)}")
     if done:
         print(f"prop textures from other LMU builds: {len(done)} ({', '.join(done[:12])}{' ...' if len(done) > 12 else ''})", flush=True)
+    if fences:
+        print(f"fences you can see through: {', '.join(fences)}", flush=True)
     if skipped:
         print(f"prop textures that wouldn't load (python3 tools/dds_cache.py): {', '.join(skipped[:12])}", flush=True)
     if tinted:
         print(f"team colours on the paintable areas: {', '.join(tinted)}", flush=True)
+
+
+def flat_verges(objs):
+    """The strip between road and grass is a sheet 1-2 cm above both: in the game it lies on them, here its shadow drew a black line along
+    the whole road, seen from low down. It throws none."""
+    n = 0
+    for o in objs:
+        if o.type == "MESH" and o.data.materials and all(m and re.match(r"(ROAD|GRVL)?VERGES?", m.name, re.I) for m in o.data.materials):
+            o.visible_shadow = o.visible_diffuse = False
+            n += 1
+    if n:
+        print(f"verges without a shadow: {n}", flush=True)
 
 
 def _shot_views(shot, n=80):
@@ -4469,7 +4498,7 @@ def headlight_beam(ld, ob=None):
     L(tint.outputs["Result"], em.inputs["Color"])
     em.inputs["Strength"].default_value = cone_sr / max(1e-4, tex.image["flux_sr"]) \
         * float(os.environ.get("LMU_BEAM_GAIN", "1.5"))
-    if ob is not None and DAYLIGHT < 0.5 and float(os.environ.get("LMU_BEAM_HAZE", "1")) > 0:
+    if ob is not None and DAYLIGHT < 0.5 and float(os.environ.get("LMU_BEAM_HAZE", "0")) > 0:      # (off: every night look was matched without it)
         try:
             beam_haze(ob, fwd, up, right)
         except Exception as ex:  # noqa: BLE001
@@ -5076,7 +5105,7 @@ def exhaust_flames(scene, objs, root, car, path, n, fps, frames, pipes=()):
     return len(ev)
 
 
-def _haze_material(strength):
+def _heat_material(strength):
     m = bpy.data.materials.new("lmu_fx_haze")
     m.use_nodes = True
     nt = m.node_tree
@@ -5182,7 +5211,7 @@ def heat_haze(scene, objs, root, car, path, n, fps, frames):
         ob.rotation_mode = "QUATERNION"
         ob.rotation_quaternion = fw.to_track_quat("Y", "Z")
         ob.scale = (w, l, h)
-        mat = _haze_material(s * k)
+        mat = _heat_material(s * k)
         ob.data.materials.append(mat)
         for attr in ("visible_shadow", "visible_diffuse", "visible_glossy", "visible_volume_scatter"):
             if hasattr(ob, attr):
@@ -8317,6 +8346,10 @@ def build(shot):
             import traceback
             traceback.print_exc()
             print(f"ground layers failed: {e}", flush=True)
+        try:
+            flat_verges(objs)
+        except Exception as e:  # noqa: BLE001
+            print(f"verges failed: {e}", flush=True)
         # Cycles on an 8 GB card: leave out track pieces that are both outside
         # the camera's view and far away (they can't show up in reflections).
         for o in objs:
@@ -9019,6 +9052,8 @@ def build(shot):
         if shot.get("look") == "gopro" and not shot.get("still_frame"):
             import nose_cam
             nose_cam.bits(scene, shot, cl, cr, FX_EVENTS, animate, shutter_frames(shot), 1.0 - DAYLIGHT, max(rain, wetness))
+            nose_cam.day_look(scene, shot, 1.0 - DAYLIGHT)
+            nose_cam.broken(scene, shot, FX_EVENTS, shot["out_dir"], 1.0 - DAYLIGHT)
             nose_cam.grade(scene, shot, 1.0 - DAYLIGHT)
     except Exception as e:  # noqa: BLE001
         import traceback
