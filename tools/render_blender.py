@@ -1154,6 +1154,91 @@ TEAM_COLOURS = [(0.03, 0.10, 0.45), (0.60, 0.02, 0.02), (0.02, 0.02, 0.02), (0.1
                 (0.55, 0.56, 0.58), (0.85, 0.30, 0.02), (0.03, 0.28, 0.08), (0.85, 0.65, 0.03),
                 (0.90, 0.90, 0.90), (0.02, 0.25, 0.60), (0.40, 0.02, 0.12)]
 
+# what's parked at a race: mostly white, black, grey and silver, some blue and red
+STREET_COLOURS = [(0.80, 0.80, 0.79), (0.012, 0.012, 0.014), (0.16, 0.17, 0.18), (0.45, 0.46, 0.47), (0.74, 0.75, 0.75),
+                  (0.035, 0.037, 0.042), (0.03, 0.07, 0.20), (0.30, 0.31, 0.32), (0.32, 0.015, 0.015), (0.80, 0.80, 0.79),
+                  (0.02, 0.02, 0.022), (0.08, 0.17, 0.33), (0.10, 0.105, 0.11), (0.36, 0.33, 0.27), (0.45, 0.46, 0.47),
+                  (0.03, 0.09, 0.06)]
+
+MOTORHOME_COLOURS = [(0.80, 0.80, 0.79), (0.72, 0.69, 0.62), (0.80, 0.80, 0.79), (0.46, 0.47, 0.48), (0.62, 0.57, 0.47),
+                     (0.80, 0.80, 0.79), (0.20, 0.21, 0.22), (0.74, 0.74, 0.73), (0.05, 0.07, 0.13), (0.68, 0.66, 0.60)]
+
+
+def vehicle_numbers(objs):
+    """A track's parked cars come as big meshes with a whole car park in each: number every vehicle (a value 0..1 on
+    its faces, "lmu_vehicle") so each one gets a colour of its own. Pieces that all but touch are one vehicle; small
+    loose pieces (wheels, mirrors) belong to the nearest one."""
+    n_cars, sizes = 0, []
+    for o in objs:
+        if o.type != "MESH" or "lmu_vehicle" in o.data.attributes:
+            continue
+        slots = [i for i, s in enumerate(o.material_slots) if s.material and base_name(s.material.name).upper().startswith(TINTABLE)]
+        me = o.data
+        if not slots or not len(me.polygons):
+            continue
+        nf, nl = len(me.polygons), len(me.loops)
+        mi = np.zeros(nf, np.int32); me.polygons.foreach_get("material_index", mi)
+        ls = np.zeros(nf, np.int64); me.polygons.foreach_get("loop_start", ls)
+        lt = np.zeros(nf, np.int64); me.polygons.foreach_get("loop_total", lt)
+        lv = np.zeros(nl, np.int64); me.loops.foreach_get("vertex_index", lv)
+        co = np.zeros(len(me.vertices) * 3, np.float32); me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        m = np.array(o.matrix_world)
+        co = co @ m[:3, :3].T + m[:3, 3]
+        fsel = np.flatnonzero(np.isin(mi, slots))
+        lf = np.repeat(np.arange(nf), lt)                                                  # the face of every corner
+        keep = np.isin(lf, fsel)
+        lf, lv = lf[keep], lv[keep]
+        # cells of 12 cm; neighbours are joined, and so are the corners of a face
+        cell = np.floor(co[lv] / 0.12).astype(np.int64)
+        cell -= cell.min(0) - 1
+        dim = cell.max(0) + 2
+        key = (cell[:, 0] * dim[1] + cell[:, 1]) * dim[2] + cell[:, 2]
+        uk, node = np.unique(key, return_inverse=True)
+        a, b = [], []
+        first = np.full(nf, -1, np.int64)
+        first[lf[::-1]] = node[::-1]
+        a.append(first[lf]); b.append(node)
+        for dx, dy, dz in [(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1) if (x, y, z) > (0, 0, 0)]:
+            q = uk + (dx * dim[1] + dy) * dim[2] + dz
+            p = np.searchsorted(uk, q)
+            p[p == len(uk)] = 0
+            hit = uk[p] == q
+            a.append(np.flatnonzero(hit)); b.append(p[hit])
+        a, b = np.concatenate(a), np.concatenate(b)
+        lab = np.arange(len(uk))
+        while True:                                                                         # lowest number wins, halving the way each time
+            low = np.minimum(lab[a], lab[b])
+            new = lab.copy()
+            np.minimum.at(new, lab[a], low); np.minimum.at(new, lab[b], low)
+            new = new[new]
+            while not np.array_equal(new, new[new]):
+                new = new[new]
+            if np.array_equal(new, lab):
+                break
+            lab = new
+        _, piece = np.unique(lab[node], return_inverse=True)
+        k = piece.max() + 1
+        lo, hi = np.full((k, 3), 1e9), np.full((k, 3), -1e9)
+        np.minimum.at(lo, piece, co[lv]); np.maximum.at(hi, piece, co[lv])
+        size = np.linalg.norm((hi - lo)[:, :2], axis=1)
+        big = np.flatnonzero(size > 2.4)
+        owner = np.arange(k)
+        if len(big):
+            mid = (lo + hi) / 2
+            for i in np.flatnonzero(size <= 2.4):
+                owner[i] = big[np.argmin(((mid[big, :2] - mid[i, :2]) ** 2).sum(1))]
+        c = (lo + hi) / 2
+        val = np.modf(np.abs(np.sin(c[:, 0] * 12.9898 + c[:, 1] * 78.233) * 43758.5453))[0]    # stays the same from run to run
+        out = np.zeros(nf, np.float32)
+        out[lf] = val[owner[piece]]
+        at = me.attributes.new("lmu_vehicle", "FLOAT", "FACE")
+        at.data.foreach_set("value", out)
+        n_cars += max(1, len(big)); sizes += list(size[big])
+    if n_cars:
+        print(f"parked vehicles: {n_cars}, each with a colour of its own (length {np.percentile(sizes, 10):.1f} / {np.median(sizes):.1f} / {np.percentile(sizes, 90):.1f} m)"
+              if sizes else f"parked vehicles: {n_cars}", flush=True)
+
 
 def _tint_by_mask(nt, bs, tex, name):
     """LMU's vehicle / tent sheets ('Alba') carry a paint mask in alpha: the
@@ -1162,17 +1247,20 @@ def _tint_by_mask(nt, bs, tex, name):
     if not base_name(name).upper().startswith(TINTABLE):
         return False
     N, L = nt.nodes.new, nt.links.new
-    geo = N("ShaderNodeObjectInfo")      # one colour per vehicle object (islands are single panels)
+    geo = N("ShaderNodeAttribute")       # one colour per vehicle: a mesh is a whole car park (vehicle_numbers)
+    geo.attribute_name = "lmu_vehicle"
     ramp = N("ShaderNodeValToRGB")
     ramp.color_ramp.interpolation = "CONSTANT"
     els = ramp.color_ramp.elements
-    k = len(TEAM_COLOURS)
+    b = base_name(name).upper()
+    colours = MOTORHOME_COLOURS if b.startswith(("VEH_RVS", "VEH_USA_RVS")) else STREET_COLOURS if b.startswith("VEH_CARS") else TEAM_COLOURS
+    k = len(colours)
     while len(els) < k:
         els.new(0.0)
-    for i, c in enumerate(TEAM_COLOURS):
+    for i, c in enumerate(colours):
         els[i].position = i / k
         els[i].color = (*c, 1.0)
-    L(geo.outputs["Random"], ramp.inputs["Fac"])
+    L(geo.outputs["Fac"], ramp.inputs["Fac"])
     mul = N("ShaderNodeMix")
     mul.data_type = "RGBA"
     mul.blend_type = "MULTIPLY"
@@ -1189,6 +1277,22 @@ def _tint_by_mask(nt, bs, tex, name):
     return True
 
 
+def _paint_not_holes(m, nt, bs):
+    """Motorhomes and coaches ("Veh_..._Alba" with a colour palette beside it): the track build took the paint mask in
+    alpha for holes, so their stripes, windows and wheels were cut out. Close them and paint each one."""
+    if not base_name(m.name).upper().startswith("VEH_") or not bs.inputs["Alpha"].is_linked:
+        return False
+    if not any(n.type == "TEX_IMAGE" and n.image and "palette" in n.image.name.lower() for n in nt.nodes):
+        return False
+    al, col = bs.inputs["Alpha"].links[0], bs.inputs["Base Color"]
+    tex = col.links[0].from_node if col.is_linked else None
+    if tex is None or tex.type != "TEX_IMAGE" or al.from_node != tex or not re.search(r"_alba", tex.image.name, re.I):
+        return False
+    nt.links.remove(al)
+    bs.inputs["Alpha"].default_value = 1.0
+    return _tint_by_mask(nt, bs, tex, m.name)
+
+
 def fill_untextured_props(objs):
     """Shared trackside props (parked cars, trucks, trailers, motorhomes, tents,
     the TV cameraman, gantries...) live in LMU's common packs, so a track build
@@ -1199,6 +1303,10 @@ def fill_untextured_props(objs):
     idx = _texture_index()
     if not idx:
         return
+    try:
+        vehicle_numbers(objs)
+    except Exception as e:  # noqa: BLE001
+        print(f"parked vehicles not numbered: {e}", flush=True)
     seen, done, skipped, tinted, fences = set(), [], [], [], []
     for o in objs:
         for slot in getattr(o, "material_slots", []):
@@ -1208,6 +1316,9 @@ def fill_untextured_props(objs):
             seen.add(m.name)
             nt = m.node_tree
             bs = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bs is not None and _paint_not_holes(m, nt, bs):
+                tinted.append(base_name(m.name))
+                continue
             if bs is None or bs.inputs["Base Color"].is_linked:
                 continue
             # an image node that feeds nothing (a palette map the export left
