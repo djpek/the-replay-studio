@@ -1104,7 +1104,7 @@ def change(st, kind, proto, a, b, lead, both):
     q = float(np.clip(room / total, .72, 1.02))                  # they hurry, always; what's left of the time goes into more work
     extra = max(0.0, room - total * q)
     work = extra - 1.0 if extra > 4.0 and takes else 0.0
-    pods = 5.4 if kind == "tail" and work > 17 and getattr(st, "bare", False) else 0.0      # the panel at the very back, with the wing on it, comes off first
+    pods = 5.4 if kind == "tail" and work > 17 and getattr(st, "split", False) else 0.0      # the panel at the very back, with the wing on it, comes off first
     pan_ = 4.9 if pods else 0.0                                  # (and it goes on last)
     work -= pods + pan_
     if not work:
@@ -1173,8 +1173,9 @@ def change(st, kind, proto, a, b, lead, both):
             if pods:
                 st.cuts[kind]["ys"] = yr + .16
                 st.cuts[kind]["part"] = apart([p_ for _o, p_ in got], root, yr + .16)
-                st.cuts["floor"] = dict(got=shell(root, st.objs, yr + .30 * R, False, wing + [p_ for _o, p_ in got], fr(T["lay"][0]), yr + .30 * R))
-                st.cuts["floor"]["keep"] = [p_ for _o, p_ in st.cuts["floor"]["got"]]
+                if getattr(st, "bare", False):
+                    st.cuts["floor"] = dict(got=shell(root, st.objs, yr + .30 * R, False, wing + [p_ for _o, p_ in got], fr(T["lay"][0]), yr + .30 * R))
+                    st.cuts["floor"]["keep"] = [p_ for _o, p_ in st.cuts["floor"]["got"]]
                 st.cuts[kind]["keep"] = st.cuts[kind]["keep"] + [p_ for q_ in st.cuts[kind]["part"] for p_ in q_]
         X, lid, got, seam = (st.cuts[kind][k] for k in ("X", "lid", "got", "seam"))
         if seam is not None:
@@ -1306,7 +1307,11 @@ def change(st, kind, proto, a, b, lead, both):
     if pods and narrow:
         down_ = down_ * [1, 1, 0] + [0, 0, .012 - (float(np.percentile(Sb[:, 2], .3)) + Cz)]
         door, spot = down_, down_
-    if pods:
+    if pods and inn:
+        lieN, lieA = lie + [0, yc - yA, -.05], down_ + [0, yc - yA, -.05]       # (the panels right at the wall, the covers in front of them)
+        down_, lie = down_ - [0, e * .80, 0], lie - [0, e * .80, 0]
+        door, spot = down_, down_
+    elif pods:
         lieN = lie * [1, 1, 0] + [0, 0, .012 - (float(np.percentile(Sa[:, 2], .3)) + Cz)]
         lie = lie * [1, 1, 0] + [-g * .16 if narrow else 0, 0 if narrow else -e * .16, .012 - (float(np.percentile(Sb[:, 2], .3)) + Cz)]
     high = lambda q_: np.asarray(q_, float) * [1, 1, 0] + [0, 0, carry] if not stood or narrow else np.asarray(q_, float) + [0, -e * .25, .04]
@@ -1403,12 +1408,16 @@ def change(st, kind, proto, a, b, lead, both):
     if pods:
         v0 = T["pods"][0]
         La, lowA = a1_ - a0_, float(np.percentile(Sa[:, 2], .3))
-        lieA = np.array([-g * 2.30, ye + e * 1.30 - yA, .012 - (lowA + Cz)])
-        psA = g * math.pi / 2
+        if not inn:
+            lieA = np.array([-g * 2.30, ye + e * 1.30 - yA, .012 - (lowA + Cz)])
+        psA = g * math.pi / 2 if not inn else 0.0
         DA = pf.track(t, [(v0, np.zeros(3)), (v0 + .40, np.array([0, e * .05, .07])), (v0 + 1.10, np.array([0, e * (La + .20), .20])), (v0 + 1.65, np.array([-g * .55, e * (La + .55), .22])), (v0 + 2.75, lieA * [1, 1, 0] + [0, 0, .16]), (v0 + 3.20, lieA)])
         PSA = psA * pf.ease(t, v0 + 1.05, v0 + 2.70)
         mA = np.array([0, yA, .5])
+        upright = lambda w_: np.stack([np.stack([1 + 0 * w_, 0 * w_, 0 * w_], -1), np.stack([0 * w_, np.cos(w_), -np.sin(w_)], -1), np.stack([0 * w_, np.sin(w_), np.cos(w_)], -1)], -2)
         RA = pf.rz(PSA)
+        if inn:                                                  # (stood on its front edge)
+            RA = RA @ upright(stood * pf.ease(t, v0 + 1.55, v0 + 2.85))
         XA = C0[:3, 3] + DA + mA - np.einsum("kij,j->ki", RA, mA)
         RA = C0[:3, :3] @ RA
         carry_ = pf.ease(t, v0 + .1, v0 + .5) * (1 - pf.ease(t, v0 + 2.8, v0 + 3.2))
@@ -1418,6 +1427,8 @@ def change(st, kind, proto, a, b, lead, both):
         DN = pf.track(t, [(v1 + 2.10, lieN), (v1 + 2.45, lieN * [1, 1, 0] + [0, 0, .24]), (v1 + 3.75, np.array([0, e * (La + .28), .24])), (v1 + 4.30, np.array([0, e * .10, .10])), (v1 + pan_ - .12, np.zeros(3))])
         PSN = psi * (1 - pf.ease(t, v1 + 2.45, v1 + 3.60))
         RN = pf.rz(PSN)
+        if inn:
+            RN = RN @ upright(stood * (1 - pf.ease(t, v1 + 2.35, v1 + 3.55)))
         XN = C1[:3, 3] + DN + mA - np.einsum("kij,j->ki", RN, mA)
         RN = C1[:3, :3] @ RN
         carryN = pf.ease(t, v1 + 2.1, v1 + 2.5) * (1 - pf.ease(t, v1 + 4.35, v1 + pan_ - .15))

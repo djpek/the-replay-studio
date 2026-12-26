@@ -1516,6 +1516,9 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
             bent = bent if bent is None or bent in W else bent[::-1]
             st.when = {}
             st.bare = bare = not trip and bodywork.strips(st, st.mend, proto, own.ups[0][0] + .40, (st.tyres_at - 2.1) if four else stop[1] - 1.9)
+            st.split = bare
+            if trip:
+                trip[0].bare, trip[0].split = False, bodywork.strips(trip[0], st.mend, proto, trip[1], trip[2])
             st.bent_at = 0 if not bent or bent[1] != "R" else 1.0 if W[bent][1][0] > 0 else -1.0
             was = st.seed, st.k
             crowd_real.library()                                 # (there before the rehearsal: what that makes is thrown away)
