@@ -56,9 +56,9 @@ def settle(root, objs, W, P, Q, stop, ups, t0, fps, n, animate, cam=None):
     if T0 < x[0]:
         dP[x < T0] = 0
     P[:] = np.where(((x >= T0) & (x <= Tgo))[:, None], Pf + np.outer(u, [0, 0, LIFT]), P + dP * w[:, None])
-    k = np.hanning((max(3, int(.55 * fps)) | 1) + 2)[1:-1]       # (it comes to rest, it doesn't stop dead; and it moves off gently)
+    k = np.hanning((max(3, int(.55 * fps)) | 1) + 2)[1:-1]       # (it comes to rest, it doesn't stop dead)
     m_ = len(k) // 2
-    for f in (f0, f1):
+    for f in (f0,):                                              # (when it goes it's the replay alone, from the first moment it moves there)
         a, b = max(m_ + 1, f - 2 * m_), min(n - m_ - 1, f + 2 * m_)
         if b > a:
             flat = P[:, :2].copy()

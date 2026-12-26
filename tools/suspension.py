@@ -75,8 +75,9 @@ def skew(st, W, tag, until):
     print(f"repair: car {st.key} has its {tag} wheel askew", flush=True)
 
 
-def mend(st, W, tag, U0, U1):
-    """the job, from U0 to U1 (s). The car is up on its jacks all the time."""
+def mend(st, W, tag, U0, U1, strip=False, link=True):
+    """the job, from U0 to U1 (s). The car is up on its jacks all the time.
+    strip: a rear wheel that's off while the bodywork is, a new one goes on; without `link` they look after the brake and the upright."""
     import pitcrew as pc
     t, g = st.t, st.g
     U1 = min(U1, U0 + 44)
@@ -95,7 +96,7 @@ def mend(st, W, tag, U0, U1):
     xy = lambda q: (float(q[0]), float(q[1]))
     Po, Pi = at(-.225, -.09, H[2] - .105), at(-.27, -.50, H[2] - .075)       # where the link goes: low down beside the disc, from the upright to the gearbox (or the rack)
     Lk = float(np.linalg.norm(Po - Pi))
-    O = at(1.22, 1.46, w2)                                      # the wheel lies there
+    O = at(1.22, 1.46, w2) if not strip else at(.35, 1.85, w2)  # the wheel lies there
     new_at, old_at, gun_at = at(.30, 1.12, .022), at(.02, 1.42, .022), at(-.42, 1.22, .058)
     side_ = s * g > 0                                            # the car's garage side: straight there; else round its end
     ye, y0 = st.ends[0 if e < 0 else 1], st.ends[0]
@@ -118,11 +119,15 @@ def mend(st, W, tag, U0, U1):
     st.discs += [(*xy(O), U0 + 1.9, a2 + .4)]
     # ==== who takes the wheel: it off, down; holds the link and the upright; it on again
     pull, lay, kneel = at(-.02, 1.00), at(.46, 1.80), at(.95, .30) if H[1] >= 0 else at(.62, .74)      # (at the front the bodywork's round the wheel)
-    early = not side_                                            # (round the back before the tail's taken away there; the nut's undone meanwhile)
+    round_ = not side_                                           # (round the front, before the tail's taken away)
+    early = round_ and not strip                                 # (the nut's undone meanwhile)
     Un = U0 if not early else max(st.T0 + 3.35, U0 - 5.0)         # when the gun's on the nut
     hold1, hold2 = (s * (st.half + 1.35), H[1] + e * .55), (s * (st.half + 1.30), H[1] - e * .62)
-    come1 = walk(U0 - .30, xy(pull)) if not early else bodywork.round_front(st, (g * x_, -1.05), hold1, st.T0 + .10, Un - .55, 1.95) + [(U0 - .75, *hold1), (U0 - .30, *xy(pull))]
-    path = ([(st.T0 - 30, *far)] if not early else []) + come1 + [(U0 + .92, *xy(pull)), (U0 + 1.55, *xy(lay)), (U0 + 1.95, *xy(lay)), (U0 + 2.75, *xy(at(.80, 1.02))), (U0 + 3.25, *xy(kneel)), (a2 - .75, *xy(kneel)), (a2 - .15, *xy(at(.62, 1.30))),
+    if strip:
+        lay, kneel = at(.30, 1.12), at(.62, .74)
+        hold1, hold2 = (s * (st.half + 1.05), H[1] - e * 1.65), (s * (st.half + 1.05), H[1] - e * 2.40)
+    come1 = walk(U0 - .30, xy(pull)) if not round_ else bodywork.round_front(st, (g * x_, -1.05), hold1, st.T0 + .10, (Un - .55) if early else st.T0 + 3.7, 1.95) + [(U0 - .75, *hold1), (U0 - .30, *xy(pull))]
+    path = ([(st.T0 - 30, *far)] if not round_ else []) + come1 + [(U0 + .92, *xy(pull)), (U0 + 1.55, *xy(lay)), (U0 + 1.95, *xy(lay)), (U0 + 2.75, *xy(at(.80, 1.02))), (U0 + 3.25, *xy(kneel)), (a2 - .75, *xy(kneel)), (a2 - .15, *xy(at(.62, 1.30))),
             (a2 + .30, *xy(lay)), (a2 + .55, *xy(lay)), (a2 + 1.15, *xy(pull)), (a2 + 2.70, *xy(pull))] + walk(a2 + 2.78, xy(pull), True)[1:]
     eyes = [(U0 - .4, H), (U0 + 1.0, H), (U0 + 1.5, O), (U0 + 2.0, O), (U0 + 3.0, H), (a1 - .1, Po), (a1 + .3, Pi), (a2 - .9, H), (a2 + .2, O), (a2 + .55, O), (a2 + 1.2, H), (a2 + 2.6, H)]
     where = lambda x: [np.interp(x, [q[0] for q in path], [q[i] for q in path]) for i in (1, 2)]
@@ -150,15 +155,18 @@ def mend(st, W, tag, U0, U1):
     p.work(down, lean, np.clip(down / .06, 0, 1), [dict(s=h, **pc.follow(t, segs[h], .22)) for h in "LR"], knee=knee, wide=wide * (1 - knee))
     p.look(pf.track(t, eyes), .85 * pf.ease(t, U0 - 1, U0) * (1 - pf.ease(t, a2 + 2.6, a2 + 3.2)))
     st.done(p, rig)
-    st.wheel_copy(c, Wx, Wa, near(U0 + .70), "old", U0 + .70, a2 + 1.62)
+    st.wheel_copy(c, Wx, Wa, near(U0 + .70), "old", U0 + .70, a2 + (1.62 if not strip else .42))
+    if strip:                                                    # (a fresh one goes back on)
+        st.wheel_copy(c, Wx, Wa, near(a2 + 1.62), "new", a2 + .42, a2 + 1.62)
     for o in c["src"]:
         pc.shown(o, (1 + (U0 + .70 - st.t0) * st.fps, 1 + (a2 + 1.62 - st.t0) * st.fps), st.n, inside=False)
     st.heard("wheel", U0 + 1.84, U0 + 1.92, O)
 
     # ==== who has the gun and the spanner
     gun_, spot = at(-.52, 1.02), at(-.30, .66)
-    come2 = walk(U0 - .42, xy(gun_), v=3.1) if not early else bodywork.round_front(st, (g * x_, -1.72), xy(gun_), st.T0 + .38, Un - .42, 1.95) + [(Un + .72, *xy(gun_)), (Un + 1.25, *hold2), (U0 - .45, *hold2)]
-    path = ([(st.T0 - 30, far[0], far[1] - e * .7)] if not early else []) + come2 + ([(U0 + .72, *xy(gun_))] if not early else []) + [(U0 + 1.5, *xy(at(-.55, 1.32))), (U0 + 1.9, *xy(at(-.40, 1.10))), (U0 + 2.35, *xy(spot)), (a2 - .35, *xy(spot)), (a2 + .25, *xy(at(-.72, .92))), (a2 + 2.60, *xy(at(-.72, .92))), (a2 + 3.10, *xy(at(-.62, 1.42))), (a2 + 3.45, *xy(at(-.62, 1.42)))] + walk(a2 + 3.50, xy(at(-.62, 1.42)), True, who=1)[1:]
+    come2 = walk(U0 - .42, xy(gun_), v=3.1) if not round_ else bodywork.round_front(st, (g * x_, -1.72), xy(gun_), st.T0 + .38, Un - .42, 1.95) + [(Un + .72, *xy(gun_)), (Un + 1.25, *hold2), (U0 - .45, *hold2)] if early else \
+        bodywork.round_front(st, (g * x_, -1.72), hold2, st.T0 + .38, st.T0 + 3.9, 1.95) + [(U0 - 1.1, *hold2), (U0 - .42, *xy(gun_))]
+    path = ([(st.T0 - 30, far[0], far[1] - e * .7)] if not round_ else []) + come2 + ([(U0 + .72, *xy(gun_))] if not early else []) + [(U0 + 1.5, *xy(at(-.55, 1.32))), (U0 + 1.9, *xy(at(-.40, 1.10))), (U0 + 2.35, *xy(spot)), (a2 - .35, *xy(spot)), (a2 + .25, *xy(at(-.72, .92))), (a2 + 2.60, *xy(at(-.72, .92))), (a2 + 3.10, *xy(at(-.62, 1.42))), (a2 + 3.45, *xy(at(-.62, 1.42)))] + walk(a2 + 3.50, xy(at(-.62, 1.42)), True, who=1)[1:]
     eyes = [(Un - .5, H), (U0 + .7, H), (U0 + 1.4, gun_at), (U0 + 1.9, gun_at), (U0 + 2.3, Po), (a1 + .5, Pi), (a1 + .9, old_at), (a1 + 1.45, new_at), (a1 + 2.0, Pi), (a1 + 5, Po), (a2 - .4, Po), (a2 + .1, gun_at), (a2 + .35, gun_at), (a2 + 1.3, H), (a2 + 2.5, H), (a2 + 3.05, old_at), (a2 + 3.35, old_at)]
     face = [(st.T0 - 30, -g * math.pi / 2)] + [(q, yaw(where2(path, q), b) if not U0 + 2.2 < q < a2 - .3 else yaw(xy(spot), H)) for q, b in eyes] + [(a2 + 4.0, g * math.pi / 2)]
     p, rig = st.man(path, _turn(face), start=U0 - 6, until=path[-1][0] + .02, held=[(U0 + 2.3, a2 - .4)])
@@ -217,18 +225,21 @@ def mend(st, W, tag, U0, U1):
     new_x, new_d = loose(a1 + 1.35, a1 + 2.10, new_at, mid, nose([-.15 * s, e, 0]), dirL)
     lay = lambda P, D: (P + up_ * .012, -up_, nose(np.cross(D, up_) * -s * e), .92)
     segs = {"R": [(st.T0 - 40, U0 + 1.72, G + rg([-.122, -.021, -.11]), rg([0, 1.0, 0]), rg([1.0, 0, -.25]), 1.0), (U0 + 2.30, a2 - .45, tool + hd * .19, -palm_z, nose(np.cross(palm_z, hd)), .95), (a2 + .18, 1e6, G + rg([-.122, -.021, -.11]), rg([0, 1.0, 0]), rg([1.0, 0, -.25]), 1.0)],
-            "L": [(Un - .25, Un + .66, G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62), (U0 + 2.45, a1 - .30, V(mid + dirL * .06) + pc_busy(t, st.seed + 5, (.03, .02, .02)), -up_, nose([-s * .4, -e, 0]), .85), (a1 - .02, a1 + .97, *lay(old_x, old_d)), (a1 + 1.33, a1 + 2.35, *lay(new_x, new_d)),
-                  (a1 + 2.60, a2 - .50, V(mid - dirL * .04) + pc_busy(t, st.seed + 9, (.05, .03, .03)), -up_, nose([-s * .4, -e, 0]), .85), (a2 + 1.50, a2 + 2.44, G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62), (a2 + 3.10, 1e6, *lay(old_x, old_d))]}
+            "L": [(Un - .25, Un + .66, G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62), (U0 + 2.45, a1 - .30 if link else a2 - .50, V(mid + dirL * .06) + pc_busy(t, st.seed + 5, (.03, .02, .02)), -up_, nose([-s * .4, -e, 0]), .85), (a1 - .02, a1 + .97, *lay(old_x, old_d)), (a1 + 1.33, a1 + 2.35, *lay(new_x, new_d)),
+                  (a1 + 2.60, a2 - .50 if link else a1 + 2.6, V(mid - dirL * .04) + pc_busy(t, st.seed + 9, (.05, .03, .03)), -up_, nose([-s * .4, -e, 0]), .85), (a2 + 1.50, a2 + 2.44, G + rg([.03, 0, .065]), rg([0, .25, -1.0]), rg([.45, -1.0, 0]), .62), (a2 + 3.10, 1e6, *lay(old_x, old_d))]}
     down = S((Un - .6, .05), (Un - .1, .30), (Un + .66, .30), (Un + 1.0, .06), *([(Un + 1.4, .13), (U0 + .6, .10)] if early else []), (U0 + 1.35, .20), (U0 + 1.70, .46), (U0 + 1.95, .42), (U0 + 2.3, .45), (a2 - .45, .45), (a2 - .1, .30), (a2 + .22, .46), (a2 + .60, .16), (a2 + 1.55, .30), (a2 + 2.45, .30), (a2 + 2.8, .20), (a2 + 3.12, .46), (a2 + 3.30, .46), (a2 + 3.75, .02))
     lean = S((Un - .6, .2), (Un - .1, .75), (Un + .66, .75), (Un + 1.0, .35), *([(Un + 1.4, .30), (U0 + .8, .30)] if early else []), (U0 + 1.70, 1.0), (U0 + 2.3, .60), (a2 - .45, .60), (a2 - .1, .6), (a2 + .22, 1.0), (a2 + .65, .4), (a2 + 1.55, .75), (a2 + 2.45, .75), (a2 + 2.8, .60), (a2 + 3.12, 1.0), (a2 + 3.30, 1.0), (a2 + 3.8, .10))
-    reachy = in_hand(a1 + .55, a1 + 1.75)                        # (he twists round to what lies behind him)
+    if not link:
+        segs["L"] = [q_ for q_ in segs["L"] if q_[1] - q_[0] > .1 and not (a1 - .1 < q_[0] < a1 + 2.0) and q_[0] < a2 + 3]
+    reachy = in_hand(a1 + .55, a1 + 1.75) * bool(link)          # (he twists round to what lies behind him)
     knee = np.maximum(((t > U0 + 2.1) & (t < a2 - .35)) * 1.0, ((t > a2 + 1.45) & (t < a2 + 2.5)) * 1.0)
     p.work(down, lean + .25 * reachy, np.clip(down / .06, 0, 1), [dict(s=h, **pc.follow(t, segs[h], .20)) for h in "LR"], knee=knee, wide=S((Un - .4, .1), (Un, .8), (Un + .7, .7), (Un + 1.2, .3), (U0 + 1.25, .1), (a2 - .3, 0), (a2 + 1.4, .3), (a2 + 2.9, 0)) * (1 - knee))
     p.look(pf.track(t, eyes), .85 * pf.ease(t, U0 - 1, U0) * (1 - pf.ease(t, a2 + 2.7, a2 + 3.3)))
     st.done(p, rig)
     if pc.DRY[0]:
         return True
-    skew(st, W, tag, U0 + .9)
+    if link:
+        skew(st, W, tag, U0 + .9)
     F = lambda x: 1 + (x - st.t0) * st.fps
     o = pc._obj("lmu_wheel_gun", pc.gun_mesh(), st.coll)
     pc.key_thing(o, st.fr, G, Rg, st.J)
@@ -248,6 +259,13 @@ def mend(st, W, tag, U0, U1):
     def bar(P, D):
         y = nose(np.cross(st.at([0, 0, 1.0]), D))
         return P, np.stack([D, y, np.cross(D, y)], -1)
+    if strip:
+        pc.tyre_look.changed(c["src"], F(a2 + 1.62), F(st.Tgo + 1.0), 6.0 * st.fps)
+    if not link:
+        for x0, x1, _q in phases:
+            st.heard("ratchet", x0, x1, H)
+        print(f"repair: car {st.key} has its {tag} wheel off, {U0 - st.T0:.0f}-{U1 - st.T0:.0f} s after it stopped", flush=True)
+        return True
     for me, a_, b_, P, D in ((link_mesh(Lk, True), -1e9, 1e9, old_x, old_d), (link_mesh(Lk, False), a1 + 1.30, 1e9, new_x, new_d)):
         o = pc._obj("lmu_link", me, st.coll)
         bent = me.name.startswith("lmu_toelink_bent")

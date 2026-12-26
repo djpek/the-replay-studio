@@ -61,6 +61,7 @@ class Kit(Build):
         self.rub, self.dark, self.bronze = q("rubber", (.022, .022, .024), .62), q("dark", (.004, .004, .005), .9), q("bronze", (.36, .235, .125), .36, 1.0)
         self.cast, self.white, self.fluid = q("cast", (.17, .17, .18), .48, .85), q("tank", (.70, .69, .64), .28), q("fluid", (.50, .30, .08), .25)
         self.red, self.blue, self.gold = q("red", (.50, .012, .015), .35), q("blue", (.015, .09, .42), .32, .6), q("gold", (.62, .42, .12), .30, 1.0)
+        self.wrap = q("wrap", (.40, .345, .26), .95)             # (the cloth round the exhausts)
         self.spring = [self.red, self.blue, q("yellow", (.62, .46, .02), .35)][int(self.rng.integers(3))]
         self.cap = [self.blk, self.alu, q("pink", (.72, .06, .28), .4), self.gold][int(self.rng.integers(4))]
 
@@ -273,7 +274,7 @@ def rear(seed, cut, top, sect, yr, R, hub, wheel, floor):
             B.bar(p, p + Rm @ [0, 0, .045], .017, B.blk, 12)
             B.bar(p + Rm @ [0, 0, .045], p + Rm @ [0, 0, .056], .012, B.red, 10)
             a = np.array([s * .30, y, ze + .27])                 # exhaust
-            B.tube([a, a + [s * .075, .02, -.02], (s * .37, at(.52), ze + .30), (s * .20, at(.60), ze + .43)], .022, B.bronze, 10)
+            B.tube([a, a + [s * .075, .02, -.02], (s * .37, at(.52), ze + .30), (s * .20, at(.60), ze + .43)], .027, B.wrap, 12)
         for y in np.linspace(e0 + .05, e1 - .05, 7):
             for x in (-.068, .068):
                 p = np.array([s * .215, y, ze + .335]) + Rm @ [x, 0, .108]
@@ -287,8 +288,8 @@ def rear(seed, cut, top, sect, yr, R, hub, wheel, floor):
         p = np.array([x, yt, zt])
         u = np.linspace(0, 1, 40)
         k = u * 2 * math.pi * 1.05
-        B.rod(np.stack([x + np.cos(k) * .062, 0 * k + yt - .055, zt + np.sin(k) * .062], 1), .036 - .012 * u, B.bronze, 12)
-        B.bar(p - d * .06, p + d * .07, .057, B.bronze, 22)
+        B.rod(np.stack([x + np.cos(k) * .062, 0 * k + yt - .055, zt + np.sin(k) * .062], 1), .042 - .012 * u, B.wrap, 14)
+        B.bar(p - d * .06, p + d * .07, .061, B.wrap, 22)
         B.bar(p + d * .07, p + d * .082, .072, B.steel, 22)
         B.bar(p + d * .082, p + d * .115, .060, B.bronze, 22)
         B.bar(p + d * .114, p + d * .1165, .050, B.dark, 22)
@@ -318,6 +319,7 @@ def rear(seed, cut, top, sect, yr, R, hub, wheel, floor):
         B.bar((s * .22, at(.05), floor + .42), (s * (wheel + .26), at(.30), floor + .17), .010, B.blk, 8)
         B.bar((s * .24, at(.58), floor + .40), (s * .13, at(.90), hub + .10), .013, B.steel, 10)       # stays back to the gearbox
         B.tank((s * .335, at(.17), floor + .44), .038, .11)
+        B.bar((s * .27, cut + .03, h0 - .02), (s * .15, at(.88), hub + .15), .0165, B.alu, 14)          # the long stay from the roll hoop
     B.box((0, at(.80), hub + .175), (.17, .13, .035), B.blk)
     B.box((0, at(.80), hub + .1935), (.13, .035, .002), B.blue)
     B.coilover((-.125, at(.71), zt - .09), (.125, at(.71), zt - .09), .034, B.blue)

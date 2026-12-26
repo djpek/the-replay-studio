@@ -2,6 +2,7 @@
 (models/lmu/crew.blend, made from the game's files on this computer), in the colours the team's drivers wear."""
 import os, re
 import bpy
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CREW = next((p for p in (os.path.join(os.path.dirname(HERE), "models", "lmu", "crew.blend"), os.path.join(HERE, "crew.blend")) if os.path.exists(p)), "")
@@ -96,7 +97,10 @@ def _nodes(m):
     return nt, b, N, op, at, noise, bump, mix
 
 
-def _cloth(name, colour, picture=None):
+LEGS = {}               # {key of somebody's overalls: the colour of the trousers, if that's another one}
+
+
+def _cloth(name, colour, picture=None, legs=None):
     """the overalls: the team's picture, weave, folds where the cloth is squeezed (lmu_squeeze), some dirt"""
     m = _new(name)
     nt, b, N, op, at, noise, bump, mix = _nodes(m)
@@ -105,6 +109,16 @@ def _cloth(name, colour, picture=None):
         col = N("ShaderNodeTexImage", image=picture).outputs["Color"]
     else:
         col = (*colour, 1)
+        if legs is not None:                                     # (another colour below the belt, a light stripe over it)
+            col = mix(op("GREATER_THAN", at("lmu_leg"), .5), col, (*legs, 1))
+            col = mix(op("MULTIPLY", op("GREATER_THAN", at("lmu_leg"), .08), op("LESS_THAN", at("lmu_leg"), .5)), col, (.62, .62, .60, 1))
+        else:
+            col = mix(op("GREATER_THAN", at("lmu_side"), .5), col, (.014, .014, .016, 1))
+    # a bright band round the upper arm for those who may work on the car (lmu_arm: how far down the arm; lmu_band: on whom)
+    on = N("ShaderNodeAttribute", attribute_type="OBJECT", attribute_name="lmu_band").outputs["Fac"]
+    down = at("lmu_arm")
+    band = op("MULTIPLY", on, op("MULTIPLY", op("GREATER_THAN", down, BAND[0]), op("LESS_THAN", down, BAND[1])))
+    col = mix(band, col, (.55, .74, .02, 1))
     dirt = op("MULTIPLY", op("MAXIMUM", op("SUBTRACT", noise(P, 9.0, 5.0, .62), .50), 0.0), 1.6)
     nt.links.new(mix(dirt, col, (.035, .032, .030, 1)), b.inputs["Base Color"])
     squeeze = op("MINIMUM", op("MAXIMUM", op("SUBTRACT", .985, at("lmu_squeeze")), 0.0), .34)
@@ -144,20 +158,89 @@ def overalls(key, name, c1, steel):
     me = there()[0].copy()
     me.name = name
     pic = PICS.get(str(key), (None, None))[0]
-    use = {"suit": _cloth(name + "_cloth", c1, pic), "black": _stuff("lmu_crew_pads", (.012, .012, .013), .66), "metal": steel,
+    if pic is not None and max(c1) - min(c1) > .03 and dark(pic):          # the drivers are in black: the crew wears the car's colour, with black sides
+        pic = None
+    use = {"suit": _cloth(name + "_cloth", c1, pic, LEGS.get(str(key))), "black": _stuff("lmu_crew_pads", (.012, .012, .013), .66), "metal": steel,
            "glove": _stuff("lmu_crew_gloves", (.016, .016, .018), .72, 420.0, .0009, .6), "boot": _stuff("lmu_crew_boots", (.016, .016, .018), .48, 500.0, .0005, .5, (.019, (.50, .50, .48)))}
     for i, m in enumerate(list(me.materials)):
         me.materials[i] = next((v for q, v in use.items() if m and m.name.split(".")[0].endswith("_" + q)), use["black"])
     return me
 
 
-def helmet(key, name, c1, visor, plain=False):
+BAND = (.60, .80)
+
+
+def arms(me, rig):
+    """for the overalls' colours: how far down its upper arm every place of the sleeves is (lmu_arm: 0 shoulder, 1 elbow; -1 elsewhere), and
+    how much it's on the side of the body or the underside of an arm (lmu_side: 0..1), where the cloth is black"""
+    if me.attributes.get("lmu_arm") or not len(me.vertices):
+        return
+    v = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", v)
+    v = v.reshape(-1, 3)
+    down, side = np.full(len(v), -1.0, np.float32), np.zeros(len(v), np.float32)
+    B = rig.data.bones
+    on = np.zeros(len(v), bool)
+    for s in "LR":
+        P = [B.get(f"Bip01 {s} {q}") for q in ("UpperArm", "Forearm", "Hand")]
+        if None in P:
+            continue
+        P = [np.array(q.head_local) for q in P]                  # (where the bones end isn't where the next one starts)
+        for i in (0, 1):
+            d = P[i + 1] - P[i]
+            k = (v - P[i]) @ d / (d @ d)
+            r = v - P[i] - k[:, None] * d
+            far = np.linalg.norm(r, axis=1)
+            q = (far < .12) & (k > (.12 if i == 0 else -.02)) & (k < 1.05)
+            if i == 0:
+                down = np.where(q, k, down)
+            e = d / np.linalg.norm(d)
+            u = np.array([0, 0, 1.0]) - e * e[2]
+            side = np.where(q, .5 - (r @ (u / np.linalg.norm(u)) + .020) / .06, side)
+            on |= q
+    # (all of it runs evenly across its edge at .5: the edge is a clean line whatever the mesh is like)
+    x, y, z = np.abs(v[:, 0]), v[:, 1], v[:, 2]
+    zz = np.arange(.90, 1.46, .04)
+    body = ~on & (z > .86) & (z < 1.50)
+    if body.sum() > 50:
+        cut = lambda h: v[body & (np.abs(z - h) < .04)]
+        half = np.array([np.percentile(np.abs(q[:, 0]), 97) if len(q := cut(h)) > 8 else .17 for h in zz])
+        half = np.convolve(np.pad(half, 3, "edge"), np.ones(7) / 7, "valid")
+        mid = np.array([np.median(q[:, 1]) if len(q := cut(h)) > 8 else 0.0 for h in zz])
+        mid = np.convolve(np.pad(mid, 3, "edge"), np.ones(7) / 7, "valid")
+        panel = np.minimum(.5 + (x - .80 * np.interp(z, zz, half)) / .08, .5 + (z - 1.00) / .08)          # down the sides
+        low = np.minimum(.5 + (1.20 - 1.6 * x * x - z) / .10, .5 + (y - np.interp(z, zz, mid) - .02) / .08)     # the lower back
+        panel = np.minimum(panel, .5 + (1.27 - 1.2 * np.maximum(0, y - np.interp(z, zz, mid)) - z) / .08)        # (not up to the shoulders)
+        side = np.where(body, np.maximum(panel, np.minimum(low, .5 + (z - 1.00) / .08)), side)
+    side = np.clip(side, 0, 1)
+    leg = np.where(on, 0, np.clip(.5 + (1.00 - z) / .12, 0, 1))
+    for n, w in (("lmu_arm", down), ("lmu_side", side), ("lmu_leg", leg)):
+        me.attributes.new(n, "FLOAT", "POINT").data.foreach_set("value", w.astype(np.float32))
+
+
+_DARK = {}
+
+
+def dark(im):
+    """a picture that's nearly black all over"""
+    if im.name not in _DARK:
+        c = im.copy()
+        c.scale(48, 48)
+        px = np.empty(48 * 48 * 4, np.float32)
+        c.pixels.foreach_get(px)
+        bpy.data.images.remove(c)
+        px = px.reshape(-1, 4)
+        _DARK[im.name] = float(np.percentile(px[:, :3].max(1), 60)) < .20
+    return _DARK[im.name]
+
+
+def helmet(key, name, c1, visor, plain=False, matt=False):
     me = there()[1].copy()
     me.name = name
     pic = None if plain else PICS.get(str(key), (None, None))[1]
     a = _new(name + "_a")
     nt, b, N, op, at, noise, bump, mix = _nodes(a)
-    b.inputs["Base Color"].default_value, b.inputs["Roughness"].default_value, b.inputs["Coat Weight"].default_value = (*c1, 1), .28, .7
+    b.inputs["Base Color"].default_value, b.inputs["Roughness"].default_value, b.inputs["Coat Weight"].default_value = (*c1, 1), .44 if matt else .28, .25 if matt else .7
     if pic is not None:
         nt.links.new(N("ShaderNodeTexImage", image=pic).outputs["Color"], b.inputs["Base Color"])
     for i, m in enumerate(list(me.materials)):

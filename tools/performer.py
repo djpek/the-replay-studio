@@ -213,6 +213,8 @@ DRY = [False]           # only his way is wanted
 class Performer:
     """One person over the times t (s). path: [(time, x, y)] where they stand and walk; face: [(time, yaw)] for when they stand."""
 
+    lift = 0.0              # how high what he stands on is, at every time (the nose of a car)
+
     def __init__(self, t, path, face, g="m", seed=0, idle=None, seats=(), held=()):
         self.t, self.S, self.seed = np.asarray(t, float), skeleton(g), int(seed)
         S = self.S
@@ -374,7 +376,7 @@ class Performer:
 
     def own(self, X):
         """places in the job's axes -> the figure's own"""
-        d = np.asarray(X, float) - np.c_[self.xy, np.zeros(len(self.t))]
+        d = np.asarray(X, float) - np.c_[self.xy, np.broadcast_to(self.lift, len(self.t))]
         return np.einsum("kji,kj->ki", rz(self.yaw), d)
 
     # ------------------------------------------------------------ what a job asks for
@@ -722,7 +724,7 @@ class Performer:
         """where a hand is (job's axes): the middle of the palm"""
         c = self.S.i[f"{s} Hand"]
         p = self.P[:, c] + self.W[:, c, :, 1] * .085
-        return np.einsum("kij,kj->ki", rz(self.yaw), p) + np.c_[self.xy, np.zeros(len(self.t))]
+        return np.einsum("kij,kj->ki", rz(self.yaw), p) + np.c_[self.xy, np.broadcast_to(self.lift, len(self.t))]
 
     # ------------------------------------------------------------ onto a skeleton
     def key(self, rig, frames, world):
@@ -754,7 +756,7 @@ class Performer:
             c.keyframe_points.foreach_set("co", co)
             c.keyframe_points.foreach_set("interpolation", [1] * len(f_))
             c.update()
-        X = np.c_[self.xy, np.zeros(len(self.t))] @ world[:3, :3].T + world[:3, 3]
+        X = np.c_[self.xy, np.broadcast_to(self.lift, len(self.t))] @ world[:3, :3].T + world[:3, 3]
         a0 = math.atan2(world[1, 0], world[0, 0])
         for k in range(3):
             put("location", k, X[:, k])

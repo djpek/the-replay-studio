@@ -1069,6 +1069,11 @@ def round_front(st, start, to, go, there, side=1.62):
     return [(st.T0 - 30, *start)] + [(go + v / d[-1] * (there - go), *p) for v, p in zip(d, P)]
 
 
+def strips(st, mend, proto, a, b):
+    """is there time to take the whole rear apart (strip.py)? a, b: from when until when there's time for the tail"""
+    return bool(proto and "tail" in mend and b - max(a, st.T0 + 2.0) > 32 and os.environ.get("LMU_STRIP", "1") != "0")
+
+
 def change(st, kind, proto, a, b, lead, both):
     """st: the pit stop (pitcrew.Stop). kind: nose, tail or wing. a, b: from when until when there's time for it (s)."""
     import pitcrew as pc
@@ -1099,6 +1104,9 @@ def change(st, kind, proto, a, b, lead, both):
     q = float(np.clip(room / total, .72, 1.02))                  # they hurry, always; what's left of the time goes into more work
     extra = max(0.0, room - total * q)
     work = extra - 1.0 if extra > 4.0 and takes else 0.0
+    pods = 5.4 if kind == "tail" and work > 17 and getattr(st, "bare", False) else 0.0      # the panel at the very back, with the wing on it, comes off first
+    pan_ = 4.9 if pods else 0.0                                  # (and it goes on last)
+    work -= pods + pan_
     if not work:
         for k, share in (("open", .45), ("shut", .55)):
             base[k] += min(extra * share, 1.8) / q if base[k] else 0.0
@@ -1106,6 +1114,9 @@ def change(st, kind, proto, a, b, lead, both):
     for k in ("open", "up", "out"):
         T[k] = (x, x + base[k] * q)
         x = T[k][1]
+        if pods and k == "open":
+            T["pods"] = (x, x + pods)
+            x += pods
     T["lay"] = (x, x + base["lay"] * q)
     if work:
         T["work"] = (T["lay"][1] + (.9 if not narrow else 2.5), T["lay"][1] + .9 + work)
@@ -1114,11 +1125,21 @@ def change(st, kind, proto, a, b, lead, both):
     for k in ("bring", "on"):
         T[k] = (x, x + base[k] * q)
         x = T[k][1]
+    if pods:
+        T["pan"] = (x, x + pan_)
+        x += pan_
     T["plug"] = (x + .08, x + .08 + base["plug"] * q)
     for k in ("shut", "pat"):
         T[k] = (x, x + base[k] * q)
         x = T[k][1]
     end = x
+    if work and end > b:                                         # (hands off when it's time: what's too long comes off the work under it)
+        d_ = end - b
+        T["work"], end = (T["work"][0], T["work"][1] - d_), b
+        for k in ("bring", "on", "pan", "plug", "shut", "pat"):
+            if k in T:
+                T[k] = (T[k][0] - d_, T[k][1] - d_)
+        work -= d_
     T["pick"] = (T["bring"][0] - 1.5, T["bring"][0] - .75) if work or not takes or inn else (T["open"][0] - .6, T["open"][0] + .2)
     T["dark"] = (T["open"][1] - .32 * q if takes else -1e9, T["plug"][1] - .05)      # the lamps: from when the plug's pulled until it's in again
     if front:                                                    # that's a matter of seconds, whatever time there is
@@ -1149,6 +1170,12 @@ def change(st, kind, proto, a, b, lead, both):
             seam = seams(root, [o for o in st.objs if o not in wing], st.hubs, R, front) if proto and os.environ.get("LMU_SEAMS", "1") != "0" else None
             got = shell(root, st.objs, cut, front, wing, fr(T["open"][0]), deep, level, block, seam)
             st.cuts[kind] = dict(got=got, lid=lid, X=X, seam=seam, keep=[p_ for _o, p_ in got] + ([p_ for _o, p_ in lid[0]] if lid else []))
+            if pods:
+                st.cuts[kind]["ys"] = yr + .16
+                st.cuts[kind]["part"] = apart([p_ for _o, p_ in got], root, yr + .16)
+                st.cuts["floor"] = dict(got=shell(root, st.objs, yr + .30 * R, False, wing + [p_ for _o, p_ in got], fr(T["lay"][0]), yr + .30 * R))
+                st.cuts["floor"]["keep"] = [p_ for _o, p_ in st.cuts["floor"]["got"]]
+                st.cuts[kind]["keep"] = st.cuts[kind]["keep"] + [p_ for q_ in st.cuts[kind]["part"] for p_ in q_]
         X, lid, got, seam = (st.cuts[kind][k] for k in ("X", "lid", "got", "seam"))
         if seam is not None:
             cut = seam.side
@@ -1162,7 +1189,7 @@ def change(st, kind, proto, a, b, lead, both):
             k_ = kit.make(f"lmu_under_{st.key}_{kind}", st.coll, np.eye(4))
             k_.parent = root
             k_.matrix_parent_inverse, k_.matrix_basis = Matrix.Identity(4), Matrix.Identity(4)
-            pc.shown(k_, (F(T["up"][0]), F(T["on"][1])) if lid is None else (F(T["lid"][0]), F(T["lid"][1] + .55)), st.n)
+            pc.shown(k_, (F(T["pods"][0] if pods else T["up"][0]), F(T["pan" if pods else "on"][1])) if lid is None else (F(T["lid"][0]), F(T["lid"][1] + .55)), st.n)
     here = [pc_ for _o, pc_ in got]
     P = [solid(o, crash.in_car(o, root)) for o in here + (wing if with_wing else [])]
     P = np.concatenate(P)
@@ -1182,6 +1209,20 @@ def change(st, kind, proto, a, b, lead, both):
     za, zb = low(ga), low(gb)
     za, zb = max(za, zb - .16), max(zb, za - .16)
     zc = (za + zb) / 2
+    if pods:                                                     # the two pieces: how long they are, and where hands get hold of them
+        Sb, Sa = (np.concatenate([solid(o, crash.in_car(o, root)) for o in q_]) for q_ in st.cuts[kind]["part"])
+
+        oz = float(np.mean([w[2] - w[1][2] for w in st.W.values()]))            # (the car's own zero is that high over the ground)
+
+        def edge(q_, y_, lo_):
+            k_ = q_[(np.abs(q_[:, 1] - y_) < .09) & (np.abs(q_[:, 0]) > .84 * hw)]
+            return float(np.clip(np.percentile(k_[:, 2], 6) if len(k_) > 3 else .55 - oz, lo_ - oz, .9 - oz))
+        (b0_, b1_), (a0_, a1_) = np.percentile(Sb[:, 1], [2, 98]), np.percentile(Sa[:, 1], [2, 98])
+        yb, yA = float((b0_ + b1_) / 2), float((a0_ + a1_) / 2)
+        gripB = [(y_, edge(Sb, y_, .42)) for y_ in (yb - .22, yb + .22)]
+        gripA = [(y_, edge(Sa, y_, .34)) for y_ in (yA - .20, yA + .20)]
+    else:
+        yb = yc
 
     def stands(x):
         """the car in the job's axes at that time"""
@@ -1262,6 +1303,12 @@ def change(st, kind, proto, a, b, lead, both):
             door, spot, stood = down_, down_, 1e-6                # (it stays there)
             c0 = max(end + 1.0, T["lay"][1] + 1.0)
             T["clear"], T["away"], T["down"], am = (c0, c0 + .1), (c0 + .1, c0 + .3), (c0 + .3, c0 + .4), c0 + .2
+    if pods and narrow:
+        down_ = down_ * [1, 1, 0] + [0, 0, .012 - (float(np.percentile(Sb[:, 2], .3)) + Cz)]
+        door, spot = down_, down_
+    if pods:
+        lieN = lie * [1, 1, 0] + [0, 0, .012 - (float(np.percentile(Sa[:, 2], .3)) + Cz)]
+        lie = lie * [1, 1, 0] + [-g * .16 if narrow else 0, 0 if narrow else -e * .16, .012 - (float(np.percentile(Sb[:, 2], .3)) + Cz)]
     high = lambda q_: np.asarray(q_, float) * [1, 1, 0] + [0, 0, carry] if not stood or narrow else np.asarray(q_, float) + [0, -e * .25, .04]
     old = [(T["up"][0], np.zeros(3)), (T["up"][1], np.array([0, e * .10, .27])), (T["out"][1], off), (T["lay"][0] + .55 * (T["lay"][1] - T["lay"][0]), off + (down_ - off) * ([1, .80, .35] if not stood else [.62, .15, .85])), (T["lay"][1], down_),
            (c0, down_), (T["clear"][1], high(down_)), (am, door), (T["away"][1], high(spot)), (T["down"][1], spot)]
@@ -1353,6 +1400,31 @@ def change(st, kind, proto, a, b, lead, both):
         f0 = parts.Flex(t, X0, R0, h0, mid_, hw, L_, zlow, zs, hz, [(o_[0] - .10, T["out"][0] + .30, wide_)], [(set_, .55)], 1.25, st.seed)
         f1 = parts.Flex(t, X1, R1, h1, mid_, hw, L_, zlow, zs, hz, [(n_[0] + .35 * (n_[1] - n_[0]), n_[1] - .06, wide_)], [(n_[1] - .05, .4)], 1.25, st.seed + 3)
     tag = f"{st.key}_{kind}"
+    if pods:
+        v0 = T["pods"][0]
+        La, lowA = a1_ - a0_, float(np.percentile(Sa[:, 2], .3))
+        lieA = np.array([-g * 2.30, ye + e * 1.30 - yA, .012 - (lowA + Cz)])
+        psA = g * math.pi / 2
+        DA = pf.track(t, [(v0, np.zeros(3)), (v0 + .40, np.array([0, e * .05, .07])), (v0 + 1.10, np.array([0, e * (La + .20), .20])), (v0 + 1.65, np.array([-g * .55, e * (La + .55), .22])), (v0 + 2.75, lieA * [1, 1, 0] + [0, 0, .16]), (v0 + 3.20, lieA)])
+        PSA = psA * pf.ease(t, v0 + 1.05, v0 + 2.70)
+        mA = np.array([0, yA, .5])
+        RA = pf.rz(PSA)
+        XA = C0[:3, 3] + DA + mA - np.einsum("kij,j->ki", RA, mA)
+        RA = C0[:3, :3] @ RA
+        carry_ = pf.ease(t, v0 + .1, v0 + .5) * (1 - pf.ease(t, v0 + 2.8, v0 + 3.2))
+        XA, RA = parts.turned(XA, RA, mA, -.05 * carry_ + parts.rock(t, v0 + 3.16, .025, 3.4, 7.0), .018 * carry_ * np.sin(t * 6.1) - parts.rock(t, v0 + 3.19, .03, 3.0, 6.5))
+        XA = parts.grounded(XA, RA, parts.corners(np.concatenate([Sa] + [solid(o, crash.in_car(o, root)) for o in wing])))
+        v1 = T["pan"][0]                                         # the new one: from the wall to behind the car, turned, in under the fin
+        DN = pf.track(t, [(v1 + 2.10, lieN), (v1 + 2.45, lieN * [1, 1, 0] + [0, 0, .24]), (v1 + 3.75, np.array([0, e * (La + .28), .24])), (v1 + 4.30, np.array([0, e * .10, .10])), (v1 + pan_ - .12, np.zeros(3))])
+        PSN = psi * (1 - pf.ease(t, v1 + 2.45, v1 + 3.60))
+        RN = pf.rz(PSN)
+        XN = C1[:3, 3] + DN + mA - np.einsum("kij,j->ki", RN, mA)
+        RN = C1[:3, :3] @ RN
+        carryN = pf.ease(t, v1 + 2.1, v1 + 2.5) * (1 - pf.ease(t, v1 + 4.35, v1 + pan_ - .15))
+        XN, RN = parts.turned(XN, RN, mA, -.05 * carryN, .018 * carryN * np.sin(t * 6.3 + 1))
+        XN = parts.grounded(XN, RN, parts.corners(np.concatenate([Sa] + [solid(o, crash.in_car(o, root)) for o in wing])))
+        fN = None if pc.DRY[0] else parts.Flex(t, XN, RN, carryN, mA, hw, La, lowA, .45, 3.4, [], [(v1 + pan_ - .14, .45)], 1.2, st.seed + 9)
+        fA = None if pc.DRY[0] else parts.Flex(t, XA, RA, carry_, mA, hw, La, lowA, .45, 3.4, [(v0, v0 + .5, .014)], [(v0 + 3.17, .5)], 1.2, st.seed + 5)
 
     def loose(pieces, X, Rm, name, a_, b_, new_, flex=None):
         E = bpy.data.objects.new(f"lmu_{name}_{tag}", None)
@@ -1377,31 +1449,46 @@ def change(st, kind, proto, a, b, lead, both):
             pc.shown(c, (F(a_), F(b_)), st.n)
     wings = wing if with_wing else []
     gone = with_wing and st.wing_gone
+    first_off = T["pods"][0] if pods else T["up"][0]
     if base["open"]:
-        loose(here + ([] if gone else wings), X0, R0, "old", T["up"][0], 1e9, False, f0)
-    loose(here + wings, X1, R1, "new", -1e9, T["on"][1], True, f1)
-    for o in here:                                               # on the car: the old one until it's lifted off, then the new one
-        n_ = fresh(o, o.name + "_new")
-        on_, off_ = T["on"][1], T["up"][0]
-        if any(map(lit, o.material_slots)) and takes:            # (dark while the plug's out)
-            for d_, a_, b_ in ((fresh(o, o.name + "_dark"), on_, T["dark"][1]), (o.copy(), T["dark"][0], off_)):
-                if not d_.users_collection:
-                    d_.animation_data_clear()
-                    o.users_collection[0].objects.link(d_)
-                d_.hide_render = d_.hide_viewport = False
-                unplugged(d_)
-                pc.shown(d_, (F(a_), F(b_)), st.n)
-            on_, off_ = T["dark"][1], T["dark"][0]
-        pc.shown(n_, (F(on_), 1e9), st.n)
+        if pods:
+            loose(st.cuts[kind]["part"][1] + ([] if gone else wings), XA, RA, "back", first_off, 1e9, False, fA)
+        loose(here + ([] if gone else wings) if not pods else st.cuts[kind]["part"][0], X0, R0, "old", first_off, 1e9, False, f0)
+    if pods:
+        loose(st.cuts[kind]["part"][0], X1, R1, "new", -1e9, T["on"][1], True, f1)
+        loose(st.cuts[kind]["part"][1] + wings, XN, RN, "newback", -1e9, T["pan"][1], True, fN)
+    else:
+        loose(here + wings, X1, R1, "new", -1e9, T["on"][1], True, f1)
+    def dark(d_, a_, b_, o):
+        """without its lamps while the plug's out"""
+        if not d_.users_collection:
+            d_.animation_data_clear()
+            o.users_collection[0].objects.link(d_)
+        d_.hide_render = d_.hide_viewport = False
+        unplugged(d_)
+        pc.shown(d_, (F(a_), F(b_)), st.n)
+    for o in here:                                               # on the car: the old one until it's lifted off,
+        off_ = first_off
+        if any(map(lit, o.material_slots)) and takes:
+            dark(o.copy(), T["dark"][0], off_, o)
+            off_ = T["dark"][0]
         pc.shown(o, (-1e9, F(off_)), st.n)
+    whole = T["pan" if pods else "on"][1]                        # then the new one
+    for o, on_ in [(o, T["on"][1]) for o in (here if not pods else st.cuts[kind]["part"][0])] + ([(o, whole) for o in st.cuts[kind]["part"][1]] if pods else []):
+        n_ = fresh(o, o.name + "_new")
+        n_.hide_render = n_.hide_viewport = False
+        if any(map(lit, o.material_slots)) and takes and T["dark"][1] > on_:
+            dark(fresh(o, o.name + "_dark"), on_, T["dark"][1], o)
+            on_ = T["dark"][1]
+        pc.shown(n_, (F(on_), 1e9), st.n)
     for o in wings:
         if gone:
             o.hide_render = o.hide_viewport = False
             if o.animation_data and any(c.data_path == "hide_render" for c in crash._curves(o)):
                 o.animation_data_clear()
-            pc.shown(o, (F(T["on"][1]), 1e9), st.n)
+            pc.shown(o, (F(whole), 1e9), st.n)
         else:
-            pc.shown(o, (F(T["up"][0]), F(T["on"][1])), st.n, inside=False)
+            pc.shown(o, (F(first_off), F(whole)), st.n, inside=False)
 
     # ---- what's to be heard of it
     side_ = [np.array([s * (hw + .02), cut + e * .10, .62]) for s in (g, -g)]
@@ -1413,6 +1500,10 @@ def change(st, kind, proto, a, b, lead, both):
     if base["open"]:
         st.heard("off", T["up"][0], T["up"][1], [0, yc, .55])
         st.heard("laid", *((T["down"][1] - .18, T["down"][1]) if front else (T["lay"][1] - .1, T["lay"][1])), (spot if front else down_) + [0, yc, .1])
+    if pods:
+        st.heard("off", T["pods"][0], T["pods"][0] + .4, [0, yA, .55])
+        st.heard("seat", T["pan"][1] - .5, T["pan"][1] - .1, [0, yA, .55])
+        st.heard("laid", T["pods"][0] + 3.1, T["pods"][0] + 3.2, lieA + [0, yA, .1])
     if front and lid is not None:
         st.heard("lid", T["lid"][0] - .05, T["lid"][0] + .2, [0, ye + .9, .9])
         st.heard("lid", T["lid"][1] + .36, T["lid"][1] + .95, [0, ye + .9, .9])
@@ -1471,8 +1562,9 @@ def change(st, kind, proto, a, b, lead, both):
     # the lamps' cable: out of the car beside the gap, its plug goes into the piece
     plug = None
     if here and takes:
-        root_ = in_job([g * (hw - .20), cut - e * .12, zl - .05])
-        sock = in_job([g * (hw - .07), cut + e * .07, zl + .03])
+        cp, zp = (cut, zl) if not pods else (st.cuts[kind]["ys"], .66 - oz)
+        root_ = in_job([g * (hw - .20), cp - e * .12, zp - .05])
+        sock = in_job([g * (hw - .07), cp + e * .07, zp + .03])
         limp = root_ + [g * .13, e * .10, -.20]
         u0, u1 = T["dark"][0], T["dark"][1]
         o0 = T["open"][1]
@@ -1497,10 +1589,52 @@ def change(st, kind, proto, a, b, lead, both):
     def hold(s, X, Rm):
         fx = f0 if X is X0 else f1 if X is X1 else None          # (the hands go with it when it gives)
         give = lambda v: np.einsum("kij,kj->ki", Rm, fx.at(v)) if fx is not None else 0.0
-        return (tuple(rot(Rm, [s * (hw - .03), y, z - .01]) + give([s * (hw - .03), y, z - .01]) + X for y, z in ((ga, za), (gb, zb))), rot(Rm, [-s * .25, 0, 1.0]), rot(Rm, [-s, 0, .10]), .55)
+        at_ = ((ga, za), (gb, zb)) if not pods else gripB if X is X0 or X is X1 else gripA
+        return (tuple(rot(Rm, [s * (hw - .03), y, z - .01]) + give([s * (hw - .03), y, z - .01]) + X for y, z in at_), rot(Rm, [-s * .25, 0, 1.0]), rot(Rm, [-s, 0, .10]), .55)
 
     def latches(s, i_):
         return (tuple(np.tile([s * (hw - .03), lat + d, zl + Cz], (len(t), 1)) + _busy(t, st.seed + int(s) + 3 * i + 11 * i_, (.02, .11, .08)) for i, d in enumerate((-.14, .14))), [-s, 0, -.25], [-s * .3, .1 * e, -1.0], .50)
+
+    def bolts(s):
+        """the panel's bolts from above, with the driver: both hands on it"""
+        x_, y_ = s * (hw - .20), st.cuts[kind]["ys"] + .26
+        k_ = st.skin[(np.abs(st.skin[:, 0] - x_) < .07) & (np.abs(st.skin[:, 1] - y_) < .07)]
+        zd = (float(np.percentile(k_[:, 2], 90)) if len(k_) else .80) + C1[2, 3] - oz
+        X_ = np.tile([x_, y_, zd + .17], (len(t), 1)) + _busy(t, st.seed + 61 + int(s), (.03, .14, .02), .8)
+        return (X_, X_ + [s * .10, .05, -.02]), [0, 0, -1.0], [-s, 0, -.3], .75
+    tees = {}
+
+    def tee(s):
+        """he undoes the panel's bolts from above, with a long T handle: where his hands are on it. It's dropped beside the car after that"""
+        o0, o1 = T["open"]
+        x_, y_ = s * (hw - .20), st.cuts[kind]["ys"] + .26
+        k_ = st.skin[(np.abs(st.skin[:, 0] - x_) < .07) & (np.abs(st.skin[:, 1] - y_) < .07)]
+        zd = float(np.percentile(k_[:, 2], 90)) if len(k_) else .80
+        L_t = 1.24 - zd
+        a_ = np.where(t < o0, 0.0, .62 * np.sin(2 * math.pi * 1.55 * (t - o0) + (s > 0) * 1.3)) * pf.ease(t, o0, o0 + .2) + s * .4
+        down_t = pf.ease(t, o1 - .22 * q, o1 + .12)
+        top = np.array([x_, y_, zd + L_t + C0[2, 3] - oz])
+        X_t = top * (1 - down_t[:, None]) + np.array([s * (hw + .62), y_ - .75, .016]) * down_t[:, None]
+        d_ = pf.nrm(np.stack([np.zeros(len(t)), -down_t, 1 - down_t], 1) + 1e-6)          # (up along the rod)
+        c_, s_ = np.cos(a_), np.sin(a_)
+        b_ = pf.nrm(np.stack([s_, c_ * (1 - down_t), c_ * down_t * .02], 1) + np.stack([down_t, 0 * t, 0 * t], 1) * 1.0)
+        b_ = pf.nrm(b_ - d_ * (b_ * d_).sum(1, keepdims=True) + 1e-9)
+
+        def made(p):
+            """it comes along in his hand, hanging down"""
+            f, _l = st.body_axes(p)
+            k = pf.ease(t, o0 - .40, o0 - .02)[:, None]
+            du = pf.nrm(np.tile([0, 0, 1.0], (len(t), 1)) + f * .22)
+            d = pf.nrm(du * (1 - k) + d_ * k)
+            b = pf.nrm(f * (1 - k) + b_ * k + 1e-6)
+            b = pf.nrm(b - d * (b * d).sum(1, keepdims=True))
+            m1, m2 = pc._mat("lmu_tee_steel", (.55, .55, .57), .3, 1.0), pc._mat("lmu_tee_red", (.45, .012, .015), .45)
+            o = pc._obj("lmu_tee", pc._tubes("lmu_tee", [((0, 0, 0), (0, 0, -L_t), .0075, .0075, m1), ((-.165, 0, 0), (.165, 0, 0), .0125, .0125, m2), ((0, 0, -L_t), (0, 0, -L_t + .05), .012, .012, m1)], 12), st.coll)
+            pc.key_thing(o, st.fr, (p.hand("R") + [0, 0, -.01]) * (1 - k) + X_t * k, np.stack([b, np.cross(d, b), d], -1), st.J)
+        tees[s] = made
+        w_ = np.maximum(down_t, 0)[:, None]
+        X_h = top + 0 * X_t
+        return tuple(X_h + b_ * k * .12 * (1 - w_) + [0, 0, .015] for k in (-1, 1)), [0, 0, -1.0], [-s, 0, -.2], .85
 
     def someone(s, path, face, segs, held, until, wide, knee, eyes, one_=(), ready=None, heavy=None, made=None, near=.26, role=None, then=()):
         """role: who takes the tail off or brings the new one does the wing after that (in the garage). then: what's left to do with him.
@@ -1564,8 +1698,10 @@ def change(st, kind, proto, a, b, lead, both):
 
     def along(D, s, a_, b_, more=0.0):
         """his place beside it while it's on its way"""
-        ps, r_ = (PS0 if D is D0 else PS1), s * (hw + .21 + more)
-        return [(x, D[i][0] + r_ * math.cos(ps[i]), yc + D[i][1] + r_ * math.sin(ps[i])) for x, i in [(x, near(x)) for x in [*np.arange(a_, b_, .15), b_]]]
+        ps, r_ = (PS0 if D is D0 else PS1 if D is D1 else PSA if D is DA else PSN), s * (hw + .21 + more)
+        y_ = yb - yc if D is D0 or D is D1 else 0.0              # (they stand at the middle of what they carry)
+        m_ = yc if D is D0 or D is D1 else yA
+        return [(x, D[i][0] + r_ * math.cos(ps[i]) - y_ * math.sin(ps[i]), m_ + D[i][1] + r_ * math.sin(ps[i]) + y_ * math.cos(ps[i])) for x, i in [(x, near(x)) for x in [*np.arange(a_, b_, .15), b_]]]
 
     def turning(ps, yaw_, a_, b_):
         """and which way he looks: it turns with him"""
@@ -1583,6 +1719,8 @@ def change(st, kind, proto, a, b, lead, both):
         yaw_in = -s * math.pi / 2
         tilt = lambda v: yaw_in + s * e * v                      # turned a bit to where he's going (e: away from the car)
         latch = (s * (hw + .45), lat)
+        if pods and takes:
+            latch = (s * (hw + .33), st.cuts[kind]["ys"] + .26)
         # ---- takes the old one off, does what's to be done under it, brings the old one in
         if takes:
             wait = (g * (1.95 if mine else 1.75), ye + e * (.30 if mine else 1.35)) if not inn else rest_("old", s)
@@ -1597,8 +1735,17 @@ def change(st, kind, proto, a, b, lead, both):
             face = [(st.T0 - 30, -g * math.pi / 2), (o0 - .3, yaw_in), (T["up"][1], yaw_in), (T["out"][1], tilt(.55)), (T["lay"][1], tilt(.25))]
             if narrow:
                 face = face[:3] + turning(PS0, yaw_in, T["out"][1], T["lay"][1])
-            held = [(T["up"][0] - .3, T["lay"][1]), (T["clear"][0], T["down"][1])]
-            segs = [(o0, o1 - .30 * q, *latches(s, 0)), (o1 - .05, T["lay"][1] - .02, *hold(s, X0, R0))]
+            if pods:                                             # both of them with the panel, and back for the cover
+                v0 = T["pods"][0]
+                i_ = [q_[0] for q_ in path].index(T["up"][0])
+                path[i_] = (T["up"][0], out_, yb)
+                go_ = along(DA, s, v0 + .30, v0 + 3.25)
+                back_ = [(v0 + 4.05, g * .10, ye + e * 1.15), (v0 + 4.60, g * 1.35, ye + e * .35)] if mine else []
+                path = path[:i_] + [(v0 + .02, out_, yA)] + go_ + back_ + [(T["up"][0] - .10, out_, yb)] + path[i_:]
+                face = face[:2] + [(v0 + .3, yaw_in)] + turning(PSA, yaw_in, v0 + .6, v0 + 2.9) + [(v0 + 3.25, yaw_in + psA), (T["up"][0] - .25, yaw_in)] + face[2:]
+                face.sort(key=lambda q_: q_[0])
+            held = [(T["up"][0] - .3, T["lay"][1]), (T["clear"][0], T["down"][1])] + ([(T["pods"][0], T["pods"][0] + 3.3)] if pods else [])
+            segs = [(o0, o1 - .30 * q, *latches(s, 0)), ((o1 if not pods else T["pods"][1]) - .05, T["lay"][1] - .02, *hold(s, X0, R0))]
             one_, back = [], along(D0, s, T["lay"][1], T["lay"][1])[0][1:]
             eyes = [(o0 - .6, [0, lat, zl]), (o1, [0, lat, zl]), (T["out"][1], [0, yc + off[1], .7]), (T["lay"][1], [0, yc + down_[1], .3])]
             if mine and plug is not None:                        # he pulls the lamps' plug, last
@@ -1607,7 +1754,7 @@ def change(st, kind, proto, a, b, lead, both):
             knee = zero
             if work:
                 w0, w1 = T["work"]
-                bench = (s * min(hw + .10, 1.0), cut + e * .46)
+                bench = (s * min(hw + .10, 1.0), cut + e * (.46 if not pods else .16))          # (others are at the wheels)
                 do = tuple(np.stack([zero + s * .55, zero + cut + e * (.10 + d), zero + .47 + d * .35], 1) + _busy(t, st.seed + 7 * int(s) + i, (.13, .15, .10)) for i, d in enumerate((.16, -.10)))
                 if narrow:                                       # past the new one that waits there, or round the other side
                     L__ = [back] + ([(g * .52, ye + e * (.9 + 2 * hw)), (g * .55, ye + e * .75), (g * 1.42, ye - e * .10)] if mine else [(-g * .10, ye + e * (1.6 + 3 * hw)), (-g * 1.05, ye + e * 1.2), (-g * 1.45, ye - e * .15)] if getattr(st, "bent_at", 0) != -g else
@@ -1655,14 +1802,26 @@ def change(st, kind, proto, a, b, lead, both):
                     path.append((x_, *w_))
                 leaves = x_ + .02
             path += [(leaves + 1.0, *path[-1][1:]), (end + 90, *path[-1][1:])]
+            if pods:
+                v0 = T["pods"][0]
+                segs[0] = (o0, o1 - .25 * q, *tee(s))
+                segs.insert(1, (v0 - .05, v0 + 3.22, *hold(s, XA, RA)))
+                eyes = [q_ for q_ in eyes if q_[0] <= o0] + [(o1 - .3, [s * .7, st.cuts[kind]["ys"] + .3, .8]), (v0 + .4, [0, yA, .5]), (v0 + 3.0, [lieA[0], lieA[1] + yA, .3])] + [q_ for q_ in eyes if q_[0] >= T["up"][0]]
+                wide = np.maximum(wide, .7 * go(v0 + 2.7, v0 + 3.2, .25))
             someone(s, path, face, segs, held, leaves, wide, knee, eyes, one_, go(st.T0 - 3.0, a - (.5 if mine else 1.75), .5), role="old",
-                    then=[lambda p, w_=T["work"]: driver(p, [(w_[0], w_[1] - .2)])] if mine and work else [])      # (the catches he does by hand)
+                    then=([lambda p, w_=T["work"]: driver(p, [(w_[0], w_[1] - .2)])] if mine and work else []) + ([tees[s]] if s in tees and not pc.DRY[0] else []))      # (the catches he does by hand)
         # ---- stands there with the new one, puts it on and does the catches
         s0, s1 = T["shut"]
         pt0, pt1 = T["pat"]
         n0_, n1_ = T["plug"]
         at_new = (lie[0] + s * (hw + .20), lie[1] + yc) if not narrow else (lie[0], lie[1] + yc + s * (hw + .20) * math.sin(psi))
+        if pods:
+            at_new = along(D1, s, p0, p0)[0][1:]
         path = [(st.T0 - 30, *at_new), (p0, *at_new)] + along(D1, s, p0 + .15, T["on"][1])
+        if pods:                                                 # back for the other piece
+            v1 = T["pan"][0]
+            path += ([(v1 + .85, g * 1.42, ye + e * .20)] if mine else [(v1 + .50, -g * 1.28, ye + e * .30), (v1 + 1.25, g * .45, ye + e * (1.4 if not narrow else 2.5))]) + along(DN, s, v1 + 2.0, v1 + pan_)
+            latch = (s * (hw + .33), st.cuts[kind]["ys"] + .26)
         if inn and kind == "wing":                               # (the others need that place until then)
             w2 = rest_("new", s)
             path = [(st.T0 - 30, *w2), (p0 - 1.3, *w2), (p0 - .15, *at_new)] + path[1:]
@@ -1692,7 +1851,13 @@ def change(st, kind, proto, a, b, lead, both):
         tap = np.abs(np.sin((t - pt0) * 2 * math.pi * 1.25 / q)) * .16
         pats = tuple(np.stack([zero + s * hw * .74, zero + yc + d, top + Cz + .004 + tap], 1) for d in (-.17, .17))
         segs = [(p0, T["on"][1], *hold(s, X1, R1))]
+        if pods:
+            i_ = [q_[0] for q_ in face].index(s1 if far_ else pt1)
+            face = face[:i_] + [(T["on"][1], yaw_in), (v1 + 1.75, yaw_in + psi)] + turning(PSN, yaw_in, v1 + 2.4, v1 + 3.8) + face[i_:]
+            segs.append((v1 + 2.05, T["pan"][1], *hold(s, XN, RN)))
         g0 = max(st.T0 - 1.0, p0 - 14.0) if not stood else p0
+        if getattr(st, "bare", False) and narrow:                # (it takes a while: they work on it all the time)
+            g0 = st.T0 + 3.5
         if p0 - g0 > 2.2:                                        # they get it ready while they wait: catches, tape
             c_, s_ = math.cos(psi), math.sin(psi)
             fix = tuple(np.stack([zero + lie[0] + s * (hw - .06) * c_ - d * s_, zero + lie[1] + yc + s * (hw - .06) * s_ + d * c_, zero + lie[2] + zb + .24], 1) + _busy(t, st.seed + 23 * int(s) + i, (.03, .15, .07), .9) for i, d in enumerate((-.13, .13)))
@@ -1700,15 +1865,61 @@ def change(st, kind, proto, a, b, lead, both):
             low_ = go(g0, p0 - .5, .4)
         else:
             low_ = zero
-        segs += [ (first_ if not late else n0_ + .1, s1 - .1, *latches(s, 1))] + ([(pt0 + .3 * q, pt1 - .1, pats, [0, 0, -1.0], [-s, 0, 0], .06)] if not far_ else [])
+        segs += [ (first_ if not late else n0_ + .1, s1 - .1, *(latches(s, 1) if not pods else bolts(s)))] + ([(pt0 + .3 * q, pt1 - .1, pats, [0, 0, -1.0], [-s, 0, 0], .06)] if not far_ else [])
         one_ = [(-e, n0_ + .18, n1_ + .10, plug - [0, 0, .01], [-g, 0, -.3], [-g, 0, -.1], .8)] if late else []
         eyes = [(p0 - .5, lie + [0, yc, .5]), (T["bring"][0], [0, cut, .6]), (T["on"][1], [0, lat, zl]), (s1, [0, lat, zl])] + ([(pt1, [0, yc, .7])] if not far_ else [])
         wide = np.maximum.reduce([.9 * go(p0, p0 + .5), .5 * go(T["on"][0], s1), .5 * go(pt0, pt1) * (not far_)])
+        if pods:
+            eyes = [q_ for q_ in eyes if q_[0] < v1] + [(v1 + .5, [g * .6, ye + e * 1.5, .5]), (v1 + 2.1, lieN + [0, yA, .5]), (v1 + 3.6, [0, yA + .4, .6]), (T["pan"][1], [0, st.cuts[kind]["ys"] + .2, .8])] + [q_ for q_ in eyes if q_[0] > T["pan"][1]]
+            wide = np.maximum.reduce([.9 * go(p0, p0 + .5), .5 * go(T["on"][0], T["on"][1]), .9 * go(v1 + 2.05, v1 + 2.5), .4 * go(v1 + 3.8, s1), .5 * go(pt0, pt1) * (not far_)])
         eyes = ([(g0, lie + [0, yc, .4])] if p0 - g0 > 2.2 else []) + eyes
-        someone(s, path, face, segs, [(p0 - .1, s1)], (end + .6 if not far_ else s1 + 2.0) if not narrow else path[-1][0] + .02, wide, (low_ > .5) * 1.0, eyes, one_, go(st.T0 - 3.0, p0, .5), role="new")
+        someone(s, path, face, segs, [(p0 - .1, s1)] if not pods else [(p0 - .1, T["on"][1]), (v1 + 1.9, s1)], (end + .6 if not far_ else s1 + 2.0) if not narrow else path[-1][0] + .02, wide, (low_ > .5) * 1.0, eyes, one_, go(st.T0 - 3.0, p0 if p0 - g0 < 15 else g0, .5), role="new",
+                then=[lambda p, w_=(first_, s1): driver(p, [(w_[0] + .15, w_[1] - .15)])] if pods else ())
     if not pc.DRY[0]:
         print(f"repair: car {st.key} gets a new {kind}, {(T['open'] if takes or front else T['pick'])[0] - st.T0:.0f}-{end - st.T0:.0f} s after it stopped" + (f" ({work:.0f} s of work under it)" if work else ""), flush=True)
     return end
+
+
+def apart(L, root, ys):
+    """a tail in two: ([the engine cover with the fin and the front of the wheel arches], [the panel behind it, up to the car's end]).
+    The fin reaches back over that panel and stays with the cover."""
+    out = ([], [])
+    pts = np.concatenate([solid(o, crash.in_car(o, root)) for o in L])
+    k = pts[(np.abs(pts[:, 0]) > .13) & (np.abs(pts[:, 0]) < .30) & (pts[:, 1] > ys - .10)]
+    yy = np.arange(ys - .06, pts[:, 1].max() + .04, .04)
+    top = np.array([q[:, 2].max() if len(q := k[np.abs(k[:, 1] - v) < .06]) > 3 else np.nan for v in yy])
+    top = np.interp(yy, yy[~np.isnan(top)], top[~np.isnan(top)])            # how high the panel is there, beside the fin
+    deck = lambda y: np.interp(y, yy, top) + .03
+    for o in L:
+        c = o.copy()
+        c.data = o.data.copy()
+        c.animation_data_clear()
+        for col in o.users_collection:
+            col.objects.link(c)
+        m = crash.in_car(c, root)
+
+        def faces():
+            p = crash._car_points(c, m)
+            ls, lt, mi, lv = _polys(c.data)
+            return p, ls, lt, lv, np.maximum.reduceat(np.abs(p[lv, 0]), ls)
+        is_fin = lambda p, ls, lt, lv, w: (w < .12) & (np.add.reduceat(p[lv, 2], ls) / lt > deck(np.add.reduceat(p[lv, 1], ls) / lt))
+        p, ls, lt, lv, w = faces()
+        fin = is_fin(p, ls, lt, lv, w)
+        a, b, _c = _reach(p, ls, lv, ys, 1.0)
+        k = np.flatnonzero(~fin & (a < -1e-4) & (b > 1e-4))
+        if len(k):
+            _slice(c, m, k, ys)
+            p, ls, lt, lv, w = faces()
+            fin = is_fin(p, ls, lt, lv, w)
+        back = ~fin & (np.add.reduceat(p[lv, 1], ls) / lt > ys)
+        for j, on in enumerate((~back, back)):
+            if on.sum() > 1:
+                q = crash._part(c, np.flatnonzero(on), f"lmu_shell_{j}_{o.name}")
+                q.hide_render = q.hide_viewport = True
+                out[j].append(q)
+        bpy.data.objects.remove(c)
+    print(f"repair: the tail is in two: {sum(len(q.data.polygons) for q in out[0])} faces of engine cover, {sum(len(q.data.polygons) for q in out[1])} of the panel at the back", flush=True)
+    return out
 
 
 def _is_wing(o, root):
