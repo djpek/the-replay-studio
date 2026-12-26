@@ -27,9 +27,28 @@ def upness(x, ups):
     return u
 
 
-def settle(root, objs, W, P, Q, stop, ups, t0, fps, n, animate, cam=None):
+TURN = (2.55, .80)      # from when until when it's turned before it goes (s before that)
+
+
+def _yaw(q):
+    """which way it stands (about the upright). q: w, x, y, z"""
+    v = crash.qrot(np.asarray(q, float), np.array([0, 1.0, 0]))
+    return math.atan2(-v[0], v[1])
+
+
+def turned(P, Q, stop, t0, fps, n):
+    """How far the game has turned it, from how it stopped to how it goes (rad), and moved it (m)."""
+    T0, Tgo = stop[0], stop[1]
+    if T0 < t0 or Tgo > t0 + (n - 1) / fps or Tgo - T0 < 6:
+        return 0.0, 0.0
+    f0, f1 = (int(np.clip(round((q - t0) * fps), 0, n - 1)) for q in (T0 + .3, Tgo))
+    return math.remainder(_yaw(Q[f1]) - _yaw(Q[f0]), 2 * math.pi), float(np.linalg.norm((P[f1] - P[f0])[:2]))
+
+
+def settle(root, objs, W, P, Q, stop, ups, t0, fps, n, animate, cam=None, turn=False):
     """P, Q (its place and turn in every frame) and its keys: it rolls to where it'll stand, stands there still, up during `ups`, and
-    drives off from there. Changes P and Q in place; returns the frame that shows it standing."""
+    drives off from there. Changes P and Q in place; returns the frame that shows it standing.
+    turn: it's turned on its jacks (TURN) to how it stands in the replay when it goes."""
     x = t0 + np.arange(n) / fps
     T0, Tgo = stop[0], stop[1]
     lifted = np.zeros(n, bool)
@@ -44,6 +63,10 @@ def settle(root, objs, W, P, Q, stop, ups, t0, fps, n, animate, cam=None):
         low = 1.0                                                # (only seen on its jacks)
     else:
         low = 0.0
+    if turn:                                                 # (as it stood before that)
+        a0 = _yaw(Q[int(np.clip(round((T0 + .3 - t0) * fps), 0, n - 1))])
+        k = np.array([abs(math.remainder(_yaw(Q[i]) - a0, 2 * math.pi)) < .06 for i in still])
+        still = still[k] if k.sum() > 2 else still
     m = np.median(P[still], 0)
     i0 = int(still[np.argmin(np.linalg.norm(P[still] - m, axis=1))])
     Pf, Qf = P[i0].copy(), Q[i0] / np.linalg.norm(Q[i0])
@@ -66,8 +89,21 @@ def settle(root, objs, W, P, Q, stop, ups, t0, fps, n, animate, cam=None):
                 P[a:b, j] = np.convolve(flat[a - m_:b + len(k) - 1 - m_, j], k / k.sum(), "valid")[:b - a]
     s = np.sign((Q @ Qf))[:, None]
     ref = np.where((x < T0)[:, None], Q[f0], Q[f1])
-    turn = np.where(((x >= T0) & (x <= Tgo))[:, None], Qf * s, Q + (Qf * s - ref * np.sign((ref * Q).sum(1))[:, None]) * w[:, None])
-    Q[:] = turn / np.linalg.norm(turn, axis=1, keepdims=True)
+    Qw = Q.copy()
+    way = np.where(((x >= T0) & (x <= Tgo))[:, None], Qf * s, Q + (Qf * s - ref * np.sign((ref * Q).sum(1))[:, None]) * w[:, None])
+    Q[:] = way / np.linalg.norm(way, axis=1, keepdims=True)
+    if turn:
+        P1, Q1 = was[f1].copy(), Qw[f1] / np.linalg.norm(Qw[f1])
+        k = ease(x, Tgo - TURN[0], Tgo - TURN[1])
+        k = k * (.55 + .45 * k) / (.55 + .45)                    # (it takes a moment to get going)
+        c = float(np.clip(Qf @ Q1, -1, 1))
+        Q1, c = (Q1, c) if c >= 0 else (-Q1, -c)
+        an = math.acos(c)
+        S = (np.outer(np.sin((1 - k) * an), Qf) + np.outer(np.sin(k * an), Q1)) / max(1e-9, math.sin(an)) if an > 1e-4 else np.repeat(Q1[None], n, 0)
+        on = (x > Tgo - TURN[0]) & (x <= Tgo)
+        P[on] = (Pf + np.outer(k, P1 - Pf) + np.outer(u, [0, 0, LIFT]))[on]
+        Q[on] = S[on]
+        P[x > Tgo], Q[x > Tgo] = was[x > Tgo], Qw[x > Tgo]       # and it's the replay alone from the moment it goes
     fr = np.arange(1, n + 1, dtype=np.float32)
     root.rotation_mode = "QUATERNION"
     animate(root, "location", P.T.tolist(), fr)

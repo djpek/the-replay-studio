@@ -1132,6 +1132,10 @@ def change(st, kind, proto, a, b, lead, both):
     for k in ("shut", "pat"):
         T[k] = (x, x + base[k] * q)
         x = T[k][1]
+    if getattr(st, "turn", None) and not front and not inn:      # (hands off then: it's turned right after that)
+        T["pat"] = (T["shut"][1], T["shut"][1] + .02)
+        b -= max(0.0, x - T["pat"][1])
+        x = T["pat"][1]
     end = x
     if work and end > b:                                         # (hands off when it's time: what's too long comes off the work under it)
         d_ = end - b
@@ -1841,7 +1845,7 @@ def change(st, kind, proto, a, b, lead, both):
         far_ = not mine and not inn
         if far_:
             s1 = max(s0 + .9, s1 - 1.0)
-        path += [(first_ if not late else n0_ + .15, *latch), (s1, *latch)] + ([(pt0 + .3 * q, s * (hw + .40), yc), (pt1, s * (hw + .40), yc), (pt1 + 1.0, g * 2.6, ye + e * .5)] if not far_ else [])
+        path += [(first_ if not late else n0_ + .15, *latch), (s1, *latch)] + ([(pt0 + .3 * q, s * (hw + .40), yc), (pt1, s * (hw + .40), yc), (pt1 + 1.0, g * 2.6, ye + e * .5)] if not far_ and pt1 - pt0 > .3 else [])
         if far_:                                             # (round the outside: the ones with the wheels come across right now)
             path += [(s1 + .70, -g * 1.55, ye + e * .95), (s1 + 1.25, -g * .35, ye + e * 1.85), (s1 + 1.95, g * 1.75, ye + e * 1.75)]
         if inn:                                                  # out of the way of the car, it comes out right after
@@ -1849,7 +1853,7 @@ def change(st, kind, proto, a, b, lead, both):
         if narrow:                                               # to the wall, out of the car's way
             path = [k for k in path if k[0] <= (s1 if far_ else pt1) + .01]
             x0_ = path[-1][0]
-            for p_ in ([(g * 1.75, yc - e * .1)] if mine else [(-g * 1.55, ye + e * .15), (-g * .9, ye + e * .80), (g * .9, ye + e * .80), (g * 1.7, ye - e * .1)] if not front else [(-g * 1.5, y0 - .1), (-g * .8, y0 - .8), (g * .9, y0 - .8), (g * 1.7, y0 + .2)]) + [rest_("new", s)]:
+            for p_ in ([(g * 1.75, yc - e * .1)] if mine and not getattr(st, "turn", None) else [(g * 1.62, ye + e * .55)] if mine else [(-g * 1.55, ye + e * .15), (-g * .9, ye + e * .80), (g * .9, ye + e * .80), (g * 1.7, ye - e * .1)] if not front else [(-g * 1.5, y0 - .1), (-g * .8, y0 - .8), (g * .9, y0 - .8), (g * 1.7, y0 + .2)]) + [rest_("new", s)]:
                 x0_ += math.dist(p_, path[-1][1:]) / 3.0
                 path.append((x0_, *p_))
         path += [(end + 60, g * 4.4, ye + e * .7)] if st.den is None and not inn and not narrow else [(end + 60, *path[-1][1:])]
@@ -1876,7 +1880,7 @@ def change(st, kind, proto, a, b, lead, both):
             low_ = go(g0, p0 - .5, .4)
         else:
             low_ = zero
-        segs += [ (first_ if not late else n0_ + .1, s1 - .1, *(latches(s, 1) if not pods else bolts(s)))] + ([(pt0 + .3 * q, pt1 - .1, pats, [0, 0, -1.0], [-s, 0, 0], .06)] if not far_ else [])
+        segs += [ (first_ if not late else n0_ + .1, s1 - .1, *(latches(s, 1) if not pods else bolts(s)))] + ([(pt0 + .3 * q, pt1 - .1, pats, [0, 0, -1.0], [-s, 0, 0], .06)] if not far_ and pt1 - pt0 > .3 else [])
         one_ = [(-e, n0_ + .18, n1_ + .10, plug - [0, 0, .01], [-g, 0, -.3], [-g, 0, -.1], .8)] if late else []
         eyes = [(p0 - .5, lie + [0, yc, .5]), (T["bring"][0], [0, cut, .6]), (T["on"][1], [0, lat, zl]), (s1, [0, lat, zl])] + ([(pt1, [0, yc, .7])] if not far_ else [])
         wide = np.maximum.reduce([.9 * go(p0, p0 + .5), .5 * go(T["on"][0], s1), .5 * go(pt0, pt1) * (not far_)])

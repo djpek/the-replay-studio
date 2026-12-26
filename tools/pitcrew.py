@@ -403,6 +403,7 @@ class Stop:
     def __init__(self, root, objs, car, stop, J, g, t0, fps, n, colour, hubs, ends, half, skin, coll, rig_at=None):
         self.root, self.objs, self.car, self.J, self.g = root, objs, car, J, g
         self.T0, self.Tgo, self.ups = stop[0], stop[1], stop[2]
+        self.turn = None                                         # (how it's turned before it goes: run)
         self.t0, self.fps, self.n = t0, fps, n
         self.t = np.arange(t0 - .15, t0 + n / fps + .15, 1 / RATE)
         self.fr = 1 + (self.t - t0) * fps
@@ -496,6 +497,8 @@ class Stop:
             self.log["tracks"].append(dict(path=path, held=held, J=self.J))
         elif self.log["off"]:
             i, self.log["i"] = self.log["i"], self.log["i"] + 1
+            if i in self.log.get("room", {}):
+                path, face = space.room_for(path, face, self.log["room"][i])
             path = space.moved(path, self.log["off"][i]) if i < len(self.log["off"]) else path
         p = pf.Performer(self.t, path, face, seed=self.seed, seats=seats, held=held)
         p.hold = pf.ease(self.t, self.pick, self.pick + .7) * (1 - pf.ease(self.t, self.drop, self.drop + .6))
@@ -611,7 +614,7 @@ class Stop:
         """the car's own legs: out while it's up"""
         t = self.t
         up = np.zeros(len(t))
-        for a, b in self.ups if not self.trip else self.ups[:-1] + [(self.ups[-1][0], self.trip["p0"] - .45), (self.trip["q1"] + .15, self.ups[-1][1])]:
+        for a, b in (self.lifts if self.turn else self.ups) if not self.trip else self.ups[:-1] + [(self.ups[-1][0], self.trip["p0"] - .45), (self.trip["q1"] + .15, self.ups[-1][1])]:
             if b - a > .5:
                 self.heard("up", a - .12, a + .45, (0, self.ends[1] - .2, .4))
                 self.heard("down" if not (self.trip and abs(b - self.trip["p0"]) < 1) else "eased", b - .02, b + .6, (0, 0, .3))
@@ -622,11 +625,21 @@ class Stop:
             for y in (self.hubs["F"][1] + .62, self.hubs["R"][1] - .55):
                 parts += [((x * .42, y, .008), (x * .42, y, .26), .021, .021, k), ((x * .42, y, 0), (x * .42, y, .012), .042, .042, m)]
         o = _obj("lmu_air_jacks", _tubes("lmu_air_jacks", parts, 14), self.coll)
-        key_thing(o, self.fr, np.stack([0 * t, 0 * t, .13 * (1 - up)], 1), np.repeat(I3[None], len(t), 0), self.J)
+        c_, a_ = self.turning(t)
+        key_thing(o, self.fr, np.c_[c_, .13 * (1 - up)], pf.rz(a_), self.J)
         shown(o, (1 + (self.T0 - self.t0) * self.fps, 1 + (self.Tgo - .1 - self.t0) * self.fps), self.n)
         if self.trip:
             f = lambda x: 1 + (x - self.t0) * self.fps
             shown(o, (f(self.trip["p0"] - .1), f(self.trip["q1"] + .1)), self.n, inside=False)
+
+    def turning(self, x):
+        """at the times x: where its middle is and how far it's turned, in the box's axes"""
+        x = np.asarray(x, float)
+        if not self.turn:
+            return np.zeros((len(x), 2)), np.zeros(len(x))
+        k = jack.ease(x, self.turn["a"], self.turn["b"])
+        k = k * (.55 + .45 * k)
+        return np.outer(k, self.turn["d"]), self.turn["an"] * k
 
     def lance(self):
         t, g = self.t, self.g
@@ -643,18 +656,20 @@ class Stop:
             far = (g * (self.wall - .45), 2.42)
             wait = (g * 1.55, ye + .45)
         path = [(self.T0 - 30, *wait), (self.T0 - .9, *wait), (self.T0 + .25, *spot)]
+        away = bool(self.turn and aside and aside[-1])           # (it stays up by itself till it goes: he isn't needed again)
         for (a, b), q in zip(self.ups, aside):
             if q:
-                path += [(a + .7, *spot), (a + 2.6, *far), (b - 4.4, *far), (b - 2.2, *spot)]
-        p, rig = self.man(path + [(last + .15, *spot), (last + 1.3, g * 2.5, ye + (.8 if not self.wall else -.2)), (last + 60, g * 2.6, ye + (.8 if not self.wall else -.2))],
+                path += [(a + .7, *spot), (a + 2.6, *far)] + ([(b - 4.4, *far), (b - 2.2, *spot)] if not (away and b == last) else [])
+        p, rig = self.man(path + ([(last + 60, *far)] if away else [(last + .15, *spot), (last + 1.3, g * 2.5, ye + (.8 if not self.wall else -.2)), (last + 60, g * 2.6, ye + (.8 if not self.wall else -.2))] if not self.turn else [(last + .15, *spot), (last + 1.1, g * 1.9, ye + 1.35), (last + 60, g * 1.9, ye + 1.35)]),
                           [(self.T0 - 30, yaw), (last + 60, yaw)])
         plugged = np.zeros(len(t))
         off = np.maximum(1 - pf.ease(t, self.T0 - .8, self.T0 + .1), pf.ease(t, last + .2, last + 1.0))
         for (a, b), q in zip(self.ups, aside):
             w = pf.ease(t, a - .42, a - .08) * (1 - pf.ease(t, b, b + .3))
             if q:
-                w = w * np.maximum(1 - pf.ease(t, a + .35, a + .65), pf.ease(t, b - 1.5, b - 1.1))
-                off = np.maximum(off, pf.ease(t, a + .6, a + 1.2) * (1 - pf.ease(t, b - 2.6, b - 1.9)))
+                again = not (away and b == last)
+                w = w * np.maximum(1 - pf.ease(t, a + .35, a + .65), pf.ease(t, b - 1.5, b - 1.1) * again)
+                off = np.maximum(off, pf.ease(t, a + .6, a + 1.2) * (1 - pf.ease(t, b - 2.6, b - 1.9) * again))
             plugged = np.maximum(plugged, w)
         f, l = self.body_axes(p)
         X = sock + (1 - plugged[:, None]) * (way * .30 + [0, 0, .08])
@@ -680,7 +695,7 @@ class Stop:
         if self.trip:
             b = self.ups[-1][0] - 1.0
         elif self.mend:                                          # it goes in while they work at the front
-            b = min(a + 38, self.tyres_at - 1.7 if self.four else self.Tgo - 1.9)
+            b = min(a + 38, self.tyres_at - 1.7 if self.four else self.Tgo - (1.9 if not self.turn else 4.2))
         else:
             b = self.tyres_at - (5.2 if self.four else 1.9)
             if b - a < 3:
@@ -1417,9 +1432,11 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
             W = crash.wheels(root, objs, n)
             if len(W) < 4:
                 continue
-            own = plan_of(car, stop, pt, W, hall)
+            way_ = jack.turned(P, Q, stop, t0, fps, n) if here and os.environ.get("LMU_TURN", "1") != "0" else (0.0, 0.0)
+            turns = abs(way_[0]) > math.radians(4) and way_[1] < 3.0               # (the game turns it towards the lane on its jacks before it lets it go)
+            own = plan_of(car, stop, pt, W, hall, turns)
             if here:
-                f_ = jack.settle(root, objs, W, P, Q, stop, own.lifts, t0, fps, n, animate, cam)
+                f_ = jack.settle(root, objs, W, P, Q, stop, own.lifts, t0, fps, n, animate, cam, turns)
                 if f_ is not None:
                     p, y = P[f_] * 1.0, crash.qrot(Q[f_], np.array([0, 1.0, 0]))
             gz = ground(p[0], p[1], p[2])
@@ -1447,6 +1464,13 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
                     st.spots.append((v[0], v[1], w + math.atan2(I[1, 0], I[0, 0]), sits))
                 st.gate = tuple((I @ np.array([0, q, 0, 1.0]))[:2] for q in (-.5, .5))
             st.W = W
+            if turns:
+                M_ = np.eye(4)
+                f1_ = int(np.clip(round((stop[1] - t0) * fps), 0, n - 1))
+                M_[:3, :3], M_[:3, 3] = np.stack([crash.qrot(Q[f1_], v) for v in np.eye(3)], 1), P[f1_]
+                M_ = np.linalg.inv(J) @ M_
+                st.turn = dict(a=stop[1] - jack.TURN[0], b=stop[1] - jack.TURN[1], an=math.atan2(M_[1, 0], M_[0, 0]), d=M_[:2, 3].copy(), size=(half, *ends))
+                print(f"pit box: car {st.key} is turned by {math.degrees(st.turn['an']):.0f} deg and moved {np.linalg.norm(st.turn['d']):.2f} m on its jacks before it goes", flush=True)
             if not hall:                                         # a wall instead of a garage: how much room that leaves
                 w_ = beside(track_objs, J, g, *ends)
                 if w_ is not None and w_[0] > 2.0:
@@ -1531,6 +1555,9 @@ def run(cars, shot, paths, ground, animate, cam, lane=None, rig_at=None, track_o
             kept = {o.name for c_ in st.cuts.values() for o in c_["keep"]}
             for o in [o for o in bpy.data.objects if o not in old_ and o.name not in kept]:
                 bpy.data.objects.remove(o)
+            st.log["room"] = space.swing(st.log["tracks"], st, half) if st.turn and not trip else {}
+            for i_, r_ in st.log["room"].items():
+                st.log["tracks"][i_]["path"] = space.room_for(st.log["tracks"][i_]["path"], [], r_)[0]
             st.log["off"] = space.part(st.log["tracks"], max(stop[0] - 14, st.t[0]), min(stop[1] + 8, st.t[-1]),
                                        (J, half, ends[0], ends[1], stop[0], stop[1]) if not trip else None) if os.environ.get("LMU_SPACE", "1") != "0" else None
             st.seed, st.k = was
@@ -1595,7 +1622,7 @@ def beside(objs, J, g, y0, y1):
     return x, float(np.median(H)) if H else .9
 
 
-def plan_of(car, stop, pt, W, hall):
+def plan_of(car, stop, pt, W, hall, turns=False):
     """what's done at a stop, and when the car is up on its jacks for it. The replay has it up (for new tyres 6 s and longer, for a
     repair much longer) at the end of its stop; a crew has it up as long as they work at it.
     LMU_FORCE_REPAIR=4:nose+wing: car 4 gets a new nose and wing, whatever the replay says (to look at them)."""
@@ -1613,6 +1640,8 @@ def plan_of(car, stop, pt, W, hall):
     sides_ = [k for k in ("left", "right") if k in mend]
     mend = bodywork.kinds_for(mend, proto) if mend else []
     done = min(up[1], Tgo - .35)
+    if turns:                                                    # (hands off before it's turned, and it's let down after that)
+        done = min(done, Tgo - jack.TURN[0] - .25)
     tyres_at = done - 10.4 if mend and four else up[0] if four else Tgo - .6
     trip = bool(mend and four and hall and hall.get("spots") and "tail" in mend and long_ > push.LIFT and os.environ.get("LMU_PUSH", "1") != "0")
     if not mend:
@@ -1627,7 +1656,15 @@ def plan_of(car, stop, pt, W, hall):
             lifts = [(T0 + .55, min(ready, Tgo - 1.0))]
     else:
         lifts = [(T0 + .55, done if four else Tgo - .8)]
-    return types.SimpleNamespace(sides=sides_, mend=mend, proto=proto, four=four, trip=trip, tyres_at=tyres_at, lifts=lifts, ups=lifts or [(Tgo - .6, Tgo - .6)])
+    ups = lifts or [(Tgo - .6, Tgo - .6)]
+    if turns:
+        down = Tgo - jack.TURN[1] + .18
+        if lifts and lifts[-1][1] > Tgo - jack.TURN[0] - 1.5:
+            ups = lifts[:-1] + [(lifts[-1][0], min(lifts[-1][1], Tgo - jack.TURN[0] - .25))]          # (for the crew it's over then)
+            lifts = lifts[:-1] + [(lifts[-1][0], down)]
+        else:                                                    # (only up for that)
+            lifts = lifts + [(Tgo - jack.TURN[0] - .30, down)]
+    return types.SimpleNamespace(sides=sides_, mend=mend, proto=proto, four=four, trip=trip, tyres_at=tyres_at, lifts=lifts, ups=ups)
 
 
 def team(objs, car):
