@@ -6031,6 +6031,38 @@ def denoise_available():
         bpy.data.scenes.remove(test)
 
 
+def denoise_seconds(w, h, gpu):
+    """How long the noise filter takes for one picture of this size, on the card or on the processor: an empty scene
+    rendered with it and without it. For the studio's time estimate (render_eta.py keeps it)."""
+    test = bpy.data.scenes.new("oidn_clock")
+    try:
+        test.render.engine = "CYCLES"
+        c = test.cycles
+        c.samples, c.use_denoising, c.denoiser = 1, True, "OPENIMAGEDENOISE"
+        c.device = "CPU"
+        for k, v in (("denoising_use_gpu", gpu), ("denoising_input_passes", "RGB_ALBEDO_NORMAL"),
+                     ("denoising_prefilter", "ACCURATE"), ("denoising_quality", "HIGH")):
+            if hasattr(c, k):
+                setattr(c, k, v)
+        test.render.resolution_x, test.render.resolution_y = int(w), int(h)
+        test.render.threads_mode, test.render.threads = bpy.context.scene.render.threads_mode, bpy.context.scene.render.threads
+        cam = bpy.data.objects.new("clock_cam", bpy.data.cameras.new("clock_cam"))
+        test.collection.objects.link(cam)
+        test.camera = cam
+        took = []
+        for on in (True, True, False):                      # (the first one loads it)
+            c.use_denoising = on
+            t = time.time()
+            bpy.ops.render.render(scene=test.name)
+            took.append(time.time() - t)
+        return max(0.02, took[1] - took[2])
+    except Exception as e:  # noqa: BLE001
+        print(f"denoiser not timed: {e}", flush=True)
+        return None
+    finally:
+        bpy.data.scenes.remove(test)
+
+
 def car_min_cam_dist(car, shot):
     """Closest the camera gets to this car over the shot (metres)."""
     try:
@@ -9023,7 +9055,9 @@ def build(shot):
                          ("denoising_prefilter", "ACCURATE"), ("denoising_quality", "HIGH")):
                 if hasattr(cyc, k):
                     setattr(cyc, k, v)
-            say("STAGE", "denoiser on (OpenImageDenoise, GPU)")
+            if hasattr(cyc, "denoising_use_gpu"):
+                cyc.denoising_use_gpu = not denoise_on_cpu(shot)        # (fit_to_vram may still move it off a full card)
+            say("STAGE", f"denoiser on ({'processor' if denoise_on_cpu(shot) else 'graphics card'})")
         elif want:
             # distro Blender builds often lack OpenImageDenoise: render without
             # it, with more samples to keep the noise down
@@ -9117,7 +9151,9 @@ def build(shot):
         if hasattr(prefs, "use_hiprt"):
             prefs.use_hiprt = os.environ.get("LMU_HIPRT", "1") == "1"
         device = "CPU"
-        kinds = () if shot.get("cycles_cpu") or os.environ.get("LMU_CYCLES_CPU") else ("HIP", "OPTIX", "CUDA", "ONEAPI", "METAL")
+        # rendering and the noise filter each have their own switch in the studio: the card is set up when either wants it
+        on_cpu = render_on_cpu(shot)
+        kinds = () if on_cpu and (denoise_on_cpu(shot) or not cyc.use_denoising) else ("HIP", "OPTIX", "CUDA", "ONEAPI", "METAL")
         for kind in kinds:
             try:
                 prefs.compute_device_type = kind
@@ -9126,15 +9162,31 @@ def build(shot):
                 if gpus:
                     for dv in prefs.devices:
                         dv.use = dv.type == kind
-                    cyc.device = "GPU"
-                    device = kind
+                    cyc.device = "CPU" if on_cpu else "GPU"
+                    device = "CPU" if on_cpu else kind
                     break
             except TypeError:
                 continue
         print(f"cycles device: {device}", flush=True)
-        if device == "CPU" and not (shot.get("cycles_cpu") or os.environ.get("LMU_CYCLES_CPU")):
-            raise RuntimeError("no GPU found for Cycles (refusing to render on the CPU; "
-                               "set LMU_CYCLES_CPU=1 to allow it)")
+        if on_cpu:
+            cyc.device = "CPU"
+        elif device == "CPU":
+            raise RuntimeError("no graphics card found for Cycles (to render on the processor, "
+                               "choose Processor in the Export window)")
+        if cyc.use_denoising and shot.get("still_frame") is None:
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import render_eta
+                dev_ = "cpu" if denoise_on_cpu(shot) else "gpu"
+                if render_eta.want_denoise_time(dev_):
+                    say("STAGE", "timing the denoiser")
+                    k_ = r.resolution_percentage / 100
+                    s_ = denoise_seconds(r.resolution_x * k_, r.resolution_y * k_, dev_ == "gpu")
+                    if s_:
+                        DENOISE_TIME[dev_] = s_ / (r.resolution_x * r.resolution_y * k_ * k_ / 2073600)
+                        print(f"the denoiser takes {s_:.2f} s a frame on the {'graphics card' if dev_ == 'gpu' else 'processor'}", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"denoiser not timed: {e}", flush=True)
         say("STAGE", f"Cycles on {device}")
         r.use_motion_blur = shot["motion_blur"]
         r.motion_blur_shutter = shutter_frames(shot)
@@ -9573,6 +9625,17 @@ def estimate_vram(limit):
     return tex, geo, len(imgs), tris
 
 
+DENOISE_TIME = {}       # "gpu" / "cpu" -> seconds for a 1920x1080 picture, timed before this render
+
+
+def render_on_cpu(shot):
+    return bool(shot.get("cycles_cpu") or os.environ.get("LMU_CYCLES_CPU"))
+
+
+def denoise_on_cpu(shot):
+    return bool(shot.get("denoise_cpu")) or os.environ.get("LMU_GPU_DENOISE") == "0"
+
+
 def fit_to_vram(scene, shot):
     """Pick a texture cap so the scene fits the card; refuse if it can't."""
     cyc = scene.cycles
@@ -9584,7 +9647,8 @@ def fit_to_vram(scene, shot):
     # the noise filter takes the whole picture at once: ~250 bytes a pixel, 3.5 GB for a 5120x2880 photo (which
     # crashed the card with every tile already rendered)
     px_ = scene.render.resolution_x * scene.render.resolution_y * (scene.render.resolution_percentage / 100) ** 2
-    filt = max(0.5 * 2**30, 250.0 * px_)
+    # (measured on the RX 6600: 0.8 GB for 1080x1920)
+    filt = max(0.9 * 2**30, 250.0 * px_)
     on_cpu = bool(shot.get("still_frame")) and filt > 1.0 * 2**30
     cam_pts = [cv(c[0:3]) for c in shot["camera"]]
     removed = cull_far_objects(cam_pts)
@@ -9608,8 +9672,10 @@ def fit_to_vram(scene, shot):
             scene.render.use_texture_cache = False
         cyc.texture_limit_render = "OFF"
         if hasattr(cyc, "denoising_use_gpu"):
-            cyc.denoising_use_gpu = os.environ.get("LMU_GPU_DENOISE", "1") != "0" and not on_cpu and after * 1e6 + geo < budget - filt
-            print(f"denoising on the {'graphics card' if cyc.denoising_use_gpu else 'CPU (it does not fit the card)'}", flush=True)
+            fits = not on_cpu and after * 1e6 + geo < budget - filt
+            cyc.denoising_use_gpu = fits and not denoise_on_cpu(shot)
+            if cyc.use_denoising:
+                print(f"denoising on the {'graphics card' if cyc.denoising_use_gpu else 'processor' if denoise_on_cpu(shot) else 'processor (it does not fit the card)'}", flush=True)
         say("STAGE", f"fits the GPU ({(after * 1e6 + geo) / 2**30:.1f} GB)")
         return True
     say("STAGE", "fitting textures to the GPU")
@@ -10458,6 +10524,14 @@ def main():
     if os.environ.get("LMU_NO_FIT"):
         # CPU previews: no GPU to fit, and the resized copies cost RAM
         say("STAGE", "texture fitting skipped (LMU_NO_FIT)")
+    elif scene0.render.engine == "CYCLES" and render_on_cpu(shot):
+        # the scene stays in the computer's memory; only the noise filter may be on the card
+        info = vram_total_free()
+        r0 = scene0.render
+        need = max(0.9 * 2**30, 250.0 * r0.resolution_x * r0.resolution_y * (r0.resolution_percentage / 100) ** 2)
+        if hasattr(scene0.cycles, "denoising_use_gpu"):
+            scene0.cycles.denoising_use_gpu = not denoise_on_cpu(shot) and (info is None or info[1] > need + 0.5 * 2**30)
+        stream_liveries(scene0)
     elif scene0.render.engine == "CYCLES":
         if not fit_to_vram(scene0, shot):
             stream_liveries(scene0)
@@ -10503,6 +10577,12 @@ def main():
             have = [int(m[1]) for x in (os.listdir(os.path.join(out, "frames")) if os.path.isdir(os.path.join(out, "frames")) else ())
                     if (m := re.match(r"f_(\d+)\.png$", x))]
             eta = render_eta.Eta(shot, have)
+            c0, r0 = scene.cycles, scene.render
+            mp = r0.resolution_x * r0.resolution_y * (r0.resolution_percentage / 100) ** 2 / 2073600
+            cycles0 = r0.engine == "CYCLES"
+            filt0 = "off" if not (cycles0 and c0.use_denoising) else "gpu" if getattr(c0, "denoising_use_gpu", False) else "cpu"
+            eta.setup(build=t0 - T_START, mp=mp, samples=c0.samples if cycles0 else scene.eevee.taa_render_samples,
+                      render="cpu" if cycles0 and c0.device == "CPU" else "gpu", denoise=filt0, den_s=DENOISE_TIME.get(filt0))
         except Exception as e:  # noqa: BLE001
             print(f"no time estimate: {e}", flush=True)
 
@@ -10801,10 +10881,9 @@ def main():
     if ok:
         jellyfin_sync(out)
         say("VIDEO", video)
-        if eta is not None and all_frames and not os.environ.get("LMU_CYCLES_CPU"):
+        if eta is not None and all_frames:
             try:
-                eta.note(t0 - T_START, time.time() - t_frames,
-                         scene.render.resolution_x * scene.render.resolution_y * (scene.render.resolution_percentage / 100) ** 2 / 2073600 * scene.cycles.samples)
+                eta.note(time.time() - t_frames)
             except Exception as e:  # noqa: BLE001
                 print(f"render time not noted: {e}", flush=True)
     else:

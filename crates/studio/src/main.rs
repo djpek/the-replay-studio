@@ -3502,8 +3502,11 @@ fn path_panel(
                 ui.end_row();
             }
             if settings.engine == export::Engine::Cycles {
-                ui.label("Denoiser").on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
-                ui.add_enabled(settings.speed != 2, egui::Checkbox::new(&mut settings.denoise, "OpenImageDenoise (GPU)")).on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
+                ui.label("Render on").on_hover_text(RENDER_ON_TIP);
+                render_on_ui(ui, &mut settings.render_cpu);
+                ui.end_row();
+                ui.label("Denoise on").on_hover_text(DENOISE_ON_TIP);
+                denoise_on_ui(ui, &mut settings.denoise, &mut settings.denoise_cpu, settings.speed == 2);
                 ui.end_row();
                 let tip = "Rendering at a smaller size and making it full size afterwards is quicker: each pixel costs the same. \
                            Needs the denoiser. Photos are always rendered in full.";
@@ -3603,9 +3606,7 @@ fn path_panel(
         });
         if let Some((t0, t1)) = cam_path.span() {
             let frames = ((t1 - t0) * (settings.fps * settings.slow.max(1)) as f32).ceil() as u32 + 1;
-            ui.label(egui::RichText::new(estimate::line(settings, frames)).small().weak()).on_hover_text(
-                "From how long your last renders took, these settings, and where cars throw up dust or tyre smoke near this camera",
-            );
+            ui.label(egui::RichText::new(estimate::line(settings, frames)).small().weak()).on_hover_text(estimate::learned(settings));
         }
 
         let state = job.0.lock().unwrap().clone();
@@ -3777,10 +3778,17 @@ fn photo_settings_ui(ui: &mut egui::Ui, p: &mut export::PhotoSettings) {
         }
         ui.end_row();
         if p.engine == export::Engine::Cycles {
-            ui.label("Denoiser").on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
-            ui.checkbox(&mut p.denoise, "OpenImageDenoise (GPU)").on_hover_text("Clean up render noise on the GPU, so far fewer samples look smooth");
+            ui.label("Render on").on_hover_text(RENDER_ON_TIP);
+            render_on_ui(ui, &mut p.render_cpu);
+            if ui.small_button("↺").on_hover_text("Reset to the default").clicked() {
+                p.render_cpu = d.render_cpu;
+            }
+            ui.end_row();
+            ui.label("Denoise on").on_hover_text(DENOISE_ON_TIP);
+            denoise_on_ui(ui, &mut p.denoise, &mut p.denoise_cpu, false);
             if ui.small_button("↺").on_hover_text("Reset to the default").clicked() {
                 p.denoise = d.denoise;
+                p.denoise_cpu = d.denoise_cpu;
             }
             ui.end_row();
         }
@@ -4178,6 +4186,38 @@ fn track_no_shadow(
             if meshes.contains(e) {
                 commands.entity(e).insert(bevy::pbr::NotShadowCaster);
             }
+        }
+    }
+}
+
+const RENDER_ON_TIP: &str = "What renders the picture. The graphics card is many times faster; the processor leaves the card free \
+    (for a game, or another render) and has far more memory for a very big scene";
+const DENOISE_ON_TIP: &str = "What cleans up the render noise, so far fewer samples look smooth. The graphics card does it in about a second a \
+    frame and needs about 1 GB of its memory; the processor takes several. If it doesn't fit on the card, the processor does it";
+
+/// Graphics card or processor, for Cycles.
+fn render_on_ui(ui: &mut egui::Ui, cpu: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(cpu, false, "Graphics card").on_hover_text(RENDER_ON_TIP);
+        ui.selectable_value(cpu, true, "Processor").on_hover_text(RENDER_ON_TIP);
+    });
+}
+
+/// Off, graphics card or processor. `always`: this speed can't do without it.
+fn denoise_on_ui(ui: &mut egui::Ui, on: &mut bool, cpu: &mut bool, always: bool) {
+    let now = if !*on && !always { 0 } else if *cpu { 2 } else { 1 };
+    let mut pick = now;
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!always, |ui| {
+            ui.selectable_value(&mut pick, 0, "Off").on_hover_text("No clean-up: the grain stays, unless there are very many samples");
+        });
+        ui.selectable_value(&mut pick, 1, "Graphics card").on_hover_text(DENOISE_ON_TIP);
+        ui.selectable_value(&mut pick, 2, "Processor").on_hover_text(DENOISE_ON_TIP);
+    });
+    if pick != now {
+        *on = pick != 0;
+        if pick != 0 {
+            *cpu = pick == 2;
         }
     }
 }

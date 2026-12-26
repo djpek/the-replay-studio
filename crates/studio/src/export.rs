@@ -36,8 +36,11 @@ pub struct ExportSettings {
     pub samples: u32,
     pub eevee_samples: u32,
     pub cycles_samples: u32,
-    /// Cycles: OpenImageDenoise on the GPU
+    /// Cycles: OpenImageDenoise
     pub denoise: bool,
+    /// Cycles: the noise filter, and the rendering itself, on the processor instead of the graphics card
+    pub denoise_cpu: bool,
+    pub render_cpu: bool,
     pub motion_blur: bool,
     /// video motion blur: how long the shutter is open, as a share of a frame
     /// (0.5 = the film-standard 180° shutter, 1 = 360°, 0 = off)
@@ -220,6 +223,8 @@ pub struct PhotoSettings {
     pub eevee_samples: u32,
     pub cycles_samples: u32,
     pub denoise: bool,
+    pub denoise_cpu: bool,
+    pub render_cpu: bool,
     /// shutter speed in seconds, 0 = off (frozen, no motion blur)
     pub shutter: f32,
     pub aperture_fstop: f32,
@@ -238,6 +243,8 @@ impl Default for PhotoSettings {
             eevee_samples: 15,
             cycles_samples: 50,
             denoise: false,
+            denoise_cpu: false,
+            render_cpu: false,
             shutter: 0.0,
             aperture_fstop: 2.8,
             autofocus: true,
@@ -259,6 +266,8 @@ impl ExportSettings {
         s.eevee_samples = p.eevee_samples;
         s.cycles_samples = p.cycles_samples;
         s.denoise = p.denoise;
+        s.denoise_cpu = p.denoise_cpu;
+        s.render_cpu = p.render_cpu;
         s.aperture_fstop = p.aperture_fstop;
         s.autofocus = p.autofocus;
         s.focus_distance = p.focus_distance;
@@ -366,6 +375,8 @@ impl Default for ExportSettings {
             eevee_samples: env_num("LMU_EEVEE_SAMPLES").unwrap_or(15),
             cycles_samples: env_num("LMU_CYCLES_SAMPLES").unwrap_or(50),
             denoise: std::env::var("LMU_DENOISE").is_ok_and(|v| v == "1"),
+            denoise_cpu: std::env::var("LMU_GPU_DENOISE").is_ok_and(|v| v == "0"),
+            render_cpu: std::env::var("LMU_CYCLES_CPU").is_ok_and(|v| !v.is_empty()),
             motion_blur: std::env::var("LMU_MOTION_BLUR").map_or(true, |v| v != "0"),
             motion_blur_amount: std::env::var("LMU_MOTION_BLUR_AMOUNT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5),
             shutter: 0.0,
@@ -574,6 +585,11 @@ struct Shot<'a> {
     engine: Engine,
     samples: u32,
     denoise: bool,
+    denoise_cpu: bool,
+    cycles_cpu: bool,
+    /// what the studio said it would take, seconds
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_s: Option<f32>,
     motion_blur: bool,
     /// video shutter as a share of a frame (motion blur amount)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1019,6 +1035,9 @@ pub fn export_and_render(
             Engine::Cycles => settings.cycles_samples,
         },
         denoise: settings.denoise,
+        denoise_cpu: settings.denoise_cpu,
+        cycles_cpu: settings.render_cpu,
+        expected_s: (!photo).then_some(expected.round()),
         motion_blur: settings.motion_blur && (photo || settings.motion_blur_amount > 0.005),
         shutter_frac: (!photo).then_some(settings.motion_blur_amount),
         shutter_s: shutter,
@@ -1135,6 +1154,18 @@ pub fn export_and_render(
     Ok(out_dir)
 }
 
+/// AMD's smaller RX 6000 cards (6600, 6700 …) run the 6800's programs, but the noise filter only knows the 6800: told
+/// the card is one, it runs there too instead of on the processor (0.15 s against 1 s for a small picture).
+fn card_alias() -> Option<(&'static str, &'static str)> {
+    let nodes = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes").ok()?;
+    nodes
+        .flatten()
+        .filter_map(|n| std::fs::read_to_string(n.path().join("properties")).ok())
+        .filter_map(|t| t.lines().find_map(|l| l.strip_prefix("gfx_target_version ")?.trim().parse::<u32>().ok()))
+        .any(|v| (100_301..=100_399).contains(&v))
+        .then_some(("HSA_OVERRIDE_GFX_VERSION", "10.3.0"))
+}
+
 fn launch_blender(
     repo: &Path,
     shot: &Path,
@@ -1191,6 +1222,7 @@ fn launch_blender(
     let mut envs = crate::settings::AppSettings::load().render_env();
     envs.extend(crate::sound::SoundSettings::load().render_env());
     envs.extend(crate::life::LifeSettings::load().render_env());
+    envs.extend(card_alias().map(|(k, v)| (k, v.to_string())));
     for (k, v) in envs {
         if std::env::var(k).is_err() {
             cmd.env(k, v);

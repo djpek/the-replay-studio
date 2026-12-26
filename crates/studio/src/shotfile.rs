@@ -133,6 +133,8 @@ pub fn apply_shot(
             }
         }
         p.denoise = b("denoise").unwrap_or(p.denoise);
+        p.denoise_cpu = b("denoise_cpu").unwrap_or(p.denoise_cpu);
+        p.render_cpu = b("cycles_cpu").unwrap_or(p.render_cpu);
         p.shutter = if b("motion_blur") == Some(true) { f("shutter_s").unwrap_or(0.0) } else { 0.0 };
         p.aperture_fstop = f("aperture_fstop").unwrap_or(p.aperture_fstop);
         p.autofocus = b("autofocus").unwrap_or(p.autofocus);
@@ -155,6 +157,8 @@ pub fn apply_shot(
             }
         }
         settings.denoise = b("denoise").unwrap_or(settings.denoise);
+        settings.denoise_cpu = b("denoise_cpu").unwrap_or(settings.denoise_cpu);
+        settings.render_cpu = b("cycles_cpu").unwrap_or(settings.render_cpu);
         settings.speed = match j["speed"].as_str() {
             Some("full") => 0,
             Some("fast") => 2,
