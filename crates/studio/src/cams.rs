@@ -99,10 +99,7 @@ impl PlayerCam {
 }
 
 fn dirs_lmu() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::PathBuf::from(std::env::var("LMU_DIR").unwrap_or(format!(
-        "{home}/.steam/debian-installation/steamapps/common/Le Mans Ultimate"
-    )))
+    crate::places::game_dir()
 }
 
 /// An onboard camera in our car frame (nose +Z, left +X, up +Y).

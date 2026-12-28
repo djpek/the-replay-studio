@@ -11,6 +11,8 @@ import subprocess
 import sys
 from collections import Counter
 
+import places
+
 here = os.path.dirname(os.path.abspath(__file__))
 repo = os.path.dirname(here)
 pats = []
@@ -21,8 +23,7 @@ for line in open(os.path.join(repo, "models", "cars.txt")):
     pat, rest = line.split("=", 1)
     pats.append((pat.strip().upper(), rest.split("|")[0].strip()))
 
-files = sys.argv[1:] or glob.glob(os.path.expanduser(
-    "~/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/Replays/*.Vcr"))
+files = sys.argv[1:] or glob.glob(os.path.join(places.game(), "UserData/Replays/*.Vcr"))
 hit, miss = Counter(), Counter()
 for f in files:
     out = subprocess.run([os.path.join(repo, "target/release/vcrdump"), f], capture_output=True, text=True).stdout

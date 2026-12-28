@@ -5,9 +5,11 @@ import os, re, sys
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import places  # noqa: E402
 DIR = os.path.join(HERE, "..", "models", "lmu", "tyres")
-SRC = os.path.expanduser(os.environ.get("LMU_CORE_CMAPS", "~/lmu-analysis/analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/"
-                                        "all_core_remaining/Vehicles/Cmaps"))
+SRC = os.path.expanduser(os.environ.get("LMU_CORE_CMAPS") or os.path.join(
+    places.assets(), "analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/all_core_remaining/Vehicles/Cmaps"))
 NAME = re.compile(r"^(LM10[01])_TIRE", re.I)
 
 

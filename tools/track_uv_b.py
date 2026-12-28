@@ -3,7 +3,8 @@
 python3 tools/track_uv_b.py LongBeach_2026 <folder with .gmt files> CWALL_BARRIER CWALL_BARRIERB"""
 import glob, os, sys
 import numpy as np
-sys.path.insert(0, os.path.expanduser("~/lmu-analysis/batch_pipeline"))
+import places
+sys.path.insert(0, os.path.join(places.assets(), "batch_pipeline"))
 import gmt_meta as G
 
 track, src, want = sys.argv[1], sys.argv[2], {w.upper() for w in sys.argv[3:]}

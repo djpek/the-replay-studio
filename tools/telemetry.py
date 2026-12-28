@@ -15,8 +15,9 @@ Output (10 Hz): {"file", "driver", "car", "t": [...], "<channel>": [...], ...,
 """
 import glob, json, os, re, sys
 import duckdb
+import places
 
-LMU = os.path.expanduser("~/.steam/debian-installation/steamapps/common/Le Mans Ultimate")
+LMU = places.game()
 TEL = os.path.join(LMU, "UserData", "Telemetry")
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 HZ = 10.0

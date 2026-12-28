@@ -26,12 +26,14 @@ import sys
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import places  # noqa: E402
 REPO = os.path.dirname(HERE)
 OUT = os.path.join(REPO, "models", "lmu")
-LMU = os.path.expanduser(os.environ.get("LMU_ASSETS", "~/lmu-analysis"))
+LMU = places.assets()
 VEH = os.path.join(LMU, "batch_output", "Vehicles")
 TRK = os.path.join(LMU, "mas_extractor", "test_results", "car_mas", "run_008", "full_tracks")
-REPLAYS = os.path.expanduser("~/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/Replays")
+REPLAYS = os.path.join(places.game(), "UserData/Replays")
 VCRDUMP = os.path.join(REPO, "target", "release", "vcrdump")
 LITE_VERSION = 4  # bump to rebuild all live-view copies
 TEX_MAX = 1024  # livery textures for the live view (on the card as BC7, tools/fast_live.py: what 512 px took before)

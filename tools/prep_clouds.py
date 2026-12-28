@@ -12,8 +12,10 @@ import sys
 
 from PIL import Image
 
-SRC = os.path.expanduser(
-    "~/lmu-analysis/analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/offline_Sky_nolimit")
+import places
+
+SRC = os.path.join(
+    places.assets(), "analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/offline_Sky_nolimit")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "clouds")
 SIZE = int(sys.argv[1]) if len(sys.argv) > 1 else 1024
 

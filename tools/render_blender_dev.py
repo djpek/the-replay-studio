@@ -613,6 +613,14 @@ def fix_albr_alpha(objs):
           f"{globals().get('_ALBR_ROUGH', [0])[0]} given their roughness", flush=True)
 
 
+def _places():
+    """tools/places.py: where the extracted game files are on this PC."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import places
+    sys.path.pop(0)
+    return places
+
+
 _TEX_INDEX = [None]
 
 
@@ -622,7 +630,7 @@ def _texture_index():
     if _TEX_INDEX[0] is None:
         p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "texture_index.json")
         try:
-            _TEX_INDEX[0] = json.load(open(p))
+            _TEX_INDEX[0] = _places().load(p)
         except Exception:  # noqa: BLE001
             _TEX_INDEX[0] = {}
     return _TEX_INDEX[0]
@@ -5340,7 +5348,7 @@ _livery_cache = {}
 def _load_livery(path):
     if path not in _livery_cache:
         try:
-            _livery_cache[path] = json.load(open(path))
+            _livery_cache[path] = _places().load(path)
         except Exception as e:  # noqa: BLE001
             print(f"livery {path}: {e}", flush=True)
             _livery_cache[path] = None
@@ -6005,7 +6013,7 @@ def alcantara(objs, out_dir):
     """The dash top of the McLaren, Corvette, Vantage, BMW: the game puts one smooth, scratched picture over the whole of it,
     a metre wide, which from the driver's eye is a blurred grey sheet. The same studio's Ferrari 296 has a real close-up of
     the cloth: that, at its true size (a 25 cm piece, repeated), with the old picture's wear left faintly on top."""
-    base = os.path.expanduser(os.path.join(os.environ.get("LMU_ASSETS", "~/lmu-analysis"), "batch_output", "Vehicles"))
+    base = os.path.join(_places().assets(), "batch_output", "Vehicles")
     pic = next(iter(sorted(glob.glob(os.path.join(base, "Ferrari_296GT3_2023", "Textures", "*__car", "files", "F296LMGT3_Alc_Alb__color.png")))), None)
     if pic is None:
         return 0

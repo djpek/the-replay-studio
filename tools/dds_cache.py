@@ -8,6 +8,7 @@ in models/lmu/texture_index.json (skips ones already converted).
 python3 tools/dds_cache.py [name filter ...]
 """
 import json, os, sys
+import places
 import numpy as np
 import imagecodecs
 from PIL import Image
@@ -22,7 +23,7 @@ def cache_path(dds):
 
 
 def main():
-    idx = json.load(open(os.path.join(LMU, "texture_index.json")))
+    idx = places.load(os.path.join(LMU, "texture_index.json"))
     filt = [a.lower() for a in sys.argv[1:]]
     os.makedirs(OUT, exist_ok=True)
     todo = []

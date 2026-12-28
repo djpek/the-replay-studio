@@ -16,9 +16,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
+import places
 
 ROOT = Path(__file__).resolve().parent.parent
-LMU = Path.home() / ".steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData"
+LMU = Path(places.game()) / "UserData"
 
 
 def read_result(path):

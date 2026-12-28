@@ -3,8 +3,9 @@
 (colour, intensity, position in car space, range). Collect the active ones per
 base model -> models/lmu/cockpit_lights.json  {"<car>__<gen>": [light, ...]}."""
 import glob, json, os
+import places
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-VEH = os.path.expanduser("~/lmu-analysis/batch_output/Vehicles")
+VEH = os.path.join(places.assets(), "batch_output/Vehicles")
 out = {}
 for f in sorted(glob.glob(os.path.join(VEH, "*", "Base", "*", "base_plan.json"))):
     car = f.split(os.sep)[-4]; gen = f.split(os.sep)[-2]
