@@ -103,7 +103,7 @@ pub fn settings_ui(
     // in the same row as the Replays / Liveries / weather / Lights buttons (a
     // separate top panel ran into them)
     egui::Area::new(egui::Id::new("settings_sound_btns"))
-        .anchor(egui::Align2::LEFT_TOP, [545.0, 8.0])
+        .anchor(egui::Align2::LEFT_TOP, [640.0, 8.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new("⚙ Settings").selected(s.open)).on_hover_text("Memory caps, trees and terrain").clicked() {

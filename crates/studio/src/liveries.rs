@@ -308,7 +308,7 @@ pub fn liveries_ui(
     }
     let Some(l) = loaded else { return };
     egui::Area::new(egui::Id::new("liveries_btn"))
-        .anchor(egui::Align2::LEFT_TOP, [140.0, 8.0])
+        .anchor(egui::Align2::LEFT_TOP, [235.0, 8.0])
         .show(ctx, |ui| {
             let busy = liv.job.is_some();
             if ui

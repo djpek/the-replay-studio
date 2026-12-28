@@ -9,7 +9,7 @@ have to be copied over. Needs the small kit from the PC that has them already (t
   --work DIR    where to work (default: lmu-analysis with --keep, else a folder that's emptied after each car or track)
 
 One car or track at a time, at low priority, and it waits while the game is running. The game's files are only read."""
-import argparse, glob, json, os, re, shutil, subprocess, sys, time
+import argparse, glob, json, os, re, shutil, signal, struct, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -83,6 +83,63 @@ def installed(kind):
     return out
 
 
+def damaged(kind, name, idx):
+    """What's wrong with a car's or track's files, or None: gone, cut short, or not readable. Only looks, quickly."""
+    if kind == "Locations":
+        glbs = [os.path.join(LMU, "tracks", name + ".lite.glb")]
+    else:
+        mine = {k: v for k, v in idx["vehicles"].items() if v["car"] == name}
+        # (an old car the game no longer races; its live copy was never made)
+        glbs = [os.path.join(LMU, "bases", b + ".lite.glb") for b in {v["base"] for v in mine.values()} if b != "Aston_Martin_Vantage_AMR_2023__AMV_GTE_lm"]
+        for k in mine:
+            d = os.path.join(LMU, "liveries", k)
+            f = os.path.join(d, "livery.json")
+            if not os.path.exists(f):
+                continue                            # copied sets only have the liveries that were needed
+            try:
+                files = [t for m in json.load(open(f))["materials"].values() for t in m.values()]
+            except (OSError, ValueError, KeyError, AttributeError):
+                return f"livery {k} can't be read"
+            if any(not os.path.exists(os.path.join(d, t)) or not os.path.getsize(os.path.join(d, t)) for t in files):
+                return f"livery {k} has pictures missing"
+    for g in glbs:
+        try:
+            with open(g, "rb") as f:
+                magic, _, size, n, _ = struct.unpack("<5I", f.read(20))
+                if magic != 0x46546C67 or size != os.path.getsize(g):
+                    return os.path.basename(g) + " is cut short"
+                json.loads(f.read(n))
+        except FileNotFoundError:
+            return os.path.basename(g) + " is gone"
+        except (OSError, ValueError, struct.error):
+            return os.path.basename(g) + " can't be read"
+    return None
+
+
+def newest(kind, name):
+    return max((os.path.getmtime(m) for m in glob.glob(os.path.join(places.game(), "Installed", kind, name, "*", "*.mas"))), default=0)
+
+
+def overview(todo, state, idx):
+    """[{kind, name, status, why}] with status new, updated, damaged or ok."""
+    cars, tracks = {v["car"] for v in idx["vehicles"].values()}, {t["location"] for t in idx["tracks"].values()}
+    out = []
+    for kind, name, sig in todo:
+        st, why = "ok", ""
+        if name not in (cars if kind == "Vehicles" else tracks):
+            st = "new"
+        elif bad := damaged(kind, name, idx):
+            st, why = "damaged", bad
+        elif name in state:
+            st = "ok" if state[name]["game"] == sig else "updated"
+        else:                                       # copied from another PC: no note of which version of the game it's from
+            g = os.path.join(LMU, "tracks", name + ".lite.glb") if kind == "Locations" else next(
+                (os.path.join(LMU, "bases", v["base"] + ".lite.glb") for v in idx["vehicles"].values() if v["car"] == name), "")
+            st = "updated" if os.path.exists(g) and newest(kind, name) > os.path.getmtime(g) else "ok"
+        out.append({"kind": "car" if kind == "Vehicles" else "track", "name": name, "status": st, "why": why})
+    return out
+
+
 def wait_for_game():
     said = False
     while subprocess.run(["pgrep", "-x", "Le Mans Ultim"], capture_output=True).returncode == 0:
@@ -96,7 +153,8 @@ class Build:
     def __init__(self, kit, work, keep, blender, site):
         self.kit, self.work, self.keep = kit, work, keep
         self.pipe = os.path.join(kit, "pipeline")
-        self.env = {**os.environ, "LMU_ASSETS": work, "LMU_DIR": places.game(), "BLENDER": blender, "LMU_PYSITE": site, "LMU_KIT": kit, "LMU_KEEP": "1" if keep else ""}
+        self.env = {**os.environ, "LMU_ASSETS": work, "LMU_DIR": places.game(), "BLENDER": blender, "LMU_PYSITE": site, "LMU_KIT": kit, "LMU_KEEP": "1" if keep else "",
+                    "LIBGL_ALWAYS_SOFTWARE": "1"}         # Blender only converts here: it leaves the graphics card to others
         os.environ.update(LMU_ASSETS=work, LMU_DIR=places.game())
         ga = os.path.join(work, "batch_output", "Global_Assets")
         for d in ("batch_output/Vehicles", "batch_output/Locations", "batch_output/Batch_Reports", "batch_output/Logs", RUN8 + "/pipeline", RUN8 + "/full_tracks"):
@@ -148,13 +206,24 @@ class Build:
         if only_kind == "Vehicles":
             new = {k: v for k, v in new["vehicles"].items() if v["car"] == name}
             idx["vehicles"] = {k: v for k, v in idx["vehicles"].items() if v["car"] != name}
+            old = load(path, {"vehicles": {}})["vehicles"]
             idx["vehicles"].update(new)
         else:
             new = {k: v for k, v in new["tracks"].items() if v["location"] == name}
+            old = load(path, {"tracks": {}})["tracks"]
             idx["tracks"].update(new)
         if not new:
             raise RuntimeError("no model came out")
-        return prep_lmu, new, lambda: save(path, idx)
+
+        def done():
+            # the full-detail files of this one are about to go: Blender renders keep the ones they had, if there are any
+            for k, v in new.items():
+                o = old.get(k, {})
+                big = o.get("base_glb") or o.get("glb")
+                if not self.keep and big and os.path.exists(big) and not big.startswith(self.work + os.sep):
+                    v.update({f: o[f] for f in ("base_glb", "base_blend", "livery_json", "default_livery_json", "glb", "blend") if f in o})
+            save(path, idx)
+        return prep_lmu, new, done
 
     def whole(self, report, key, name):
         """Nothing may have fallen out on the way: a model with parts missing looks fine in a list and wrong on track."""
@@ -237,7 +306,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--kit")
     ap.add_argument("--only", nargs="+", default=[])
+    ap.add_argument("--names", nargs="+", default=[], help="like --only, but whole names, and made again even if they're up to date")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--json", action="store_true", help="with --list: for the studio's Models window")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--work")
     ap.add_argument("--again", action="store_true", help="make them again even if they're up to date")
@@ -246,20 +317,25 @@ def main():
     todo = [(k, n, sig) for k in ("Vehicles", "Locations") for n, sig in installed(k).items()]
     if not todo:
         stop(f"No cars or tracks in {places.game()}. Is Le Mans Ultimate installed? If it's somewhere unusual, pick it in the studio (Settings, Folders).")
-    # models that were copied over instead of made here count as there, but only until --only or --again asks for them
     have = load(os.path.join(LMU, "index.json"), {"vehicles": {}, "tracks": {}})
-    copied = {v["car"] for v in have["vehicles"].values()} | {t["location"] for t in have["tracks"].values()}
-    status = lambda n, sig: ("made" if state[n]["game"] == sig else "game updated it") if n in state else "copied" if n in copied else "not made"    # noqa: E731
     if a.only:
         todo = [t for t in todo if any(w.lower() in t[1].lower() for w in a.only)]
         if not todo:
             stop("Nothing installed has that in its name. See --list")
+    if a.names:
+        todo = [t for t in todo if t[1] in a.names]
+        if not todo:
+            stop("Those aren't installed. See --list")
+    seen = overview(todo, state, have)
     if a.list:
-        for k, n, sig in todo:
-            print(f"{status(n, sig):16} {'car  ' if k == 'Vehicles' else 'track'} {n}")
+        if a.json:
+            print(json.dumps(seen))
+            return
+        for s in seen:
+            print(f"{ {'ok': 'ok', 'new': 'not made', 'updated': 'game updated it', 'damaged': 'DAMAGED'}[s['status']]:16} {s['kind']:5} {s['name']}{'  (' + s['why'] + ')' if s['why'] else ''}")
         return
-    if not a.again:
-        todo = [t for t in todo if status(t[1], t[2]) in ("not made", "game updated it")]
+    if not (a.again or a.names):
+        todo = [t for t, s in zip(todo, seen) if s["status"] != "ok"]
     if not todo:
         print("Everything is made and up to date.")
         return
@@ -323,7 +399,13 @@ def main():
     sys.exit(bool(bad))
 
 
+def told_to_stop(*_):
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    for sig in (signal.SIGTERM, signal.SIGINT):         # the studio's Stop button, Ctrl+C (ignored by default when started in the background)
+        signal.signal(sig, told_to_stop)
     try:
         main()
     except KeyboardInterrupt:
