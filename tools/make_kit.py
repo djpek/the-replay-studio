@@ -63,6 +63,27 @@ bpy.ops.wm.save_as_mainfile(filepath=str(BLEND.resolve()))""", """if os.environ.
         if im.source=='FILE' and not im.packed_file: errors.append({'image':im.name,'error':'not packed'})
     bpy.ops.wm.save_as_mainfile(filepath=str(BLEND.resolve()))"""),
         ('["blender", "-b"', f'[{ENV}.get("BLENDER", "blender"), "-b"')]
+# The importer reads triangles from the collision list, whose point numbers stop at 65535: bigger parts (a Cadillac's chassis,
+# Fuji's fences) got stray triangles metres long. The list the game draws from counts from each piece's own first point.
+BIG = ("""        res = _build_exact(data, bbox, vstart, 96, vc, fstart, fc, 'S (stream)')
+        if res is not None:
+            return res
+""", """        res = _build_exact(data, bbox, vstart, 96, vc, fstart, fc, 'S (stream)')
+        if res is not None:
+            if vc > 65535:
+                recs = [struct.unpack_from('<10I', data, STREAM_HEADER_END + skip + i * STREAM_MESH_SIZE) for i in range(mc)]
+                if sum(r[1] for r in recs) != vc or sum(r[3] for r in recs) != fc * 3:
+                    raise ValueError('a part with %d points whose pieces do not add up' % vc)
+                at, tris, subs = vstart + vc * 96, [], []
+                for i, r in enumerate(recs):
+                    ix = struct.unpack_from('<%dH' % r[3], data, at + r[8] * 2)
+                    tris += [(ix[k] + r[6], ix[k + 1] + r[6], ix[k + 2] + r[6]) for k in range(0, r[3], 3)]
+                    subs += [i] * (r[3] // 3)
+                if max(map(max, tris)) >= vc:
+                    raise ValueError('a part with %d points has triangles past its end' % vc)
+                res['triangles'], res['mesh_indices'] = tris, subs
+            return res
+""")
 # small and not in the game's files (or slow to work out again)
 SMALL = ["models/clouds", "models/hdri", "models/people", "models/textures", "models/pbr/trees", "models/lmu/audio", "models/lmu/dash", "models/lmu/fonts",
          "models/lmu/numbers", "models/lmu/standin", "models/lmu/trackmaps", "models/lmu/tyres", "models/lmu/*.json", "models/lmu/crew.blend",
@@ -135,6 +156,11 @@ def main():
     shutil.copy2(os.path.expanduser("~/Downloads/MAS2Extract-master/mas2extract.py"), f"{kit}/reader")
     shutil.copytree(f"{A}/mas_extractor/test_results/car_mas/run_005/conversion/vendor/rfactor2_gmt_importer", f"{kit}/vendor/rfactor2_gmt_importer",
                     ignore=shutil.ignore_patterns("__pycache__"))
+    f = f"{kit}/vendor/rfactor2_gmt_importer/__init__.py"
+    t = open(f).read()
+    if t.count(BIG[0]) != 1:
+        sys.exit("the mesh importer in lmu-analysis changed: the fix for parts over 65535 points doesn't fit any more")
+    open(f, "w").write(t.replace(*BIG))
     print("scripts done", flush=True)
 
     files, mat = borrowed()
