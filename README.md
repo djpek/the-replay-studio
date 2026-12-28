@@ -58,19 +58,32 @@ event JSON, track strings and the driver list.
 
 ## On another PC
 
-The code is here, the car and track models aren't: they're big and most are the game's own, so they
-are copied by hand between your own PCs.
+The code is here, the car and track models aren't: they're big and most are the game's own. Clone this repo
+on the other PC and build it once with internet: `cargo build --release` (Linux, with Rust installed). Then
+either make the models there or copy them.
 
-1. Clone this repo and build it once with internet: `cargo build --release` (Linux, with Rust installed).
-2. Copy the `models` folder from the other PC, by USB drive or over the network. It can go anywhere,
-   an external drive too.
-3. `./lmu-studio --models /path/to/models`. It's remembered, and linked in instead of copied again.
-4. `./lmu-studio --check` lists what's still missing and what it's for. The studio does the same check at
-   every start: ⚙ Settings, 📁 Folders. It opens by itself when something the live view needs is gone.
+**Make them there** (Le Mans Ultimate has to be installed on that PC):
 
-Le Mans Ultimate is found by itself in any Steam library. Blender renders also need the extracted game
-files (`lmu-analysis`), picked in 📁 Folders. Old renders keep the paths of the PC that made them. The
-Python tools use `numpy scipy Pillow duckdb imagecodecs tifffile websockets`, plus `ffmpeg`.
+1. On the PC that has everything: `python3 tools/make_kit.py /path/to/usb/lmu-model-kit`. About 1.7 GB
+   instead of 43. It holds parts of the game, so it's for your own PCs only: never put it on GitHub.
+2. On the other PC: `python3 tools/build_models.py --kit /path/to/usb/lmu-model-kit`. A car takes 2 to 8
+   minutes, a track about 10, so everything is a night's work. It needs about 25 GB for the models, 14 GB more
+   while it works and 10 GB of free memory. It goes one by one, can be stopped and run again, and waits while the game is running.
+   `--only genesis watkins` makes just those, `--list` shows what's made and what the game has updated since.
+3. `--keep` also keeps the full-detail models that Blender renders need (about 5 GB a track, 2 GB a car). Make the
+   kit with `--renders` then.
+
+It needs Blender, `gcc` and `pip install numpy pillow`.
+
+**Or copy them:** put the `models` folder anywhere, an external drive too, and run `./lmu-studio --models
+/path/to/models`. It's remembered, and linked in instead of copied again.
+
+`./lmu-studio --check` lists what's still missing and what it's for. The studio does the same check at every
+start: ⚙ Settings, 📁 Folders. It opens by itself when something the live view needs is gone.
+
+Le Mans Ultimate is found by itself in any Steam library. Copied models only do the live view: renders also need
+the extracted game files (`lmu-analysis`), picked in 📁 Folders. Old renders keep the paths of the PC that made
+them. The Python tools use `numpy scipy Pillow duckdb imagecodecs tifffile websockets`, plus `ffmpeg`.
 
 ## License
 
