@@ -93,6 +93,7 @@ pub fn settings_ui(
     mut contexts: EguiContexts,
     mut s: ResMut<AppSettings>,
     mut snd: ResMut<crate::sound::SoundSettings>,
+    mut places: ResMut<crate::places::PlacesUi>,
     capture: Res<crate::Capture>,
 ) {
     if capture.clean {
@@ -120,6 +121,10 @@ pub fn settings_ui(
     let mut open = s.open;
     let ram = total_ram_gb();
     egui::Window::new("⚙ Settings").open(&mut open).resizable(true).default_width(380.0).max_width(560.0).vscroll(true).show(ctx, |ui| {
+        let gone = places.missing();
+        if ui.button(if gone == 0 { "📁 Folders".into() } else { format!("📁 Folders ({gone} missing)") }).on_hover_text("Where the models, the game and its extracted files are, and what's missing").clicked() {
+            places.open = !places.open;
+        }
         ui.heading("Memory");
         ui.add(egui::Slider::new(&mut s.blender_mem_gb, 8.0..=(ram - 4.0).max(8.0)).suffix(" GB").text("Blender render RAM cap"))
             .on_hover_text(format!(

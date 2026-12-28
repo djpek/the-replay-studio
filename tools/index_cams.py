@@ -15,7 +15,9 @@ import json
 import os
 import re
 
-VEH = os.path.expanduser("~/lmu-analysis/batch_output/Vehicles")
+import places
+
+VEH = os.path.join(places.assets(), "batch_output/Vehicles")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "lmu", "cams.json")
 WANT = ("COCKPIT", "NOSECAM", "TVCOCKPIT")
 

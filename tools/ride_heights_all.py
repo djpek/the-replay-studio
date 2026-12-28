@@ -18,12 +18,13 @@ from scipy.spatial import cKDTree
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+import places  # noqa: E402
 from align_track2 import road_samples  # noqa: E402
 from prep_lmu import REPLAYS, VCRDUMP, replay_info  # noqa: E402
 
 KEYS = ["road", "rdnew", "rdrunoff", "rmbl", "conc", "asph", "tarmac", "track"]
 per_track = int(sys.argv[1]) if len(sys.argv) > 1 else 2
-idx = json.load(open(os.path.join(REPO, "models/lmu/index.json")))
+idx = places.load(os.path.join(REPO, "models/lmu/index.json"))
 out_path = os.path.join(REPO, "models/lmu/ride_height.json")
 heights = defaultdict(list)
 by_track = defaultdict(list)

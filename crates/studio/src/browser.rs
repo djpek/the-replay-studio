@@ -43,14 +43,7 @@ impl Default for Browser {
 
 /// The game's replay folder (or the Replays shortcut in the repo).
 pub fn replays_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let candidates = [
-        PathBuf::from("Replays"),
-        home.join(".steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/Replays"),
-        home.join(".local/share/Steam/steamapps/common/Le Mans Ultimate/UserData/Replays"),
-        home.join(".steam/steam/steamapps/common/Le Mans Ultimate/UserData/Replays"),
-    ];
-    candidates.into_iter().find(|p| p.is_dir())
+    [PathBuf::from("Replays"), crate::places::game_dir().join("UserData/Replays")].into_iter().find(|p| p.is_dir())
 }
 
 /// "Grand Prix of Long Beach Q1 5" -> ("Grand Prix of Long Beach", "Qualifying")

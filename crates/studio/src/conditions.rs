@@ -108,16 +108,14 @@ pub fn sun_position(lat: f32, day: f32, hour: f32) -> (f32, f32) {
 }
 
 fn lmu_dir() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::PathBuf::from(format!("{home}/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData"))
+    crate::places::game_dir().join("UserData")
 }
 
 /// Track latitude, day of year and the .gdb's default start time from the
 /// extracted location files.
 fn track_info(location: &str, scene: &str) -> Option<(f32, f32, Option<f32>, f32)> {
-    let home = std::env::var("HOME").unwrap_or_default();
     let stem = scene.trim_end_matches(".scn").trim_end_matches(".SCN").to_lowercase();
-    let base = std::path::PathBuf::from(format!("{home}/lmu-analysis/batch_output/Locations/{location}/Extracted"));
+    let base = crate::places::assets_dir().join(format!("batch_output/Locations/{location}/Extracted"));
     let mut found = None;
     for ver in std::fs::read_dir(&base).ok()?.flatten() {
         if let Ok(rd) = std::fs::read_dir(ver.path().join("files")) {

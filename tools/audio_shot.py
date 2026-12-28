@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 import numpy as np
+import places
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -52,7 +53,7 @@ def main():
     secs = float(sys.argv[4]) if len(sys.argv) > 4 else 8.0
     side = float(sys.argv[5]) if len(sys.argv) > 5 else 14.0
     flyby = len(sys.argv) > 6 and sys.argv[6] == "flyby"  # fastest point, this car only
-    idx = json.load(open(os.path.join(REPO, "models/lmu/index.json")))["vehicles"]
+    idx = places.load(os.path.join(REPO, "models/lmu/index.json"))["vehicles"]
     listing = subprocess.run([VCRDUMP, rep], capture_output=True, text=True).stdout
     veh = {}
     for line in listing.splitlines():

@@ -230,10 +230,7 @@ pub fn livery_respawn(
 
 /// Where the player keeps livery files (LMU's paint templates live here too).
 fn templates_dir() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::PathBuf::from(format!(
-        "{home}/.steam/debian-installation/steamapps/common/Le Mans Ultimate/Support/LiveryTemplates"
-    ))
+    crate::places::game_dir().join("Support/LiveryTemplates")
 }
 
 /// The player's own livery files (.xcf; the .psd files there are LMU's templates).

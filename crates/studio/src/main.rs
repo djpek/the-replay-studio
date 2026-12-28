@@ -22,6 +22,7 @@ mod panels;
 mod plates;
 mod live_audio;
 mod conditions;
+mod places;
 mod standins;
 mod dash_hud;
 mod trackmap;
@@ -141,7 +142,20 @@ fn parse_args() -> Args {
 }
 
 fn main() {
+    places::init();
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).is_some_and(|a| a == "--models") {
+        match places::set_models(argv.get(2).map_or("", |s| s.as_str())) {
+            Ok(n) => println!("models folder set, {n} things linked in"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if argv.get(1).is_some_and(|a| a == "--check" || a == "--models") {
+        std::process::exit(if places::report(&LmuAssets::load()) { 0 } else { 1 });
+    }
     if argv.get(1).is_some_and(|a| a == "--cam-report") {
         for f in &argv[2..] {
             game_cams::report(std::path::Path::new(f), &models_dir());
@@ -261,6 +275,8 @@ fn main() {
                 .chain(),
         )
         .insert_resource(settings::AppSettings::load())
+        .insert_resource(places::PlacesUi::new(&LmuAssets::load()))
+        .add_systems(EguiContextPass, places::places_ui.after(settings::settings_ui))
         .add_systems(EguiContextPass, settings::settings_ui.before(ui))
         .insert_resource(sound::SoundSettings::load())
         .add_systems(EguiContextPass, sound::sound_ui.after(settings::settings_ui))
@@ -827,7 +843,7 @@ impl LmuAssets {
             vehicles: std::collections::HashMap<String, LmuVeh>,
         }
         let path = models_dir().join("lmu/index.json");
-        match std::fs::read_to_string(&path).map(|t| serde_json::from_str::<Idx>(&t)) {
+        match std::fs::read_to_string(&path).map(|t| serde_json::from_str::<Idx>(&places::fix_paths(&t, &places::assets_dir()))) {
             Ok(Ok(i)) => {
                 info!(
                     "LMU assets: {} tracks, {} liveries",
@@ -890,6 +906,30 @@ impl LmuAssets {
         self.vehicles
             .get(&vehicle.to_uppercase())
             .filter(|v| models_dir().join(Self::car_lite(v)).exists())
+    }
+
+    /// For the startup check (places.rs): what's in the list but not on this PC.
+    pub fn missing_tracks(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.tracks.values().filter(|t| !models_dir().join(Self::track_lite(t)).exists()).map(|t| t.location.clone()).collect();
+        v.sort();
+        v
+    }
+
+    pub fn missing_cars(&self) -> Vec<String> {
+        // (an old car the game no longer races; its live copy was never made)
+        const NEVER_MADE: &str = "Aston_Martin_Vantage_AMR_2023__AMV_GTE_lm";
+        let all: std::collections::BTreeSet<&String> = self.vehicles.values().map(|v| &v.base).collect();
+        all.into_iter().filter(|b| *b != NEVER_MADE && !models_dir().join(format!("lmu/bases/{b}.lite.glb")).exists()).cloned().collect()
+    }
+
+    /// Cars and tracks whose full-detail files (for renders) aren't there.
+    pub fn missing_originals(&self) -> Vec<String> {
+        let gone = |glb: &str, blend: &Option<String>| !std::path::Path::new(glb).exists() && !blend.as_ref().is_some_and(|b| std::path::Path::new(b).exists());
+        let mut v: Vec<String> = self.tracks.values().filter(|t| gone(&t.glb, &t.blend)).map(|t| t.location.clone()).collect();
+        let cars: std::collections::BTreeMap<&String, &LmuVeh> = self.vehicles.values().map(|c| (&c.base, c)).collect();
+        v.extend(cars.into_values().filter(|c| gone(&c.base_glb, &c.base_blend)).map(|c| c.base.clone()));
+        v.sort();
+        v
     }
 
     /// Which car model a livery key was painted for.

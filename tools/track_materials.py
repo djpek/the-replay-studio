@@ -1,9 +1,10 @@
 """Every installed LMU track's material list (names, colour picture, multiply picture, tint, tiling) ->
 ~/lmu-replay-studio/models/lmu/track_materials.json. Reads the game, writes only here."""
 import glob, json, os, shutil, subprocess, sys
+import places
 H = os.path.expanduser("~")
-LOC = H + "/.steam/debian-installation/steamapps/common/Le Mans Ultimate/Installed/Locations"
-EX = H + "/lmu-analysis/mas_extractor/mas_extract_protected.py"
+LOC = places.game() + "/Installed/Locations"
+EX = places.assets() + "/mas_extractor/mas_extract_protected.py"
 TMP = H + "/claude-tools/track_mats"
 out = {}
 for t in sorted(os.listdir(LOC)):

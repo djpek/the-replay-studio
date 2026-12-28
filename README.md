@@ -56,6 +56,22 @@ events with a packed `u32` header (driver, size, type, flag, class). Class 0 typ
 a 65-byte payload are car states ending in position + rotation floats. The trailer holds
 event JSON, track strings and the driver list.
 
+## On another PC
+
+The code is here, the car and track models aren't: they're big and most are the game's own, so they
+are copied by hand between your own PCs.
+
+1. Clone this repo and build it once with internet: `cargo build --release` (Linux, with Rust installed).
+2. Copy the `models` folder from the other PC, by USB drive or over the network. It can go anywhere,
+   an external drive too.
+3. `./lmu-studio --models /path/to/models`. It's remembered, and linked in instead of copied again.
+4. `./lmu-studio --check` lists what's still missing and what it's for. The studio does the same check at
+   every start: ⚙ Settings, 📁 Folders. It opens by itself when something the live view needs is gone.
+
+Le Mans Ultimate is found by itself in any Steam library. Blender renders also need the extracted game
+files (`lmu-analysis`), picked in 📁 Folders. Old renders keep the paths of the PC that made them. The
+Python tools use `numpy scipy Pillow duckdb imagecodecs tifffile websockets`, plus `ffmpeg`.
+
 ## License
 
 MIT

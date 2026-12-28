@@ -12,9 +12,10 @@
 usage: susp_table.py <vcrdump --susp lines> <floors.json>"""
 import collections, glob, json, os, re, sys
 import numpy as np
+import places
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-S = os.path.expanduser("~/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/player/Settings")
-idx = json.load(open(os.path.join(REPO, "models/lmu/index.json")))["vehicles"]
+S = os.path.join(places.game(), "UserData/player/Settings")
+idx = places.load(os.path.join(REPO, "models/lmu/index.json"))["vehicles"]
 floors = json.load(open(sys.argv[2]))
 G = collections.defaultdict(list)
 for line in open(sys.argv[1]):

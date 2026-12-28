@@ -5,8 +5,9 @@ lowers each car by its ride height; tyres modelled a few cm below the origin
 (static squash) then sank into the road. Writes models/lmu/wheel_bottom.json
 {car folder: metres (negative = below origin)}."""
 import json, os, struct
+import places
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-idx = json.load(open(os.path.join(REPO, "models/lmu/index.json")))["vehicles"]
+idx = places.load(os.path.join(REPO, "models/lmu/index.json"))["vehicles"]
 out = {}
 for v in idx.values():
     car = v["car"]

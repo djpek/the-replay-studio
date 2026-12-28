@@ -25,14 +25,15 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import numpy as np
 
+import places
+
 SR = 48000
-LMU = os.path.expanduser(os.environ.get("LMU_ASSETS", "~/lmu-analysis"))
+LMU = places.assets()
 VEH = os.path.join(LMU, "batch_output", "Vehicles")
 SPEED_OF_SOUND = 343.0
 FIXED = float(os.environ.get("LMU_AUDIO_FIXED") or 0)     # how loud a car at 4 m is taken to be, instead of listening to it
-CORE_SOUNDS = os.path.expanduser(os.environ.get(
-    "LMU_CORE_SOUNDS",
-    "~/lmu-analysis/analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/all_core_remaining/Sounds"))
+CORE_SOUNDS = os.path.expanduser(os.environ.get("LMU_CORE_SOUNDS") or os.path.join(
+    LMU, "analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/all_core_remaining/Sounds"))
 _core_index = None
 
 

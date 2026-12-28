@@ -4,8 +4,13 @@
 # Blender renders started from a studio keep going; they run on their own.
 #
 #   ./lmu-studio [replay.Vcr] [options]
+#   ./lmu-studio --check          what's missing on this PC (models, game, Blender)
+#   ./lmu-studio --models DIR     use a models folder copied from another PC
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 bin="$here/target/release/lmu-replay-studio"
+
+# Only looks at the folders or sets them: no window, and an open studio stays open.
+if [ "${1:-}" = "--check" ] || [ "${1:-}" = "--models" ]; then exec "$bin" "$@"; fi
 
 # A Blender render needs the GPU's memory: opening the studio next to one
 # crashed the desktop. Refuse unless --force is given.

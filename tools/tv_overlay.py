@@ -13,8 +13,9 @@ from pathlib import Path
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import websockets
+import places
 
-UI = Path.home() / ".steam/debian-installation/steamapps/common/Le Mans Ultimate/Bin/UI"
+UI = Path(places.game()) / "Bin/UI"
 PORT = 6397
 MAKERS = (("mclaren", "McLaren"), ("corvette", "Corvette"), ("lamborghini", "Lamborghini"), ("lexus", "Lexus"), ("bmw", "BMW"), ("porsche", "Porsche"),
           ("ferrari", "Ferrari"), ("mercedes", "Mercedes-AMG"), ("aston", "Aston Martin"), ("ford", "Ford"))

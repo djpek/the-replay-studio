@@ -36,12 +36,11 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import places  # noqa: E402
 import prep_lmu  # noqa: E402
 
 CUSTOM = os.path.join(prep_lmu.OUT, "custom")
-CACHE = os.path.expanduser(os.environ.get(
-    "LMU_LIVERY_CACHE",
-    "~/.steam/debian-installation/steamapps/common/Le Mans Ultimate/UserData/CustomLiveryCache"))
+CACHE = os.path.expanduser(os.environ.get("LMU_LIVERY_CACHE") or os.path.join(places.game(), "UserData/CustomLiveryCache"))
 MAS = os.path.join(prep_lmu.LMU, "mas_extractor")
 FULL_MAX = 4096
 
@@ -230,7 +229,7 @@ def save_tex(src, dst_dir, stem):
 
 def build(uid, veh, name, source, textures):
     """textures: material (e.g. WCCARBODY) -> image path."""
-    idx = json.load(open(os.path.join(prep_lmu.OUT, "index.json")))
+    idx = places.load(os.path.join(prep_lmu.OUT, "index.json"))
     e = idx["vehicles"].get(veh.upper())
     if not e:
         raise RuntimeError(f"unknown vehicle {veh}")

@@ -12,11 +12,13 @@ python3 tools/texture_index.py
 """
 import json, os, re, sys
 
-HOME = os.path.expanduser("~")
+import places
+
+LMU = places.assets()
 ROOTS = [
-    f"{HOME}/lmu-analysis/mas_extractor/test_results/car_mas/run_008",        # converted track builds (png)
-    f"{HOME}/lmu-analysis/analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/all_core_remaining/Locations",  # Commonmaps (dds)
-    f"{HOME}/lmu-analysis/batch_output/Locations",                             # raw track packs (dds)
+    f"{LMU}/mas_extractor/test_results/car_mas/run_008",        # converted track builds (png)
+    f"{LMU}/analysis/sky_audit_2026-11-26/core_all_runtime_capture_2026-11-26/all_core_remaining/Locations",  # Commonmaps (dds)
+    f"{LMU}/batch_output/Locations",                             # raw track packs (dds)
 ]
 KINDS = ("alba", "albr", "alb", "nm", "aos", "mr", "em", "mu", "dc", "dca")
 PAT = re.compile(r"^(?P<fam>.+?)_(?P<kind>" + "|".join(KINDS) + r")(?:_[a-z0-9]+)?(?:__[0-9a-f]{10})?(?:_nmgl|_mrgltf)?$", re.I)

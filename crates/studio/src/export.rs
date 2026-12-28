@@ -1177,7 +1177,7 @@ fn launch_blender(
     if !script.exists() {
         return Err(format!("missing {}", script.display()));
     }
-    let blender = std::env::var("BLENDER").unwrap_or_else(|_| find_blender());
+    let blender = std::env::var("BLENDER").unwrap_or_else(|_| find_blender().map_or("blender".into(), |b| b.to_string_lossy().into_owned()));
     // Run Blender in its own memory scope: started from the studio it would
     // otherwise share the studio's cap (the system then killed the studio, and
     // the render with it).
@@ -1423,7 +1423,7 @@ fn newest_png(dir: &Path) -> Option<PathBuf> {
 
 /// Newest portable Blender in ~/opt/blender-*/ (official builds have EEVEE
 /// Next, OpenImageDenoise and GPU Cycles), else the one on PATH.
-fn find_blender() -> String {
+pub(crate) fn find_blender() -> Option<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut found: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir(Path::new(&home).join("opt"))
         .into_iter()
@@ -1448,8 +1448,7 @@ fn find_blender() -> String {
         .pop()
         .map(|(_, p)| p)
         .or_else(|| steam.exists().then_some(steam))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "blender".into())
+        .or_else(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("blender")).find(|b| b.is_file()))
 }
 
 fn sanitize(s: &str) -> String {
