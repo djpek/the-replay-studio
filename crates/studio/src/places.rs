@@ -205,7 +205,7 @@ pub(crate) fn check(lmu: &crate::LmuAssets) -> Vec<Item> {
     let m = crate::models_dir();
     let mut v = vec![];
     let mut add = |name: &str, ok: bool, of: Use, good: String, bad: &str| v.push(Item { name: name.into(), ok, of, note: if ok { good } else { bad.into() } });
-    let pick = "Copy the models folder from your other PC and pick it under Models folder";
+    let pick = "Make them from the installed game with tools/build_models.py, or copy the models folder from your other PC and pick it under Models folder";
     let list = m.join("lmu/index.json").is_file();
     add("Car and track list", list, Use::Live, format!("{} tracks, {} liveries", lmu.tracks.len(), lmu.vehicles.len()), pick);
     if list {
