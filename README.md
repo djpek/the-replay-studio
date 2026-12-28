@@ -66,14 +66,20 @@ either make the models there or copy them.
 
 1. On the PC that has everything: `python3 tools/make_kit.py /path/to/usb/lmu-model-kit`. About 1.7 GB
    instead of 43. It holds parts of the game, so it's for your own PCs only: never put it on GitHub.
-2. On the other PC: `python3 tools/build_models.py --kit /path/to/usb/lmu-model-kit`. A car takes 2 to 8
-   minutes, a track about 10, so everything is a night's work. It needs about 25 GB for the models, 14 GB more
-   while it works and 10 GB of free memory. It goes one by one, can be stopped and run again, and waits while the game is running.
-   `--only genesis watkins` makes just those, `--list` shows what's made and what the game has updated since.
+2. On the other PC, plug in the stick and start the studio. The 🔧 Models window comes up by itself, finds the kit
+   and has everything ticked: press Make. A car takes 2 to 8 minutes, a track about 10, so everything is a night's
+   work. It needs about 25 GB for the models, 14 GB more while it works and 10 GB of free memory. It goes one by one,
+   goes on when the studio is closed, can be stopped, and waits while the game is running.
+   Without the window: `python3 tools/build_models.py --kit /path/to/usb/lmu-model-kit`, with `--only genesis watkins`
+   for just those and `--list` to see how they are.
 3. `--keep` also keeps the full-detail models that Blender renders need (about 5 GB a track, 2 GB a car). Make the
    kit with `--renders` then.
 
 It needs Blender, `gcc` and `pip install numpy pillow`.
+
+🔧 Models, left of 📂 Replays, opens the same window at any time, on the PC that has everything too. It lists every
+installed car and track as up to date, not made yet, updated by the game since, or damaged (gone, cut short or
+unreadable files). Tick what should be made again. New and damaged ones are ticked already.
 
 **Or copy them:** put the `models` folder anywhere, an external drive too, and run `./lmu-studio --models
 /path/to/models`. It's remembered, and linked in instead of copied again.

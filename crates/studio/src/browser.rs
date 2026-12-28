@@ -170,7 +170,7 @@ pub fn browser_ui(
     }
     if !nothing_loaded {
         egui::Area::new(egui::Id::new("replays_btn"))
-            .anchor(egui::Align2::LEFT_TOP, [8.0, 8.0])
+            .anchor(egui::Align2::LEFT_TOP, [103.0, 8.0])
             .show(ctx, |ui| {
                 if ui.button("📂 Replays  [O]").on_hover_text("Open the replay browser: pick an LMU replay to load (O)").clicked() {
                     b.open = !b.open;

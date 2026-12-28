@@ -205,7 +205,7 @@ pub(crate) fn check(lmu: &crate::LmuAssets) -> Vec<Item> {
     let m = crate::models_dir();
     let mut v = vec![];
     let mut add = |name: &str, ok: bool, of: Use, good: String, bad: &str| v.push(Item { name: name.into(), ok, of, note: if ok { good } else { bad.into() } });
-    let pick = "Make them from the installed game with tools/build_models.py, or copy the models folder from your other PC and pick it under Models folder";
+    let pick = "Make them on this PC from the installed game, or copy the models folder from your other PC";
     let list = m.join("lmu/index.json").is_file();
     add("Car and track list", list, Use::Live, format!("{} tracks, {} liveries", lmu.tracks.len(), lmu.vehicles.len()), pick);
     if list {
@@ -222,7 +222,7 @@ pub(crate) fn check(lmu: &crate::LmuAssets) -> Vec<Item> {
         ("Land around the tracks", "terrain", Use::Render),
         ("Skies", "hdri", Use::Render),
     ] {
-        add(name, full_dir(d), of, format!("models/{d}"), &format!("models/{d} isn't there. Copy it from your other PC"));
+        add(name, full_dir(d), of, format!("models/{d}"), &format!("models/{d} isn't there. It comes with the kit, or copy it from your other PC"));
     }
     let g = game_dir();
     add("Le Mans Ultimate", g.is_dir(), Use::Extra, g.display().to_string(), "Not found in Steam. Replays from anywhere else still open. Pick its folder if it's installed somewhere unusual");
@@ -279,20 +279,23 @@ pub struct PlacesUi {
 }
 
 impl PlacesUi {
-    /// Opens by itself when something the live view needs is missing.
+    /// Opens by itself when something the live view needs is missing (with no models at all the 🔧 Models window does).
     pub(crate) fn new(lmu: &crate::LmuAssets) -> Self {
         let items = check(lmu);
         for i in items.iter().filter(|i| !i.ok) {
             warn!("missing: {} ({}): {}", i.name, i.of.label(), i.note);
         }
-        Self { open: items.iter().any(|i| !i.ok && i.of == Use::Live), p: Places::load(), items, said: String::new() }
+        Self { open: items.iter().any(|i| !i.ok && i.of == Use::Live) && crate::models_dir().join("lmu/index.json").is_file(), p: Places::load(), items, said: String::new() }
+    }
+    pub(crate) fn recheck(&mut self) {
+        self.items = check(&crate::LmuAssets::load());
     }
     pub fn missing(&self) -> usize {
         self.items.iter().filter(|i| !i.ok).count()
     }
 }
 
-fn browse(at: &str) -> Option<String> {
+pub(crate) fn browse(at: &str) -> Option<String> {
     let mut c = std::process::Command::new("zenity");
     c.args(["--file-selection", "--directory", "--title=Pick the folder"]);
     if !at.is_empty() {
@@ -310,9 +313,10 @@ pub(crate) fn places_ui(mut contexts: EguiContexts, mut ui_: ResMut<PlacesUi>, c
     let mut open = true;
     let s = &mut *ui_;
     egui::Window::new("📁 Folders").open(&mut open).default_width(520.0).max_width(640.0).vscroll(true).show(ctx, |ui| {
+        let no_models = !crate::models_dir().join("lmu/index.json").is_file();
         let found = (game_dir().display().to_string(), assets_dir().display().to_string());
         for (name, v, hint, tip) in [
-            ("Models folder", &mut s.p.models, if crate::models_dir().join("lmu/index.json").is_file() { "in the project already" } else { "pick the copied models folder" }.to_string(), "The models folder copied from your other PC. It can stay on another drive, it isn't copied again"),
+            ("Models folder", &mut s.p.models, if no_models { "pick the copied models folder" } else { "in the project already" }.to_string(), "The models folder copied from your other PC. It can stay on another drive, it isn't copied again"),
             ("Le Mans Ultimate", &mut s.p.game, found.0, "Only when it isn't found by itself"),
             ("Extracted game files", &mut s.p.assets, found.1, "The lmu-analysis folder. Only Blender renders need it"),
         ] {

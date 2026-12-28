@@ -139,7 +139,7 @@ pub fn car_lights_ui(
         }
     }
     egui::Area::new(egui::Id::new("lights_btn"))
-        .anchor(egui::Align2::LEFT_TOP, [445.0, 8.0])
+        .anchor(egui::Align2::LEFT_TOP, [540.0, 8.0])
         .show(ctx, |ui| {
             if ui.button("💡 Lights  [H]").on_hover_text("per-car lights (or right-click a car)").clicked() {
                 ui_state.open = !ui_state.open;

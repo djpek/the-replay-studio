@@ -350,7 +350,7 @@ pub fn conditions_ui(
     let Some(l) = loaded else { return };
     let ctx = contexts.ctx_mut();
     egui::Area::new(egui::Id::new("cond_btn"))
-        .anchor(egui::Align2::LEFT_TOP, [270.0, 8.0])
+        .anchor(egui::Align2::LEFT_TOP, [365.0, 8.0])
         .show(ctx, |ui| {
             let label = format!("🌤 {:02}:{:02} {}", cond.hour as u32, ((cond.hour.fract()) * 60.0) as u32, SKIES[cond.sky]);
             if ui.button(label).on_hover_text("Time of day and weather for the viewport and renders: click to open").clicked() {

@@ -286,7 +286,7 @@ pub fn moments_ui(
         return;
     }
     let ctx = contexts.ctx_mut();
-    egui::Area::new(egui::Id::new("moments_btn")).anchor(egui::Align2::LEFT_TOP, [688.0, 8.0]).show(ctx, |ui| {
+    egui::Area::new(egui::Id::new("moments_btn")).anchor(egui::Align2::LEFT_TOP, [783.0, 8.0]).show(ctx, |ui| {
         if ui.add(egui::Button::new("🏁 Moments").selected(mo.open)).on_hover_text("Pit stops and crashes in this replay: go there, or film one with ready-made cameras").clicked() {
             mo.open = !mo.open;
         }

@@ -22,6 +22,7 @@ mod panels;
 mod plates;
 mod live_audio;
 mod conditions;
+mod make;
 mod places;
 mod standins;
 mod dash_hud;
@@ -277,6 +278,8 @@ fn main() {
         .insert_resource(settings::AppSettings::load())
         .insert_resource(places::PlacesUi::new(&LmuAssets::load()))
         .add_systems(EguiContextPass, places::places_ui.after(settings::settings_ui))
+        .init_resource::<make::Make>()
+        .add_systems(EguiContextPass, make::models_ui.after(places::places_ui))
         .add_systems(EguiContextPass, settings::settings_ui.before(ui))
         .insert_resource(sound::SoundSettings::load())
         .add_systems(EguiContextPass, sound::sound_ui.after(settings::settings_ui))
